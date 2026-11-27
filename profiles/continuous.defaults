@@ -1,0 +1,4 @@
+# Same stock clocks as default; optional adaptive compression.
+CONFIG_FC_FPS=20
+CONFIG_FC_ADAPT_QUALITY=y
+CONFIG_FC_QUALITY_LIMIT=28

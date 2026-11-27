@@ -1,0 +1,76 @@
+menu "FastCam"
+config FC_SSID
+    string "Wi-Fi SSID"
+    default ""
+config FC_PASSWORD
+    string "Wi-Fi password"
+    default ""
+config FC_RESOLUTION
+    int "Resolution (0=VGA, 1=SVGA, 2=XGA, 3=HD, 4=UXGA)"
+    range 0 4
+    default 1
+config FC_WB_MODE
+    int "White balance (0=Auto, 1=Sunny, 2=Cloudy, 3=Office, 4=Home)"
+    range 0 4
+    default 0
+config FC_AE_LEVEL
+    int "Automatic exposure compensation (-2 to +2)"
+    range -2 2
+    default 1
+config FC_BRIGHTNESS
+    int "Brightness (-2 to +2)"
+    range -2 2
+    default 0
+config FC_RTP_BATCH
+    int "RTP packets per TCP scatter/gather write"
+    range 1 4
+    default 4
+config FC_FPS
+    int "Maximum transmitted FPS"
+    range 1 30
+    default 15
+config FC_XCLK
+    int "Sensor XCLK (MHz)"
+    range 10 20
+    default 20
+config FC_SENSOR_DIV_EXTRA
+    int "Extra OV2640 CLKRC divider steps (experimental, only slows clock)"
+    range 0 7
+    default 0
+    help
+        Increase the stock sensor divider without changing PLL bits. Test actual FPS
+        and exposure. Zero retains driver defaults.
+config FC_ADAPT_QUALITY
+    bool "Adaptive JPEG compression (experimental)"
+    default n
+config FC_QUALITY_LIMIT
+    int "Maximum adaptive JPEG compression (larger means lower quality)"
+    range 10 63
+    default 28
+config FC_QUALITY
+    int "JPEG quality (lower is better)"
+    range 10 40
+    default 16
+config FC_BUFFERS
+    int "Frame buffers"
+    range 1 3
+    default 2
+config FC_WIFI_POWER
+    int "Maximum Wi-Fi TX power (quarter dBm)"
+    range 8 78
+    default 60
+config FC_WIFI_PS
+    bool "Wi-Fi minimum modem power saving (experimental)"
+    default n
+config FC_LED_TOKEN
+    string "LED control token (empty disables remote control)"
+    default ""
+config FC_LED_MAX
+    int "Maximum flash LED brightness (percent)"
+    range 1 100
+    default 25
+config FC_LED_TIMEOUT
+    int "Flash LED automatic off timeout (seconds)"
+    range 1 600
+    default 60
+endmenu

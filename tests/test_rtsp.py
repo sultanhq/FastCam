@@ -1,0 +1,32 @@
+import pathlib, subprocess, tempfile, time, socket, shutil
+from PIL import Image, ImageDraw
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+with tempfile.TemporaryDirectory() as d:
+    d=pathlib.Path(d); binary=d/'server'; image=d/'frame.jpg'
+    # Arrange - run the actual RTSP server with a simulated OV2640 frame.
+    fixture=Image.new('RGB',(800,600),'white');draw=ImageDraw.Draw(fixture)
+    for i,color in enumerate(['red','green','blue','white']):draw.rectangle((i*200,0,i*200+199,599),fill=color)
+    fixture.save(image,subsampling=2)
+    subprocess.run(['cc','-DPORT=18554','-I'+str(ROOT/'tests/stubs'),'-I'+str(ROOT/'main'),str(ROOT/'tests/host.c'),str(ROOT/'main/rtsp.c'),str(ROOT/'main/jpeg_rtp.c'),str(ROOT/'tests/short_send.c'),'-Wl,--wrap=sendmsg','-o',str(binary)],check=True)
+    p=subprocess.Popen([str(binary),str(image)])
+    try:
+        for i in range(50):
+            try:
+                with socket.create_connection(('127.0.0.1',18554),timeout=.1):break
+            except OSError:time.sleep(.1)
+        else:raise RuntimeError('server did not start')
+        # Act - connect, negotiate TCP RTSP, and decode real JPEG video using FFmpeg, with forced short writes and EINTR.
+        for _ in range(2):
+            result=subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-i','rtsp://127.0.0.1:18554/live','-frames:v','5','-f','framemd5','-'],capture_output=True,text=True,timeout=20,check=True)
+            # Assert - five decoded 800x600 frames and reconnect succeeds.
+            assert '#dimensions 0: 800x600' in result.stdout,result.stdout
+            assert len([l for l in result.stdout.splitlines() if l and not l.startswith('#')])==5,result.stdout
+        # Act - decode colour patches from the RTP/JPEG stream.
+        rgb=subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-rtsp_transport','tcp','-i','rtsp://127.0.0.1:18554/live','-frames:v','1','-pix_fmt','rgb24','-f','rawvideo','-'],capture_output=True,timeout=20,check=True).stdout
+        received=Image.frombytes('RGB',(800,600),rgb);expected=Image.open(image).convert('RGB')
+        # Assert - neutral white and primary colours match the original JPEG.
+        for i in range(4):
+            point=(i*200+100,300)
+            assert max(abs(a-b) for a,b in zip(received.getpixel(point),expected.getpixel(point)))<=5,(received.getpixel(point),expected.getpixel(point))
+        print('RTSP: decoded and reconnected, and colour patches match the source JPEG')
+    finally:p.terminate();p.wait(timeout=5)
