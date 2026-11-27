@@ -1,0 +1,2 @@
+# Optional shorter JPEG output transfer time, independent of sensor FPS.
+CONFIG_FC_HD_DVP_DIV=10

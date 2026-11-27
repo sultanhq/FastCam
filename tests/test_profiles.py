@@ -1,0 +1,24 @@
+import sys, unittest
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/"tools"))
+from apply_profile import merge
+class ProfileTest(unittest.TestCase):
+    def test_preserve_credentials_and_override(self):
+        # Arrange - a configured SVGA camera with private credentials.
+        old='CONFIG_FC_SSID="private"\nCONFIG_FC_PASSWORD="secret"\nCONFIG_FC_LED_TOKEN="token"\nCONFIG_FC_RESOLUTION=1\nCONFIG_FC_XCLK=20\n'
+        profiles=[(ROOT/"profiles"/name).read_text() for name in ["hd.defaults","hd-clock24.defaults"]]
+        # Act - overlay higher-resolution and clock profiles.
+        result=merge(old,profiles)
+        # Assert - preserve credentials, no duplicate settings, correct overlay.
+        self.assertIn('CONFIG_FC_SSID="private"\n',result)
+        self.assertIn('CONFIG_FC_PASSWORD="secret"\n',result)
+        self.assertIn('CONFIG_FC_LED_TOKEN="token"\n',result)
+        self.assertIn("CONFIG_FC_RESOLUTION=3\n",result)
+        self.assertIn("CONFIG_FC_XCLK=24\n",result)
+        self.assertEqual(result.count("CONFIG_FC_XCLK="),1)
+        self.assertEqual(merge(result,profiles).strip(),result.strip())
+    def test_reject_credentials(self):
+        # Arrange / Act / Assert - disallow profiles replacing a secret.
+        with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
+if __name__=="__main__":unittest.main()

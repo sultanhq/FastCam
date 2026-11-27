@@ -1,0 +1,2 @@
+# More aggressive optional JPEG output transfer experiment.
+CONFIG_FC_HD_DVP_DIV=8

@@ -15,7 +15,7 @@ static int read_reg(sensor_t *s,int reg,int mask){
 }
 static int write_reg(sensor_t *s,int reg,int mask,int value){
     (void)s;
-    assert(reg==0x146 && mask==255);
+    assert((reg==0x146 || reg==0x0d3) && mask==255);
     writes++;regs[reg]=value;
     return ((writes==1&&fail_first)||(writes==2&&fail_restore))?-1:0;
 }
@@ -44,6 +44,15 @@ int main(void){
     assert(fc_trim_frame_length(&s,16)==FC_TIMING_RESTORED && regs[0x146]==34 && writes==2);
     reset(34);read_mismatch=1;assert(fc_trim_frame_length(&s,16)==FC_TIMING_RESTORED && regs[0x146]==34);
     reset(34);fail_first=fail_restore=1;assert(fc_trim_frame_length(&s,16)==FC_TIMING_UNSAFE);
+    // Arrange - stock UXGA JPEG bus; no writes to sensor clock.
+    reset(0);regs[0x112]=0;regs[0x0d3]=12;
+    // Act / Assert - apply only the DSP output divider.
+    assert(fc_hd_dvp_divider(&s,10)==FC_TIMING_APPLIED && regs[0x0d3]==10 && writes==1);
+    reset(0);regs[0x0d3]=12;assert(fc_hd_dvp_divider(&s,8)==FC_TIMING_SKIPPED && !writes);
+    reset(0);regs[0x112]=0;regs[0x0d3]=12;fail_first=1;
+    assert(fc_hd_dvp_divider(&s,8)==FC_TIMING_RESTORED && regs[0x0d3]==12);
+    reset(0);regs[0x112]=0;regs[0x0d3]=12;fail_first=fail_restore=1;
+    assert(fc_hd_dvp_divider(&s,8)==FC_TIMING_UNSAFE);
     // Arrange - capture timestamps with a skipped frame and duplicate.
     fc_frame_timing_t t={0};
     // Act

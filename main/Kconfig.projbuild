@@ -37,8 +37,21 @@ config FC_FPS
     default 15
 config FC_XCLK
     int "Sensor XCLK (MHz)"
-    range 10 20
+    range 10 24
     default 20
+    help
+        20 MHz is the proven baseline. 21-24 MHz are experimental
+        fractional LEDC clocks; verify waveform and sensor stability.
+        Do not exceed the OV2640 rated input clock of 24 MHz.
+config FC_HD_DVP_DIV
+    int "720p DSP output clock divider (12=stock)"
+    depends on FC_RESOLUTION = 3
+    range 8 12
+    default 12
+    help
+        Experimental faster JPEG bus transfer in native UXGA sensor mode.
+        12 leaves the stock driver unchanged. Test 10 then 8 separately.
+        This does not increase the sensor array readout rate.
 config FC_SENSOR_DIV_EXTRA
     int "Extra OV2640 CLKRC divider steps (experimental, only slows clock)"
     range 0 7

@@ -1,0 +1,3 @@
+# Optional nominal 24 MHz fractional XCLK; actual LEDC frequency checked.
+# Pulse widths/jitter still require hardware validation.
+CONFIG_FC_XCLK=24

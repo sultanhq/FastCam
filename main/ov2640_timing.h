@@ -23,6 +23,18 @@ static inline int fc_trim_frame_length(sensor_t *s, unsigned lines) {
         return FC_TIMING_RESTORED;
     return FC_TIMING_UNSAFE;
 }
+// The UXGA JPEG path normally uses R_DVP_SP=12. Only adjust the
+// documented manual divider, without changing the sensor PLL or mode.
+static inline int fc_hd_dvp_divider(sensor_t *s, unsigned divider) {
+    if (!s || divider<8 || divider>=12) return FC_TIMING_SKIPPED;
+    int mode=s->get_reg(s,0x112,0x70), old=s->get_reg(s,0x0d3,0xff);
+    if(mode!=0 || old!=12)return FC_TIMING_SKIPPED;
+    if(s->set_reg(s,0x0d3,0xff,(int)divider)==0 &&
+       s->get_reg(s,0x0d3,0xff)==(int)divider)return FC_TIMING_APPLIED;
+    if(s->set_reg(s,0x0d3,0xff,old)==0 &&
+       s->get_reg(s,0x0d3,0xff)==old)return FC_TIMING_RESTORED;
+    return FC_TIMING_UNSAFE;
+}
 typedef struct {
     int64_t previous, total, min, max;
     unsigned intervals, invalid;

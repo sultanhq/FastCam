@@ -1,6 +1,7 @@
 /build/
 /sdkconfig
 /sdkconfig.old
+/sdkconfig.svga
 /managed_components/
 /dependencies.lock
 __pycache__/

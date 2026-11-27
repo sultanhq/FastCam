@@ -4,6 +4,12 @@ Run after idf.py reconfigure; rerun build. Never patch a different driver versio
 """
 import argparse
 from pathlib import Path
+import hashlib
+
+UPSTREAM_BLOB = '414c79595efb0425000682801012ae444dcfc17a'
+def git_blob_sha(source):
+    data=source.encode('utf-8')
+    return hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
 
 OLD = '''    // manually unrolling 4 iterations of the loop here
     for (size_t i = 0; i < end; ++i) {
@@ -49,11 +55,11 @@ def main():
     parser.add_argument('--undo',action='store_true')
     parser.add_argument('--driver',type=Path,default=Path('managed_components/espressif__esp32-camera/target/esp32/ll_cam.c'))
     args=parser.parse_args()
-    manifest=args.driver.parents[2]/'idf_component.yml'
-    import re
-    if not re.search(r'''(?m)^version:\s*["']?2\.1\.3["']?\s*$''',manifest.read_text()):
-        raise SystemExit('Expected camera component 2.1.3; no changes made')
-    source=args.driver.read_text(); updated=transform(source,args.undo)
+    source=args.driver.read_text()
+    stock=transform(source,True)
+    if git_blob_sha(stock)!=UPSTREAM_BLOB:
+        raise SystemExit('Expected exact upstream v2.1.3 ll_cam.c; no changes made')
+    updated=transform(source,args.undo)
     if updated!=source:args.driver.write_text(updated)
     print('Packed DMA patch removed' if args.undo else 'Packed DMA patch applied (experimental)')
 if __name__=='__main__': main()

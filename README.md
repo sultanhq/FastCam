@@ -1,6 +1,35 @@
-# FastCam v0.5.0 (experimental)
+# FastCam v0.6.0 (experimental)
 
 Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware; v0.3.0 reached 20.77 FPS with a send-time EWMA of 20.63 ms. v0.4.0 achieved 25.10 FPS over 30 seconds and 24.898 FPS on its 10-second telemetry window with three buffers, packed batches and 20 MHz XCLK; capture-only 25.014 FPS. Zero reported failures in 1,749 transmitted frames. v0.5.0 timing experiments are not yet hardware validated.
+
+## v0.6.0: native 720p maximum-throughput experiments
+
+The OV2640 has no native 1080p readout; HD mode uses the full-resolution UXGA sensor path, cropped and scaled in the sensor DSP to 1280x720. It is not upscaled SVGA. UXGA/SXGA are rated at 15 fps at 24 MHz XCLK; 30 fps at native 720p is not established. See [OV2640 data sheet](https://dl.espressif.com/dl/schematics/Camera_OV2640.pdf) and [upstream driver](https://github.com/espressif/esp32-camera/blob/v2.1.3/sensors/ov2640.c).
+
+Existing configured checkout, from the ESP-IDF container:
+
+    git pull origin main
+    cp -n sdkconfig sdkconfig.svga
+    python tools/apply_profile.py hd
+    idf.py build
+    idf.py -p /dev/ttyUSB0 -b 115200 flash monitor
+
+Only run this on an ESP32 variant rated for 240 MHz. The HD profile sets 240 MHz CPU, 20 MHz XCLK, 3 PSRAM frame buffers, JPEG quality 16, 8 packed RTP packets, 23360 TCP send buffer, 30 FPS cap and performance compiler optimisation. Flash and PSRAM stay at their verified speeds. No new tasks or endpoints. The existing benchmark reports actual framebuffer dimensions, max JPEG size, CPU clock and LEDC-configured XCLK. Compare raw JPEG/decoded dimensions and 30-second streaming rate with VLC; zero reported errors alone does not prove image integrity.
+
+After establishing a baseline, apply **one** overlay at a time:
+
+    python tools/apply_profile.py hd hd-dvp10
+    # rebuild, flash, measure; compare with stock 12
+    python tools/apply_profile.py hd hd-dvp8
+    # rebuild, flash, measure; compare with stock 12
+    python tools/apply_profile.py hd hd-clock24
+    # rebuild, flash, measure; compare with stock 20 MHz
+
+The DSP divider changes only the JPEG output bus, not native sensor frame cadence. It is verified on startup and restored on failure; failed restoration aborts camera init. The nominal 24 MHz clock is fractional LEDC, not a verified physical waveform; firmware refuses a calculated frequency above 24 MHz. Duty cycle and pulse widths need a scope for electrical validation. Keep the 20 MHz baseline if there is corruption or instability; never enable the 2x PLL or exceed 24 MHz input. Do not test all changes simultaneously. The clock experiment is opt-in, not the HD default.
+
+Restore original settings: cp sdkconfig.svga sdkconfig; idf.py build; flash as before. Keep the backup private; it contains credentials. Profile application preserves those values and can be repeated. A clean build can use SDKCONFIG_DEFAULTS with sdkconfig.defaults and profiles/hd.defaults.
+
+The existing optional packed DMA patch now verifies the exact pinned upstream ll_cam.c Git blob before modifying it. It remains disabled by default; driver integrity, actual DMA speedup and hardware colour quality are not yet verified. Host regression supports python tests/test_rtsp.py --batch 8 --packed --resolution 1280x720 (requires Pillow and FFmpeg). Lightweight CI compiles the experimental HD branch and runs timing, profile and DMA patch tests.
 
 ## v0.5.0: sensor timing, no streaming overhead
 

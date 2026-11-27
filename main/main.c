@@ -14,7 +14,7 @@
 #include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "fastcam.h"
-#ifdef CONFIG_FC_TIMING_DIAGNOSTICS
+#if defined(CONFIG_FC_TIMING_DIAGNOSTICS) || (CONFIG_FC_RESOLUTION == 3 && CONFIG_FC_HD_DVP_DIV < 12)
 #include "ov2640_timing.h"
 #endif
 #include "driver/ledc.h"
@@ -156,6 +156,7 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
         httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
     if(!fc_claim()){httpd_resp_set_status(r,"409 Conflict");return httpd_resp_sendstr(r,"Stop RTSP playback before benchmarking");}
     unsigned count=0,failed=0;size_t bytes=0;
+    unsigned width=0,height=0;size_t max_jpeg=0;
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     fc_frame_timing_t timing={0};
 #endif
@@ -166,6 +167,8 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
         fc_frame_timing_add(&timing,(int64_t)fb->timestamp.tv_sec*1000000+fb->timestamp.tv_usec);
 #endif
+        width=fb->width;height=fb->height;
+        if(fb->len>max_jpeg)max_jpeg=fb->len;
         bytes+=fb->len;count++;esp_camera_fb_return(fb);
     }
     int64_t elapsed=esp_timer_get_time()-start;
@@ -187,8 +190,9 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
 #else
     char out[256];
 #endif
+    unsigned actual_xclk=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
     fc_release();
-    int n=snprintf(out,sizeof out,"{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0);
+    int n=snprintf(out,sizeof out,"{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u,\"max_jpeg_bytes\":%u,\"width\":%u,\"height\":%u,\"xclk_configured_hz\":%u,\"cpu_mhz\":%d",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0,(unsigned)max_jpeg,width,height,actual_xclk,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     if(n<0||(size_t)n>=sizeof out)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     size_t used=(size_t)n;
@@ -208,12 +212,18 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
 #endif
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_sendstr(r,out);
 }
-static esp_err_t home(httpd_req_t *r){return httpd_resp_sendstr(r,"FastCam 0.5.0\nRTSP: port 554 /live (TCP)\nMetrics: /metrics\nLED: GET/POST /api/led\nRaw JPEG diagnostic: GET /api/snapshot (idle, token required)\nCapture benchmark: GET /api/benchmark (idle, token required)\nOnly one video client at a time.\n");}
+static esp_err_t home(httpd_req_t *r){return httpd_resp_sendstr(r,"FastCam 0.6.0\nRTSP: port 554 /live (TCP)\nMetrics: /metrics\nLED: GET/POST /api/led\nRaw JPEG diagnostic: GET /api/snapshot (idle, token required)\nCapture benchmark: GET /api/benchmark (idle, token required)\nOnly one video client at a time.\n");}
 static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){if(base==WIFI_EVENT&&(id==WIFI_EVENT_STA_START||id==WIFI_EVENT_STA_DISCONNECTED))esp_wifi_connect();else if(base==IP_EVENT&&id==IP_EVENT_STA_GOT_IP){ip_event_got_ip_t *e=data;ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));}}
 static esp_err_t camera_open(void){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=CONFIG_FC_XCLK*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=CONFIG_FC_QUALITY,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA};c.frame_size=sizes[CONFIG_FC_RESOLUTION];
     esp_err_t err=esp_camera_init(&c);if(err!=ESP_OK)return err;
+#if CONFIG_FC_XCLK > 20
+    // LEDC reports the configured average frequency, not measured pulse widths.
+    uint32_t actual=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
+    if(!actual || actual>24000000){ESP_LOGE(TAG,"XCLK outside rated range: %u",(unsigned)actual);esp_camera_deinit();return ESP_ERR_NOT_SUPPORTED;}
+    ESP_LOGI(TAG,"Experimental fractional XCLK: %u Hz",(unsigned)actual);
+#endif
     sensor_t *sensor=esp_camera_sensor_get();
     if(!sensor || sensor->id.PID!=OV2640_PID){esp_camera_deinit();return ESP_ERR_NOT_SUPPORTED;}
     // Explicitly restore neutral effects and automatic gain/exposure/white balance after each wake.
@@ -250,6 +260,11 @@ static esp_err_t camera_open(void){
         ESP_LOGI(TAG,"Frame length trim requested=%d result=%d",CONFIG_FC_FRAME_TRIM_LINES,result);
         if(result==FC_TIMING_UNSAFE){ESP_LOGE(TAG,"Sensor timing restore failed");esp_camera_deinit();return ESP_FAIL;}
     }
+#endif
+#if CONFIG_FC_RESOLUTION == 3 && CONFIG_FC_HD_DVP_DIV < 12
+    int dvp=fc_hd_dvp_divider(sensor,CONFIG_FC_HD_DVP_DIV);
+    ESP_LOGI(TAG,"HD DVP divider requested=%d result=%d",CONFIG_FC_HD_DVP_DIV,dvp);
+    if(dvp==FC_TIMING_UNSAFE){esp_camera_deinit();return ESP_FAIL;}
 #endif
     // Allow auto-exposure and white balance to converge and discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));

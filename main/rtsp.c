@@ -46,7 +46,7 @@ static bool send_vectors(int fd,struct iovec *v,unsigned count){
     }
     return true;
 }
-static bool reply(int fd,int seq,int code,const char *reason,const char *extra,const char *body){char h[768];size_t len=body?strlen(body):0;int n=snprintf(h,sizeof h,"RTSP/1.0 %d %s\r\nCSeq: %d\r\nServer: FastCam/0.5\r\n%sContent-Length: %u\r\n\r\n",code,reason,seq,extra?extra:"",(unsigned)len);return n>0&&(size_t)n<sizeof h&&send_all(fd,h,n)&&(!len||send_all(fd,body,len));}
+static bool reply(int fd,int seq,int code,const char *reason,const char *extra,const char *body){char h[768];size_t len=body?strlen(body):0;int n=snprintf(h,sizeof h,"RTSP/1.0 %d %s\r\nCSeq: %d\r\nServer: FastCam/0.6\r\n%sContent-Length: %u\r\n\r\n",code,reason,seq,extra?extra:"",(unsigned)len);return n>0&&(size_t)n<sizeof h&&send_all(fd,h,n)&&(!len||send_all(fd,body,len));}
 static const char *header(const char *r,const char *key){size_t k=strlen(key);const char *p=strstr(r,"\r\n");while(p){p+=2;if(!*p||*p=='\r')break;if(!strncasecmp(p,key,k)&&p[k]==':'){p+=k+1;while(*p==' '||*p=='\t')p++;return p;}p=strstr(p,"\r\n");}return NULL;}
 static bool token(const char *p,const char *s){if(!p)return false;const char *e=strstr(p,"\r\n");const char *f=strstr(p,s);return e&&f&&f+strlen(s)<=e;}
 static bool session_valid(const char *r,const char *sid){const char *p=header(r,"Session");size_t n=strlen(sid);return p&&!strncmp(p,sid,n)&&(p[n]=='\r'||p[n]==';'||p[n]==' ');}
