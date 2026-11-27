@@ -1,8 +1,17 @@
-# FastCam v0.6.0 (experimental)
+# FastCam v0.6.1 (experimental)
 
 Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware; v0.3.0 reached 20.77 FPS with a send-time EWMA of 20.63 ms. v0.4.0 achieved 25.10 FPS over 30 seconds and 24.898 FPS on its 10-second telemetry window with three buffers, packed batches and 20 MHz XCLK; capture-only 25.014 FPS. Zero reported failures in 1,749 transmitted frames. v0.5.0 timing experiments are not yet hardware validated.
 
-## v0.6.0: native 720p maximum-throughput experiments
+## Current priority: full native UXGA (1600x1200)
+
+720p is no longer the benchmark target because it crops the native 4:3 image. Use the full native UXGA profile and benchmark the stock sensor mode before experimenting with DSP timing. See [hardware results and benchmark plan](docs/PERFORMANCE.md).
+
+    git pull origin main
+    cp -n sdkconfig sdkconfig.svga
+    python tools/apply_profile.py uxga
+    idf.py build && idf.py -p /dev/ttyUSB0 -b 115200 flash monitor
+
+## v0.6.0: optional 720p experiments (deprioritised)
 
 The OV2640 has no native 1080p readout; HD mode uses the full-resolution UXGA sensor path, cropped and scaled in the sensor DSP to 1280x720. It is not upscaled SVGA. UXGA/SXGA are rated at 15 fps at 24 MHz XCLK; 30 fps at native 720p is not established. See [OV2640 data sheet](https://dl.espressif.com/dl/schematics/Camera_OV2640.pdf) and [upstream driver](https://github.com/espressif/esp32-camera/blob/v2.1.3/sensors/ov2640.c).
 

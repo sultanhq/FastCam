@@ -1,0 +1,2 @@
+# Optional faster JPEG bus transfer; validate picture quality.
+CONFIG_FC_HD_DVP_DIV=8

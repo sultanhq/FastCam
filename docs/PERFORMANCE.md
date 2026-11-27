@@ -1,0 +1,49 @@
+# FastCam performance ledger
+Original AI-Thinker ESP32-CAM / OV2640, JPEG over RTSP/TCP. Historical measurements supplied by hardware tester; scene, RSSI and temperatures were not fully controlled. Zero reported failures does not count every driver drop or visual defect.
+
+| Firmware / mode | Capture FPS | Streaming FPS | Send EWMA ms | RSSI dBm | Notes |
+|---|---:|---:|---:|---:|---|
+| v0.2 initial SVGA | — | 15.30 | — | — | 160 MHz CPU, 20 MHz XCLK |
+| v0.2 tuned SVGA | — | 18.73 | 42.542 | -53 | JPEG 16, two buffers |
+| v0.3 SVGA | — | 20.77 | 20.626 | -48 | Four-vector batching |
+| v0.4 SVGA, 2 buffers, 8 vectors | 25.015 | 23.40 | 12.534 | -55 | Larger TCP send buffer |
+| v0.4 SVGA, 10 MHz XCLK | 12.505 | 3.00 | 672.457 | -83 | Rejected; weak Wi-Fi confounds streaming |
+| v0.4 SVGA, 2 buffers, packed | 25.011 | 23.30 | 6.362 | -54 | Packed network path |
+| v0.4 SVGA, 3 buffers, packed | 25.014 | 25.10 | 5.603 | -53 | 24.898 telemetry FPS, 1749 sent, zero reported failures; internal free 140923 bytes, min 78551, 58.3 C at 98 s |
+| v0.5 SVGA | 25.009 | — | — | — | 59 valid intervals, mean 39984 us, CLKRC=0, COM7=64, extra blanking zero, DVP=8 |
+
+Interrupted 9.03 FPS excluded. 10 MHz and frame trimming rejected for measured SVGA. Green/dark picture unresolved.
+
+## Phase 1: full native 4:3 UXGA
+Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 rows from active 1600x1200 image. Preserve optional HD code. Aim for rated 15 FPS without compromising picture quality.
+
+| ID | Profile arguments | Output | XCLK MHz | DVP | Capture FPS | RTSP FPS | Status |
+|---|---|---|---:|---:|---:|---:|---|
+| UXGA-01 | uxga | 1600x1200 | 20 | 12 | — | — | Pending |
+| UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | — | — | Pending |
+| UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
+| UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
+| UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
+| UXGA-06 | best validated stock-clock profile + packed DMA | 1600x1200 | 20 | best | — | — | Deferred until stock comparison complete |
+
+Profiles use 240 MHz CPU on compatible chips, 40 MHz PSRAM, three buffers, JPEG 16, eight packed RTP packets, 30 FPS cap. DVP divider changes JPEG transfer timing, not array cadence. Nominal 24 MHz LEDC requires electrical waveform validation before use; readback is not a physical waveform measurement. Keep 20 MHz if validation unavailable. No PLL doubling.
+
+Inside existing ESP-IDF container:
+
+    git pull origin main
+    cp -n sdkconfig sdkconfig.svga
+    python tools/apply_profile.py uxga
+    idf.py build && idf.py -p /dev/ttyUSB0 -b 115200 flash monitor
+
+Replace profile arguments for each row; always apply base uxga first. Exit monitor Ctrl+]. Stop all RTSP consumers. Run from repository checkout on Mac or Nimbus:
+
+    python3 tools/record_benchmark.py 192.168.4.45 UXGA-01
+
+Helper prompts privately for token, collects three idle captures, prompts for VLC, waits 30 seconds, measures frame deltas over 30 seconds and saves local JSON. Paste JSON back to record here. Check decoded resolution, color, artifacts and dropped frames separately. Repeat anomalies, control scene, RSSI and uptime. Do not commit sdkconfig backups; restore verified original with cp sdkconfig.svga sdkconfig then rebuild and flash.
+
+## Phase 2: driver after UXGA sweep
+- Compare full UXGA and SVGA for coverage, FPS, bitrate, decoded quality, internal RAM, CPU and stability. Fifteen FPS is reasonable for recording; Frigate detection can be lower.
+- Sensor is 4:3, not square. 1200x1200 crops 400 columns, not necessarily shortening rolling shutter. Deprioritise unless region of interest is square.
+- Investigate actual sensor ROI/windowing only if preserving coverage and improving cadence. DSP cropping/scaling does not prove faster rolling shutter.
+- Prototype a narrow original ESP32/OV2640/JPEG backend only if measurements reveal driver overhead, missed frames, excessive latency or memory use. Retain stock driver fallback. Start with version-pinned packed DMA patch, then interrupt rate, DMA chunk size, frame queue and ownership. Original ESP32 requires internal DMA staging.
+- Share frame interface and RTSP packetizer; require byte-for-byte tests, capture/decoded FPS, no visual corruption, long stability test. No new services; full rewrite only if incremental path demonstrates limitation.

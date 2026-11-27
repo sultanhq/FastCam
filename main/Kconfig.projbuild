@@ -44,8 +44,8 @@ config FC_XCLK
         fractional LEDC clocks; verify waveform and sensor stability.
         Do not exceed the OV2640 rated input clock of 24 MHz.
 config FC_HD_DVP_DIV
-    int "720p DSP output clock divider (12=stock)"
-    depends on FC_RESOLUTION = 3
+    int "UXGA sensor mode DSP output clock divider (12=stock)"
+    depends on FC_RESOLUTION = 3 || FC_RESOLUTION = 4
     range 8 12
     default 12
     help

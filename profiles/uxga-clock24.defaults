@@ -1,0 +1,2 @@
+# Conditional experiment: validate physical XCLK waveform first.
+CONFIG_FC_XCLK=24
