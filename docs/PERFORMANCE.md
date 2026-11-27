@@ -22,7 +22,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 | UXGA-01 | uxga | 1600x1200 | 20 | 12 | 12.507 | 11.414 | Measured; smooth, slight green tint |
 | UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | 12.508 | — | Capture passed; reboot reported opening VLC; suspended |
 | UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
-| UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
+| UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | 14.998 | 11.153 | Short test passed; electrical compliance and extended stability unverified |
 | UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
 | UXGA-06 | uxga + packed DMA patch | 1600x1200 | 20 | 12 | — | — | Slow playback then stopped; revert |
 | UXGA-07 | uxga, 80 MHz flash and PSRAM | 1600x1200 | 20 | 12 | — | — | Crash loading VLC; reject pending diagnosis |
@@ -65,3 +65,8 @@ User reported very slow FPS followed by VLC playback stopping. No numerical capt
 
 ### UXGA-07: 80 MHz flash/PSRAM experiment
 User reported crash loading VLC. No numerical FPS, confirmed register/config readback or serial reset reason supplied. Revert both flash and PSRAM to 40 MHz and retain original DMA driver and DVP=12. Board-specific 80 MHz component rating not verified. Do not treat the crash as proof of a particular mechanism. Consider power supply/brownout, driver memory and concurrent capture/network load; collect serial reset reason before further clock experiments. Prioritise software-only JPEG parser and RTP/TCP profiling on UXGA-01 baseline.
+
+### UXGA-04 measured 2026-11-27 22:36:29 UTC
+- Configured LEDC XCLK 23981265 Hz (nominal 24 MHz, not 25); CPU 240 MHz, 1600x1200, three buffers, quality 16, DVP=12, CLKRC=0, COM7=0, extra blanking zero. Three runs of 60 frames: 14.997, 15.001, 14.998 FPS, no failures or invalid timestamps; mean intervals 66679.0, 66665.3, 66678.6 us. Mean JPEG sizes 114099, 73056, 104483 bytes; max 115648. YAVG=1 on all runs versus 8–9 at 20 MHz, AEC=55 and gain=15 unchanged; investigate illumination/clock/exposure before inferring causality.
+- 335 frames over 30.038 s, 11.153 FPS, zero reported failures; RSSI -54 dBm. Final telemetry 13.701 FPS, 6837601 bps, capture wait 6698 us, parse 9984 us, send 58411 us (initial send 115279 us). 20349 KiB counter delta, about 62201 bytes per sent frame. Final CPU0/1 51/31%, temperature 62.7 C at 130 s, free internal 89131 bytes, minimum 60795, largest block 73728; free PSRAM 3038392. Visual notes: same as before. No independent decoded counts.
+- Sensor capture increased 19.9% over UXGA-01, but average delivered FPS fell 2.3%; final short telemetry improved, not a sustained 15 FPS stream. Scene/JPEG size and RSSI differ. Retain 20 MHz baseline; 24 MHz remains experimental pending physical XCLK waveform validation and longer stream tests. Do not combine with failed DVP or packed-DMA experiments.
