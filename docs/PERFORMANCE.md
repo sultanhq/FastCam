@@ -20,7 +20,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 | ID | Profile arguments | Output | XCLK MHz | DVP | Capture FPS | RTSP FPS | Status |
 |---|---|---|---:|---:|---:|---:|---|
 | UXGA-01 | uxga | 1600x1200 | 20 | 12 | 12.507 | 11.414 | Measured; smooth, slight green tint |
-| UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | — | — | Pending |
+| UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | 12.508 | — | Capture passed; crash reported opening VLC; diagnosis pending |
 | UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
 | UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
 | UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
@@ -53,3 +53,6 @@ Helper prompts privately for token, collects three idle captures, prompts for VL
 - 343 frames sent over 30.051 s, 11.414 FPS, zero reported failures; RSSI -50 dBm. Final telemetry FPS 11.199, JPEG bitrate 7040913 bps; capture wait 620 us, parser 12632 us, send 71742 us. Counter delta 26340 KiB, approximately 78638 bytes per sent frame, distinct from idle capture sizes.
 - Final free internal heap 98303 bytes, minimum 68755, largest block 77824; free PSRAM 3038392. CPU0 52%, CPU1 30%, indicative die temperature 64.4 C at 129 s (65.0 C at 99 s).
 - Visual: 1600x1200, smooth playback, slight green tint, no visible corruption. No independent decoded frame count yet. Approximately 91.3% delivery relative to capture-only FPS; the parser/send EWMA sum exceeds nominal frame interval, so network delivery and parsing are important next optimisation candidates, not just DMA. Capture JPEG size differs from streaming; compare scene and exposure across tests. Next: UXGA-02, then UXGA-03, preserving all other settings.
+
+### UXGA-02 provisional result
+Three idle capture runs: 12.507, 12.508, 12.508 FPS (median 12.508). No meaningful sensor throughput increase. User reported a camera crash after opening VLC. No completed streaming record or serial crash log available; cause unknown. Suspend DVP=8 testing until diagnosis; stock DVP=12 remains the reference. Do not classify capture-only success as streaming stability.
