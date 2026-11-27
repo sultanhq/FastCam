@@ -25,6 +25,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 | UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
 | UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
 | UXGA-06 | uxga + packed DMA patch | 1600x1200 | 20 | 12 | — | — | Slow playback then stopped; revert |
+| UXGA-07 | uxga, 80 MHz flash and PSRAM | 1600x1200 | 20 | 12 | — | — | Crash loading VLC; reject pending diagnosis |
 
 Profiles use 240 MHz CPU on compatible chips, 40 MHz PSRAM, three buffers, JPEG 16, eight packed RTP packets, 30 FPS cap. DVP divider changes JPEG transfer timing, not array cadence. Nominal 24 MHz LEDC requires electrical waveform validation before use; readback is not a physical waveform measurement. Keep 20 MHz if validation unavailable. No PLL doubling.
 
@@ -61,3 +62,6 @@ UXGA-02 follow-up: uptime reset reported. Serial log confirms OV2640 detection, 
 
 ### UXGA-06 packed DMA provisional result
 User reported very slow FPS followed by VLC playback stopping. No numerical capture/stream results or serial log supplied. Rejected for current configuration pending diagnosis; no evidence of a reboot or specific failure mechanism. Revert local patch with `python tools/packed_dma.py --undo`, restore `uxga` profile, rebuild and verify brief playback. Retain upstream DMA implementation for the next controlled test. Prioritise JPEG parser profiling and PSRAM/TCP efficiency; 24 MHz experiment remains conditional on physical waveform validation.
+
+### UXGA-07: 80 MHz flash/PSRAM experiment
+User reported crash loading VLC. No numerical FPS, confirmed register/config readback or serial reset reason supplied. Revert both flash and PSRAM to 40 MHz and retain original DMA driver and DVP=12. Board-specific 80 MHz component rating not verified. Do not treat the crash as proof of a particular mechanism. Consider power supply/brownout, driver memory and concurrent capture/network load; collect serial reset reason before further clock experiments. Prioritise software-only JPEG parser and RTP/TCP profiling on UXGA-01 baseline.
