@@ -19,7 +19,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 
 | ID | Profile arguments | Output | XCLK MHz | DVP | Capture FPS | RTSP FPS | Status |
 |---|---|---|---:|---:|---:|---:|---|
-| UXGA-01 | uxga | 1600x1200 | 20 | 12 | — | — | Pending |
+| UXGA-01 | uxga | 1600x1200 | 20 | 12 | 12.507 | 11.414 | Measured; smooth, slight green tint |
 | UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | — | — | Pending |
 | UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
 | UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
@@ -47,3 +47,9 @@ Helper prompts privately for token, collects three idle captures, prompts for VL
 - Investigate actual sensor ROI/windowing only if preserving coverage and improving cadence. DSP cropping/scaling does not prove faster rolling shutter.
 - Prototype a narrow original ESP32/OV2640/JPEG backend only if measurements reveal driver overhead, missed frames, excessive latency or memory use. Retain stock driver fallback. Start with version-pinned packed DMA patch, then interrupt rate, DMA chunk size, frame queue and ownership. Original ESP32 requires internal DMA staging.
 - Share frame interface and RTSP packetizer; require byte-for-byte tests, capture/decoded FPS, no visual corruption, long stability test. No new services; full rewrite only if incremental path demonstrates limitation.
+
+### UXGA-01 measured 2026-11-27 21:59:59 UTC
+- Three 60-frame capture runs: 12.507, 12.507, 12.508 FPS; no failures or invalid timestamps; mean interval approximately 79.955 ms. Mean JPEG sizes 121264, 123745, 123504 bytes; maximum 157759 bytes. 1600x1200 confirmed; CPU 240 MHz; XCLK 20000000 Hz; buffers 3; JPEG quality 16; cap 30; CLKRC=0, COM7=0, DVP=12; extra blanking registers zero.
+- 343 frames sent over 30.051 s, 11.414 FPS, zero reported failures; RSSI -50 dBm. Final telemetry FPS 11.199, JPEG bitrate 7040913 bps; capture wait 620 us, parser 12632 us, send 71742 us. Counter delta 26340 KiB, approximately 78638 bytes per sent frame, distinct from idle capture sizes.
+- Final free internal heap 98303 bytes, minimum 68755, largest block 77824; free PSRAM 3038392. CPU0 52%, CPU1 30%, indicative die temperature 64.4 C at 129 s (65.0 C at 99 s).
+- Visual: 1600x1200, smooth playback, slight green tint, no visible corruption. No independent decoded frame count yet. Approximately 91.3% delivery relative to capture-only FPS; the parser/send EWMA sum exceeds nominal frame interval, so network delivery and parsing are important next optimisation candidates, not just DMA. Capture JPEG size differs from streaming; compare scene and exposure across tests. Next: UXGA-02, then UXGA-03, preserving all other settings.
