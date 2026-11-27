@@ -1,6 +1,19 @@
-# FastCam v0.3.0 (experimental)
+# FastCam v0.4.0 (experimental)
 
-Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware. This revision is not yet hardware-validated.
+Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware; v0.3.0 reached 20.77 FPS with a send-time EWMA of 20.63 ms. v0.4.0 is not yet hardware-validated.
+
+## v0.4.0 performance experiments (no overclock)
+
+- Up to eight RTP packets per TCP batch, and an optional contiguous batch buffer (up to 11,232 bytes per connected session; falls back to vectors if allocation fails). Default four-packet scatter/gather remains unchanged. The packed path adds a copy; it is an A/B experiment, not a proven speedup.
+- Optional maximum profile: 30 FPS cap, eight-packet batches, 23,360-byte TCP send buffer, performance compiler optimisation. Stock 160 MHz CPU, 40 MHz PSRAM/flash and 20 MHz XCLK. JPEG quality, colour and exposure settings unchanged. More TCP buffering may cost internal RAM.
+- Authenticated capture-only benchmark: stop VLC/Frigate, then `curl --fail -H "X-FastCam-Token: $TOKEN" http://CAMERA_IP/api/benchmark`. Captures up to 60 frames or about 5 seconds (a blocking camera call can extend this); returns FPS, mean JPEG bytes and capture failures, excluding warm-up and TCP transmission. No extra video stream. An HTTP 409 means the camera is busy.
+- Optional 10 MHz XCLK experiment uses the stock driver at a reduced external clock. Do not adjust sensor PLL registers or increase any clocks. Test separately: it may slow the sensor or change exposure.
+
+On an existing configured checkout, `git pull` and use `idf.py menuconfig` to change the maximum FPS to 30, RTP batch to 8, and Component config > LWIP > TCP > default send buffer to 23360. Under Compiler options, select performance optimisation. Save, build and flash as usual. Keep the contiguous batch option disabled initially; then enable it for a separate A/B test. Compare at the same scene, quality and resolution. Test three buffers or 10 MHz XCLK independently, not simultaneously. Revert to batch 4/send buffer 11680 if performance or memory worsens. Do not run `set-target` again on an already configured checkout.
+
+For a **fresh** build, `idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;profiles/maximum.defaults" set-target esp32` loads the profile; append `;profiles/packed.defaults` or `;profiles/sensor-10mhz.defaults` to the defaults list for separate experiments. Defaults do not override an existing sdkconfig. Configure Wi-Fi and token locally after selecting the target. Never commit the resulting sdkconfig.
+
+Suggested measurement order: v0.3 baseline, v0.4 maximum vector profile, v0.4 maximum packed profile, then three frame buffers and lower XCLK individually. Record capture-only FPS, 30-second delivered FPS, send/capture EWMAs, free internal heap, failures and steady-state temperature. Keep the fastest configuration that does not compromise picture quality or reliability.
 
 ## Changes
 
@@ -57,7 +70,7 @@ Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640
   ```
 
   If raw.jpg is also green, investigate sensor auto exposure/WB, room lighting, lens and ribbon connection (power off before reseating). If raw.jpg is correct but RTSP is green, investigate RTP/JPEG decoding and colour sampling. Try WB mode 3 (Office) or 4 (Home) individually, then exposure/brightness adjustments. No clocks changed. A 409 means a client is still connected.
-- Compare batch 1 vs 4, same scene, exposure, signal and quality; measure FPS, send EWMA and internal free memory. Keep changes only if they improve performance. Compare physical temperature using a contact probe, stable ambient temperature, and power with a USB meter. No measured v0.3.0 gain yet.
+- Compare batch 1 vs 4, same scene, exposure, signal and quality; measure FPS, send EWMA and internal free memory. Keep changes only if they improve performance. Compare physical temperature using a contact probe, stable ambient temperature, and power with a USB meter. v0.3.0 measured 20.77 FPS on one board; the tests above are needed to establish whether further changes help.
 
 ## LED
 
@@ -78,4 +91,4 @@ Use `rtsp://127.0.0.1:8554/esp32_camera` in Frigate with `preset-rtsp-restream` 
 
 ## Validation
 
-Local host tests: `python tests/test_jpeg.py`, `python tests/test_rtsp.py`, `python tests/test_dma_patch.py` (Python Pillow, C compiler, FFmpeg). GitHub workflow only builds with ESP-IDF v5.4.2 (no full E2E). Cross-compile and physical validation of v0.3.0 pending. OTA, runtime configuration and thermal governor deferred until a stable build and safe rollback layout are verified.
+Local host tests: `python tests/test_jpeg.py`, `python tests/test_rtsp.py`, `python tests/test_dma_patch.py` (Python Pillow, C compiler, FFmpeg). GitHub workflow only builds with ESP-IDF v5.4.2 (no full E2E). v0.3.0 cross-compiled and streamed on physical hardware; v0.4.0 cross-compilation and physical validation pending. Host RTSP regression: `python tests/test_rtsp.py --batch 8 --packed` and `python tests/test_rtsp.py --batch 8` test both batch implementations with short writes and EINTR. OTA, runtime configuration and thermal governor deferred until a stable build and safe rollback layout are verified.

@@ -23,8 +23,14 @@ config FC_BRIGHTNESS
     default 0
 config FC_RTP_BATCH
     int "RTP packets per TCP scatter/gather write"
-    range 1 4
+    range 1 8
     default 4
+config FC_RTP_PACKED
+    bool "Pack RTP batches into one contiguous TCP write (experimental)"
+    default n
+    help
+        Trades a session-local heap buffer and one payload copy for fewer
+        scatter/gather operations. Compare with the default vector path.
 config FC_FPS
     int "Maximum transmitted FPS"
     range 1 30

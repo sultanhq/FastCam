@@ -145,7 +145,26 @@ static esp_err_t snapshot(httpd_req_t *r){
     httpd_resp_set_type(r,"image/jpeg");httpd_resp_set_hdr(r,"Cache-Control","no-store");
     esp_err_t e=httpd_resp_send(r,(const char *)fb->buf,fb->len);esp_camera_fb_return(fb);fc_release();return e;
 }
-static esp_err_t home(httpd_req_t *r){return httpd_resp_sendstr(r,"FastCam 0.3.0\nRTSP: port 554 /live (TCP)\nMetrics: /metrics\nLED: GET/POST /api/led\nRaw JPEG diagnostic: GET /api/snapshot (idle, token required)\nOnly one video client at a time.\n");}
+// Capture-only benchmark: no RTSP, no JPEG parsing, no payload transmission.
+// Run with all video clients disconnected, under the same scene and settings.
+static esp_err_t capture_benchmark(httpd_req_t *r){
+    char auth[128];size_t len=strlen(CONFIG_FC_LED_TOKEN);
+    if(!len||len>=sizeof auth||httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)!=ESP_OK||strcmp(auth,CONFIG_FC_LED_TOKEN)){
+        httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+    if(!fc_claim()){httpd_resp_set_status(r,"409 Conflict");return httpd_resp_sendstr(r,"Stop RTSP playback before benchmarking");}
+    unsigned count=0,failed=0;size_t bytes=0;int64_t start=esp_timer_get_time();
+    while(count<60 && esp_timer_get_time()-start<5000000){
+        camera_fb_t *fb=esp_camera_fb_get();
+        if(!fb){failed++;break;}
+        bytes+=fb->len;count++;esp_camera_fb_return(fb);
+    }
+    int64_t elapsed=esp_timer_get_time()-start;
+    fc_release();
+    char out[256];
+    snprintf(out,sizeof out,"{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u}\n",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0);
+    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_sendstr(r,out);
+}
+static esp_err_t home(httpd_req_t *r){return httpd_resp_sendstr(r,"FastCam 0.4.0\nRTSP: port 554 /live (TCP)\nMetrics: /metrics\nLED: GET/POST /api/led\nRaw JPEG diagnostic: GET /api/snapshot (idle, token required)\nCapture benchmark: GET /api/benchmark (idle, token required)\nOnly one video client at a time.\n");}
 static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){if(base==WIFI_EVENT&&(id==WIFI_EVENT_STA_START||id==WIFI_EVENT_STA_DISCONNECTED))esp_wifi_connect();else if(base==IP_EVENT&&id==IP_EVENT_STA_GOT_IP){ip_event_got_ip_t *e=data;ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));}}
 static esp_err_t camera_open(void){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=CONFIG_FC_XCLK*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=CONFIG_FC_QUALITY,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
@@ -197,4 +216,4 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #else
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 #endif
-    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=2;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);rtsp_start();}
+    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=2;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);rtsp_start();}

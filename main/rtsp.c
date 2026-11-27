@@ -27,6 +27,9 @@
 #define CONFIG_FC_RTP_BATCH 4
 #endif
 #define BATCH CONFIG_FC_RTP_BATCH
+#ifndef CONFIG_FC_RTP_PACKED
+#define CONFIG_FC_RTP_PACKED 0
+#endif
 static const char *TAG="rtsp";
 static bool send_all(int fd,const void *data,size_t len){const uint8_t *p=data;while(len){ssize_t n=send(fd,p,len,0);if(n<0&&errno==EINTR)continue;if(n<=0)return false;p+=n;len-=n;}return true;}
 // TCP can short-write across either vector; advance both correctly.
@@ -43,13 +46,15 @@ static bool send_vectors(int fd,struct iovec *v,unsigned count){
     }
     return true;
 }
-static bool reply(int fd,int seq,int code,const char *reason,const char *extra,const char *body){char h[768];size_t len=body?strlen(body):0;int n=snprintf(h,sizeof h,"RTSP/1.0 %d %s\r\nCSeq: %d\r\nServer: FastCam/0.3\r\n%sContent-Length: %u\r\n\r\n",code,reason,seq,extra?extra:"",(unsigned)len);return n>0&&(size_t)n<sizeof h&&send_all(fd,h,n)&&(!len||send_all(fd,body,len));}
+static bool reply(int fd,int seq,int code,const char *reason,const char *extra,const char *body){char h[768];size_t len=body?strlen(body):0;int n=snprintf(h,sizeof h,"RTSP/1.0 %d %s\r\nCSeq: %d\r\nServer: FastCam/0.4\r\n%sContent-Length: %u\r\n\r\n",code,reason,seq,extra?extra:"",(unsigned)len);return n>0&&(size_t)n<sizeof h&&send_all(fd,h,n)&&(!len||send_all(fd,body,len));}
 static const char *header(const char *r,const char *key){size_t k=strlen(key);const char *p=strstr(r,"\r\n");while(p){p+=2;if(!*p||*p=='\r')break;if(!strncasecmp(p,key,k)&&p[k]==':'){p+=k+1;while(*p==' '||*p=='\t')p++;return p;}p=strstr(p,"\r\n");}return NULL;}
 static bool token(const char *p,const char *s){if(!p)return false;const char *e=strstr(p,"\r\n");const char *f=strstr(p,s);return e&&f&&f+strlen(s)<=e;}
 static bool session_valid(const char *r,const char *sid){const char *p=header(r,"Session");size_t n=strlen(sid);return p&&!strncmp(p,sid,n)&&(p[n]=='\r'||p[n]==';'||p[n]==' ');}
 static bool path_valid(const char *uri){const char *p=strstr(uri,"://");p=p?strchr(p+3,'/'):uri;return p&&(!strcmp(p,"/live")||!strcmp(p,"/live/")||!strcmp(p,"/live/trackID=0"));}
 static bool serve(int fd){
     char input[INPUT+1]={0},sid[16],extra[360],sdp[400];uint8_t packet[BATCH][156];struct iovec vectors[BATCH*2];size_t used=0;
+    // Keep the experimental scratch buffer off the task stack; fall back on low memory.
+    uint8_t *packed=CONFIG_FC_RTP_PACKED?malloc(BATCH*(PACKET+4)):NULL;
     uint32_t ssrc=esp_random(),base=esp_random();uint16_t seq=(uint16_t)esp_random();snprintf(sid,sizeof sid,"%08lx",(unsigned long)esp_random());
     bool setup=false,playing=false,claimed=false,ok=true;unsigned channel=0;int64_t last=esp_timer_get_time(),epoch=last;unsigned bad_frames=0;
     while(ok){
@@ -97,13 +102,21 @@ static bool serve(int fd){
                 vectors[count*2+1]=(struct iovec){.iov_base=(void *)(j.scan+before),.iov_len=off-before};
                 count++;
             }
-            if(ok&&!send_vectors(fd,vectors,count*2))ok=false;
+            if(ok&&packed){
+                size_t len=0;
+                for(unsigned i=0;i<count*2;i++){
+                    memcpy(packed+len,vectors[i].iov_base,vectors[i].iov_len);
+                    len+=vectors[i].iov_len;
+                }
+                if(!send_all(fd,packed,len))ok=false;
+            }else if(ok&&!send_vectors(fd,vectors,count*2))ok=false;
         }
         int64_t finished=esp_timer_get_time();
         fc_count(fb->len,ok);esp_camera_fb_return(fb);
         if(ok){fc_observe(captured-start,parsed-captured,finished-parsed);fc_pace(start);}
     }
     if(claimed)fc_release();
+    free(packed);
     return ok;
 }
 static void server(void *arg){(void)arg;for(;;){int listener=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(listener<0){vTaskDelay(pdMS_TO_TICKS(1000));continue;}int yes=1;setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof yes);struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(PORT),.sin_addr.s_addr=htonl(INADDR_ANY)};

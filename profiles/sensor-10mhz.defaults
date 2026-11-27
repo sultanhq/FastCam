@@ -1,0 +1,3 @@
+# Optional A/B test of the stock driver at a lower external camera clock.
+# No PLL or divider overrides; actual frame rate and exposure can differ.
+CONFIG_FC_XCLK=10

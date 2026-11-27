@@ -1,0 +1,2 @@
+# Compare against maximum.defaults with the same clocks and JPEG quality.
+CONFIG_FC_RTP_PACKED=y

@@ -1,0 +1,5 @@
+# Experimental throughput: stock CPU, flash and PSRAM clocks; unchanged image quality.
+CONFIG_FC_FPS=30
+CONFIG_FC_RTP_BATCH=8
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23360
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
