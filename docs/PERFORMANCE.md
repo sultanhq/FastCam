@@ -20,7 +20,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 | ID | Profile arguments | Output | XCLK MHz | DVP | Capture FPS | RTSP FPS | Status |
 |---|---|---|---:|---:|---:|---:|---|
 | UXGA-01 | uxga | 1600x1200 | 20 | 12 | 12.507 | 11.414 | Measured; smooth, slight green tint |
-| UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | 12.508 | — | Capture passed; crash reported opening VLC; diagnosis pending |
+| UXGA-02 | uxga uxga-dvp10 | 1600x1200 | 20 | 10 | 12.508 | — | Capture passed; reboot reported opening VLC; suspended |
 | UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
 | UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
 | UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
@@ -56,3 +56,5 @@ Helper prompts privately for token, collects three idle captures, prompts for VL
 
 ### UXGA-02 provisional result
 Three idle capture runs: 12.507, 12.508, 12.508 FPS (median 12.508). No meaningful sensor throughput increase. User reported a camera crash after opening VLC. No completed streaming record or serial crash log available; cause unknown. Suspend DVP=8 testing until diagnosis; stock DVP=12 remains the reference. Do not classify capture-only success as streaming stability.
+
+UXGA-02 follow-up: uptime reset reported. Serial log confirms OV2640 detection, 32768-byte internal DMA ring, 4096-byte half buffer, three 384000-byte PSRAM frame buffers, stock PLL configuration and successful DVP=10 write/readback (result=1). No panic, watchdog, brownout or ROM reset reason included in supplied excerpt; root cause remains unknown. Revert to DVP=12 and reproduce with serial monitor open if further diagnosis is needed. Do not advance to DVP=8 on this evidence.
