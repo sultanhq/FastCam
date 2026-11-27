@@ -24,7 +24,7 @@ Drop 720p from benchmark plan: driver uses 1600x900 source window, cropping 300 
 | UXGA-03 | uxga uxga-dvp8 | 1600x1200 | 20 | 8 | — | — | Pending |
 | UXGA-04 | uxga uxga-clock24 | 1600x1200 | nominal 24 | 12 | — | — | Conditional on waveform validation |
 | UXGA-05 | uxga uxga-clock24 plus best validated DVP overlay | 1600x1200 | nominal 24 | 8 or 10 | — | — | Conditional after independent tests |
-| UXGA-06 | best validated stock-clock profile + packed DMA | 1600x1200 | 20 | best | — | — | Deferred until stock comparison complete |
+| UXGA-06 | uxga + packed DMA patch | 1600x1200 | 20 | 12 | — | — | Slow playback then stopped; revert |
 
 Profiles use 240 MHz CPU on compatible chips, 40 MHz PSRAM, three buffers, JPEG 16, eight packed RTP packets, 30 FPS cap. DVP divider changes JPEG transfer timing, not array cadence. Nominal 24 MHz LEDC requires electrical waveform validation before use; readback is not a physical waveform measurement. Keep 20 MHz if validation unavailable. No PLL doubling.
 
@@ -58,3 +58,6 @@ Helper prompts privately for token, collects three idle captures, prompts for VL
 Three idle capture runs: 12.507, 12.508, 12.508 FPS (median 12.508). No meaningful sensor throughput increase. User reported a camera crash after opening VLC. No completed streaming record or serial crash log available; cause unknown. Suspend DVP=8 testing until diagnosis; stock DVP=12 remains the reference. Do not classify capture-only success as streaming stability.
 
 UXGA-02 follow-up: uptime reset reported. Serial log confirms OV2640 detection, 32768-byte internal DMA ring, 4096-byte half buffer, three 384000-byte PSRAM frame buffers, stock PLL configuration and successful DVP=10 write/readback (result=1). No panic, watchdog, brownout or ROM reset reason included in supplied excerpt; root cause remains unknown. Revert to DVP=12 and reproduce with serial monitor open if further diagnosis is needed. Do not advance to DVP=8 on this evidence.
+
+### UXGA-06 packed DMA provisional result
+User reported very slow FPS followed by VLC playback stopping. No numerical capture/stream results or serial log supplied. Rejected for current configuration pending diagnosis; no evidence of a reboot or specific failure mechanism. Revert local patch with `python tools/packed_dma.py --undo`, restore `uxga` profile, rebuild and verify brief playback. Retain upstream DMA implementation for the next controlled test. Prioritise JPEG parser profiling and PSRAM/TCP efficiency; 24 MHz experiment remains conditional on physical waveform validation.
