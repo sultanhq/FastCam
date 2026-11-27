@@ -1,0 +1,3 @@
+# Optional experiment only after reviewing timing benchmark.
+CONFIG_FC_TIMING_DIAGNOSTICS=y
+CONFIG_FC_FRAME_TRIM_LINES=16

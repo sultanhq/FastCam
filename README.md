@@ -1,6 +1,17 @@
-# FastCam v0.4.0 (experimental)
+# FastCam v0.5.0 (experimental)
 
-Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware; v0.3.0 reached 20.77 FPS with a send-time EWMA of 20.63 ms. v0.4.0 is not yet hardware-validated.
+Native RTSP/JPEG firmware for the original AI-Thinker ESP32-CAM (ESP32-S, OV2640). No cloud, Home Assistant dependency or overclocking. One RTSP consumer; use Frigate/go2rtc to restream to other clients. JPEG over RTP/TCP, not H.264. The baseline v0.2.0 reached 18.73 FPS at SVGA on real hardware; v0.3.0 reached 20.77 FPS with a send-time EWMA of 20.63 ms. v0.4.0 achieved 25.10 FPS over 30 seconds and 24.898 FPS on its 10-second telemetry window with three buffers, packed batches and 20 MHz XCLK; capture-only 25.014 FPS. Zero reported failures in 1,749 transmitted frames. v0.5.0 timing experiments are not yet hardware validated.
+
+## v0.5.0: sensor timing, no streaming overhead
+
+The pinned esp32-camera v2.1.3 driver configures JPEG SVGA with CLKRC divider 0, multiplier off, and DSP output divider 8. Hardware measurements at 20 MHz (~25 FPS) and 10 MHz (~12.5 FPS) strongly suggest clock-proportional frame timing, not a software cap. Do not increase clocks. See [driver source](https://github.com/espressif/esp32-camera/blob/v2.1.3/sensors/ov2640.c) and [OV2640 datasheet](https://dl.espressif.com/dl/schematics/Camera_OV2640.pdf), pp. 5, 24–25.
+
+- verified.defaults records the best hardware-tested v0.4 settings without changing existing sdkconfig or baseline defaults.
+- Enable FC_TIMING_DIAGNOSTICS in menuconfig, or use profiles/timing.defaults for a fresh build. The existing authenticated /api/benchmark includes frame DMA timestamp intervals, actual register values (decimal, negative on reported read failure), configuration and capture FPS. Reads occur after timing the capture loop, while the benchmark owns the camera; no new tasks, endpoints or per-stream-frame work. Timestamp gaps can include driver-dropped frames, not just sensor timing.
+- Keep FC_FRAME_TRIM_LINES=0 initially. If FLL is nonzero with FLH=0, test FC_FRAME_TRIM_LINES=16 (up to 32) as a separate build. Only already-added frame lines are reduced, with clock/mode checks, write verification and restoration on error. No writes when FLL is zero. If restoration fails, camera initialisation fails safely. Exposure and image quality may change; compare raw snapshots and revert if worse. Automatic exposure may change the register later; the benchmark reports final readback.
+- The 10 MHz experiment was rejected: 12.505 FPS capture-only, compared with 25.015 at 20 MHz.
+
+Existing installation: git pull, run idf.py menuconfig, enable timing diagnostics and leave trim at zero. Build and flash as before. Stop VLC/Frigate and run curl --fail -H "X-FastCam-Token: $TOKEN" http://CAMERA_IP/api/benchmark. Capture three comparable runs; inspect registers and timestamp intervals before enabling trim. Keep 20 MHz XCLK, 3 buffers, 30 FPS cap, 8 packed RTP packets, JPEG quality 16. No OTA, UI, new service, or register polling during streaming. Host timing tests: cc -std=c11 -Wall -Wextra -Werror tests/test_timing.c -o /tmp/fastcam-timing-test && /tmp/fastcam-timing-test.
 
 ## v0.4.0 performance experiments (no overclock)
 
@@ -91,4 +102,4 @@ Use `rtsp://127.0.0.1:8554/esp32_camera` in Frigate with `preset-rtsp-restream` 
 
 ## Validation
 
-Local host tests: `python tests/test_jpeg.py`, `python tests/test_rtsp.py`, `python tests/test_dma_patch.py` (Python Pillow, C compiler, FFmpeg). GitHub workflow only builds with ESP-IDF v5.4.2 (no full E2E). v0.3.0 cross-compiled and streamed on physical hardware; v0.4.0 cross-compilation and physical validation pending. Host RTSP regression: `python tests/test_rtsp.py --batch 8 --packed` and `python tests/test_rtsp.py --batch 8` test both batch implementations with short writes and EINTR. OTA, runtime configuration and thermal governor deferred until a stable build and safe rollback layout are verified.
+Local host tests: `python tests/test_jpeg.py`, `python tests/test_rtsp.py`, `python tests/test_dma_patch.py` (Python Pillow, C compiler, FFmpeg). GitHub workflow only builds with ESP-IDF v5.4.2 (no full E2E). v0.3.0 cross-compiled and streamed on physical hardware; v0.4.0 hardware measurements are recorded above; v0.5.0 host timing regression and ESP32 compile are checked by the build workflow, with physical validation pending. Host RTSP regression: `python tests/test_rtsp.py --batch 8 --packed` and `python tests/test_rtsp.py --batch 8` test both batch implementations with short writes and EINTR. OTA, runtime configuration and thermal governor deferred until a stable build and safe rollback layout are verified.

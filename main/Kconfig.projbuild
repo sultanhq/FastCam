@@ -46,6 +46,21 @@ config FC_SENSOR_DIV_EXTRA
     help
         Increase the stock sensor divider without changing PLL bits. Test actual FPS
         and exposure. Zero retains driver defaults.
+config FC_TIMING_DIAGNOSTICS
+    bool "Include OV2640 registers and frame timestamps in capture benchmark"
+    default n
+    help
+        Read-only register snapshot and timestamp statistics only during
+        the existing authenticated idle benchmark. No streaming overhead.
+config FC_FRAME_TRIM_LINES
+    int "Experimental maximum extra frame lines to remove (0=stock)"
+    depends on FC_TIMING_DIAGNOSTICS
+    range 0 32
+    default 0
+    help
+        Only for SVGA at stock 20MHz XCLK and minimum clock divider.
+        Reduce already-programmed FLL blanking by at most 32 lines.
+        Verify writes and restore stock on failure. May affect exposure.
 config FC_ADAPT_QUALITY
     bool "Adaptive JPEG compression (experimental)"
     default n
