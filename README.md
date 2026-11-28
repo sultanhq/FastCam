@@ -1,4 +1,4 @@
-# FastCam v0.8.0 — native MJPEG
+# FastCam v0.8.2 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -14,11 +14,11 @@ Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG 
 
     git pull origin main
     python tools/packed_dma.py --undo
-    python tools/apply_profile.py mjpeg
+    python tools/apply_profile.py mjpeg net-stable
     idf.py reconfigure
     idf.py build && idf.py -p /dev/ttyUSB0 -b 115200 flash monitor
 
-The undo command is only necessary if the local driver was modified. Keep the known-good sdkconfig backup private; preserve Wi-Fi credentials and control token. 240 MHz CPU profile requires a rated compatible chip. Use menuconfig to set a strong control token. First build only; change resolution, quality, FPS and sensor clock via web UI thereafter. Fresh build: idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults' set-target esp32.
+The undo command is only necessary if the local driver was modified. Keep the known-good sdkconfig backup private; preserve Wi-Fi credentials and control token. 240 MHz CPU profile requires a rated compatible chip. Use menuconfig to set a strong control token. First build only; change resolution, quality, FPS and sensor clock via web UI thereafter. Fresh build: idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults' set-target esp32.
 
 ## Home Assistant / Frigate
 
@@ -32,3 +32,6 @@ Run python3 tools/record_benchmark.py CAMERA_IP MJPEG-01 and open http://CAMERA_
 See [network experiment instructions](docs/NETWORK.md). No runtime benchmark overhead: the authenticated synthetic endpoint is on port 81, uses a single reusable 16 KiB buffer, sends 16 MiB per request (30-second soft deadline plus socket timeout), and requires video stopped. /api/network on port 80 reports configured TCP/Wi-Fi parameters and current DMA memory, not actual negotiated PHY bitrate. net-max is an aggressive candidate, not the stable default. Runtime NVS camera settings survive firmware flashes.
 
 Network benchmark v0.8.1: cleanly terminate deadline-limited responses; host recorder distinguishes complete/deadline/interrupted results. Interrupted rates are not valid benchmark results.
+
+## Preferred network profile (v0.8.2)
+Use `python tools/apply_profile.py mjpeg net-stable` for provisional NET-32. The historical mjpeg profile remains a reference. Append `net-direct` to test close-delimited multipart HTTP with the same stream URL and JPEG payload. Revert by applying `mjpeg net-stable`. Synthetic benchmark remains chunked. /api/network now includes dynamic TX buffer count, BSSID, association bandwidth inferred from secondary channel, selected MJPEG transport and internal heap minimum. Direct mode and long-term stability require hardware verification.

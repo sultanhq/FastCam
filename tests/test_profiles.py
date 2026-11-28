@@ -18,6 +18,18 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("CONFIG_FC_XCLK=24\n",result)
         self.assertEqual(result.count("CONFIG_FC_XCLK="),1)
         self.assertEqual(merge(result,profiles).strip(),result.strip())
+    def test_preferred_direct_rollback(self):
+        # Arrange - known reference and experimental overlay.
+        profiles=[(ROOT/"profiles"/name).read_text() for name in ("mjpeg.defaults","net-stable.defaults","net-direct.defaults")]
+        # Act
+        direct=merge("",profiles)
+        rollback=merge(direct,profiles[:2])
+        # Assert
+        self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",direct)
+        self.assertIn("CONFIG_ESP_WIFI_TX_BA_WIN=12",direct)
+        self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",direct)
+        self.assertIn("# CONFIG_FC_DIRECT_MJPEG is not set",rollback)
+        self.assertNotIn("CONFIG_FC_DIRECT_MJPEG=y",rollback)
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
