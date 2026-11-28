@@ -33,6 +33,10 @@
 #include <stdlib.h>
 static const char *TAG="fastcam";
 static atomic_bool busy=false, streaming=false;
+#ifndef CONFIG_FC_MJPEG_STAGING_BYTES
+#define CONFIG_FC_MJPEG_STAGING_BYTES 0
+#endif
+static atomic_uint stage_active_bytes=0, staged_frames=0, stage_fallbacks=0;
 static atomic_uint settings_generation=0;
 static SemaphoreHandle_t settings_lock;
 static fc_settings_t desired, active;
@@ -244,7 +248,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.2\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.3\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -307,6 +311,7 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"wifi_static_tx_buffers\":%d,\"wifi_tx_ba_window\":%d,\"tcp_nodelay\":%s,"
         "\"wifi_dynamic_tx_buffers\":%d,\"mjpeg_transport\":\"%s\","
         "\"association_bandwidth_mhz\":%u,\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+        "\"staging_config_bytes\":%u,\"staging_active_bytes\":%u,\"staged_frames_total\":%u,\"staging_fallbacks_total\":%u,"
         "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"internal_min_bytes\":%u,\"camera_busy\":%s}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
@@ -339,6 +344,8 @@ static esp_err_t network_info(httpd_req_t *r){
         connected?(ap.second==WIFI_SECOND_CHAN_NONE?20u:40u):0u,
         (unsigned)ap.bssid[0],(unsigned)ap.bssid[1],(unsigned)ap.bssid[2],
         (unsigned)ap.bssid[3],(unsigned)ap.bssid[4],(unsigned)ap.bssid[5],
+        (unsigned)CONFIG_FC_MJPEG_STAGING_BYTES,atomic_load(&stage_active_bytes),
+        atomic_load(&staged_frames),atomic_load(&stage_fallbacks),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -394,6 +401,21 @@ static esp_err_t video_write(httpd_req_t *r,bool direct,const char *buf,size_t l
     if(!direct)return httpd_resp_send_chunk(r,buf,len);
     return fc_write_all(raw_http_write,r,buf,len)?ESP_OK:ESP_FAIL;
 }
+static void stage_drop(char **stage){
+    if(*stage){free(*stage);*stage=NULL;atomic_store(&stage_active_bytes,0);}
+}
+static char *stage_start(void){
+    const size_t cap=CONFIG_FC_MJPEG_STAGING_BYTES;
+    const uint32_t caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    if(!cap)return NULL;
+    char *stage=NULL;
+    if(fc_stage_can_allocate(heap_caps_get_free_size(caps),heap_caps_get_largest_free_block(caps),cap))
+        stage=heap_caps_malloc(cap,caps);
+    if(stage && heap_caps_get_free_size(caps)<FC_STAGE_RESERVE)stage_drop(&stage);
+    if(stage){atomic_store(&stage_active_bytes,(unsigned)cap);ESP_LOGI(TAG,"JPEG staging: %u bytes",(unsigned)cap);}
+    else{atomic_fetch_add(&stage_fallbacks,1);ESP_LOGW(TAG,"JPEG staging unavailable; using direct PSRAM");}
+    return stage;
+}
 static esp_err_t mjpeg(httpd_req_t *r){
     if(!fc_claim()){httpd_resp_set_status(r,"503 Service Unavailable");return httpd_resp_sendstr(r,"Camera busy or unavailable");}
     configure_video_socket(r);
@@ -403,6 +425,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #else
     const bool direct=false;
 #endif
+    char *stage=direct?stage_start():NULL;
     esp_err_t e=ESP_OK;unsigned bad=0;
     if(direct)e=video_write(r,true,FC_DIRECT_HTTP_HEADER,sizeof FC_DIRECT_HTTP_HEADER-1);
     else{
@@ -420,16 +443,25 @@ static esp_err_t mjpeg(httpd_req_t *r){
         if(!fc_jpeg_framed(fb->buf,len)){
             fc_count(0,false);esp_camera_fb_return(fb);if(++bad>=3){e=ESP_FAIL;break;}continue;
         }
+        // Only switch between frames; never replay a partially sent JPEG.
+        if(stage && heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<FC_STAGE_RESERVE){
+            stage_drop(&stage);atomic_fetch_add(&stage_fallbacks,1);
+            ESP_LOGW(TAG,"JPEG staging released under memory pressure; direct PSRAM for rest of session");
+        }
         bad=0;char hdr[112];int n=fc_mjpeg_header(hdr,sizeof hdr,len);
         if(n<0||(size_t)n>=sizeof hdr)e=ESP_FAIL;
-        else if((e=video_write(r,direct,hdr,n))==ESP_OK &&
-                (e=video_write(r,direct,(const char *)fb->buf,len))==ESP_OK)
-            e=video_write(r,direct,"\r\n",2);
+        else if((e=video_write(r,direct,hdr,n))==ESP_OK){
+            if(stage)e=fc_write_staged(raw_http_write,r,(const char *)fb->buf,len,stage,CONFIG_FC_MJPEG_STAGING_BYTES)?ESP_OK:ESP_FAIL;
+            else e=video_write(r,direct,(const char *)fb->buf,len);
+            if(e==ESP_OK)e=video_write(r,direct,"\r\n",2);
+        }
         int64_t finished=esp_timer_get_time();
         esp_camera_fb_return(fb);
         if(e!=ESP_OK){fc_count(0,false);break;}
+        if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,finished-captured);fc_pace(start);
     }
+    stage_drop(&stage);
     atomic_store(&streaming,false);fc_release();
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){

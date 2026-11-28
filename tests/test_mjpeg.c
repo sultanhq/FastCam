@@ -34,5 +34,24 @@ int main(void){
     assert(w.used==6);
     assert(strstr(FC_DIRECT_HTTP_HEADER,"Connection: close\r\n"));
     assert(!strstr(FC_DIRECT_HTTP_HEADER,"Transfer-Encoding"));
+    // Arrange - non-divisible payload and bounded staging, partial writes.
+    char stage[3];w=(struct writer){0};
+    // Act
+    assert(fc_write_staged(partial_write,&w,"abcdefg",7,stage,sizeof stage));
+    // Assert - exact output, including tail segment.
+    assert(w.used==7 && !memcmp(w.out,"abcdefg",7));
+    // Arrange / Act / Assert - missing staging uses the original direct path.
+    w=(struct writer){0};
+    assert(fc_write_staged(partial_write,&w,"abc",3,NULL,0));
+    assert(w.used==3 && !memcmp(w.out,"abc",3));
+    // Arrange / Act / Assert - errors are not retried.
+    w.fail=-1;
+    assert(!fc_write_staged(partial_write,&w,"abcdefg",7,stage,sizeof stage));
+    assert(w.used==3);
+    // Arrange / Act / Assert - protect reserve and contiguous space.
+    assert(fc_stage_can_allocate(FC_STAGE_RESERVE+4096,4096,4096));
+    assert(!fc_stage_can_allocate(FC_STAGE_RESERVE+4095,4096,4096));
+    assert(!fc_stage_can_allocate(FC_STAGE_RESERVE+8192,4095,4096));
+    assert(!fc_stage_can_allocate(100000,100000,0));
     return 0;
 }

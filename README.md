@@ -1,4 +1,4 @@
-# FastCam v0.8.2 — native MJPEG
+# FastCam v0.8.3 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -35,3 +35,6 @@ Network benchmark v0.8.1: cleanly terminate deadline-limited responses; host rec
 
 ## Preferred network profile (v0.8.2)
 Use `python tools/apply_profile.py mjpeg net-stable` for provisional NET-32. The historical mjpeg profile remains a reference. Append `net-direct` to test close-delimited multipart HTTP with the same stream URL and JPEG payload. Revert by applying `mjpeg net-stable`. Synthetic benchmark remains chunked. /api/network now includes dynamic TX buffer count, BSSID, association bandwidth inferred from secondary channel, selected MJPEG transport and internal heap minimum. Direct mode and long-term stability require hardware verification.
+
+## Optional internal RAM staging (v0.8.3)
+Apply `mjpeg net-stable net-direct net-stage4` for a 4 KiB staging experiment; replace `net-stage4` with `net-stage8` for 8 KiB. Each stream allocates a single internal buffer after camera init, copies one segment at a time, and releases it on exit or when sampled free internal heap falls below 48 KiB. Allocation requires 48 KiB plus the buffer and a sufficiently large contiguous block. Fallback to direct PSRAM occurs between frames and lasts until reconnect. This is a guard, not a guaranteed heap floor. No NVS changes. `/api/network` reports configured/active staging bytes, completed staged frames and fallback counters. The idle network benchmark is unchanged. Roll back to `mjpeg net-stable net-direct` (no staging). Hardware benefit unverified.

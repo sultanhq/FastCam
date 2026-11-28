@@ -60,6 +60,15 @@ config FC_TCP_NODELAY
 config FC_DIRECT_MJPEG
     bool "Experimental direct multipart HTTP sender"
     default n
+config FC_MJPEG_STAGING_BYTES
+    int "Experimental internal RAM JPEG staging buffer (bytes)"
+    depends on FC_DIRECT_MJPEG
+    range 0 8192
+    default 0
+    help
+        Zero disables staging. Test 4096 or 8192 bytes. Allocate once per
+        stream, only when memory headroom permits; fall back to direct PSRAM
+        transmission if allocation fails or current internal heap is low.
 config FC_DISCOVERY
     bool "Advertise FastCam via mDNS for Home Assistant discovery"
     default y

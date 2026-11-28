@@ -30,6 +30,21 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",direct)
         self.assertIn("# CONFIG_FC_DIRECT_MJPEG is not set",rollback)
         self.assertNotIn("CONFIG_FC_DIRECT_MJPEG=y",rollback)
+    def test_staging_overlay_and_rollback(self):
+        # Arrange - direct reference and both staging sizes.
+        base=[(ROOT/"profiles"/name).read_text() for name in ("mjpeg.defaults","net-stable.defaults","net-direct.defaults")]
+        four=(ROOT/"profiles"/"net-stage4.defaults").read_text()
+        eight=(ROOT/"profiles"/"net-stage8.defaults").read_text()
+        # Act
+        a=merge("",base+[four])
+        b=merge(a,base+[eight])
+        c=merge(b,base)
+        # Assert
+        self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=4096",a)
+        self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=8192",b)
+        self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",c)
+        self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",c)
+        self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",c)
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

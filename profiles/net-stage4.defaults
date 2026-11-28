@@ -1,0 +1,2 @@
+# Apply after mjpeg net-stable net-direct; experimental.
+CONFIG_FC_MJPEG_STAGING_BYTES=4096

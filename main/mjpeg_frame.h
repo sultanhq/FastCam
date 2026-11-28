@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 static inline bool fc_jpeg_framed(const uint8_t *buf,size_t len){
     return buf && len>=4 && buf[0]==0xff && buf[1]==0xd8 && buf[len-2]==0xff && buf[len-1]==0xd9;
@@ -20,4 +21,21 @@ static inline bool fc_write_all(fc_write_fn fn,void *ctx,const char *buf,size_t 
         buf+=n;len-=(size_t)n;
     }
     return true;
+}
+
+// Copy only one bounded segment at a time. Never retry the original payload
+// after a write failure: some of its bytes may already be on the wire.
+static inline bool fc_write_staged(fc_write_fn fn,void *ctx,const char *buf,size_t len,char *stage,size_t cap){
+    if(!stage || !cap)return fc_write_all(fn,ctx,buf,len);
+    while(len){
+        size_t n=len<cap?len:cap;
+        memcpy(stage,buf,n);
+        if(!fc_write_all(fn,ctx,stage,n))return false;
+        buf+=n;len-=n;
+    }
+    return true;
+}
+#define FC_STAGE_RESERVE 49152u
+static inline bool fc_stage_can_allocate(size_t free_bytes,size_t largest,size_t cap){
+    return cap && largest>=cap && free_bytes>=FC_STAGE_RESERVE && free_bytes-FC_STAGE_RESERVE>=cap;
 }

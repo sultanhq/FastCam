@@ -21,5 +21,5 @@ jobs:
           python tests/test_network_benchmark.py
           python -m compileall -q custom_components/fastcam
           python tests/test_dma_patch.py
-          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults' set-target esp32
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults;profiles/net-stage8.defaults' set-target esp32
           idf.py build
