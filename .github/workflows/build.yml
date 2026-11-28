@@ -12,8 +12,10 @@ jobs:
           . "$IDF_PATH/export.sh"
           cc -std=c11 -Wall -Wextra -Werror tests/test_timing.c -o /tmp/fastcam-timing-test
           /tmp/fastcam-timing-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_settings.c -o /tmp/fastcam-settings-test
+          /tmp/fastcam-settings-test
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
           python tests/test_dma_patch.py
-          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/uxga.defaults;profiles/uxga-dvp8.defaults' set-target esp32
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults' set-target esp32
           idf.py build

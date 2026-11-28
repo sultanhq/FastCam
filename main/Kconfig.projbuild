@@ -21,66 +21,24 @@ config FC_BRIGHTNESS
     int "Brightness (-2 to +2)"
     range -2 2
     default 0
-config FC_RTP_BATCH
-    int "RTP packets per TCP scatter/gather write"
-    range 1 8
-    default 4
-config FC_RTP_PACKED
-    bool "Pack RTP batches into one contiguous TCP write (experimental)"
-    default n
-    help
-        Trades a session-local heap buffer and one payload copy for fewer
-        scatter/gather operations. Compare with the default vector path.
 config FC_FPS
     int "Maximum transmitted FPS"
     range 1 30
     default 15
 config FC_XCLK
     int "Sensor XCLK (MHz)"
-    range 10 24
+    range 20 24
     default 20
     help
-        20 MHz is the proven baseline. 21-24 MHz are experimental
+        20 MHz is the proven baseline. 24 MHz is experimental
         fractional LEDC clocks; verify waveform and sensor stability.
         Do not exceed the OV2640 rated input clock of 24 MHz.
-config FC_HD_DVP_DIV
-    int "UXGA sensor mode DSP output clock divider (12=stock)"
-    depends on FC_RESOLUTION = 3 || FC_RESOLUTION = 4
-    range 8 12
-    default 12
-    help
-        Experimental faster JPEG bus transfer in native UXGA sensor mode.
-        12 leaves the stock driver unchanged. Test 10 then 8 separately.
-        This does not increase the sensor array readout rate.
-config FC_SENSOR_DIV_EXTRA
-    int "Extra OV2640 CLKRC divider steps (experimental, only slows clock)"
-    range 0 7
-    default 0
-    help
-        Increase the stock sensor divider without changing PLL bits. Test actual FPS
-        and exposure. Zero retains driver defaults.
 config FC_TIMING_DIAGNOSTICS
     bool "Include OV2640 registers and frame timestamps in capture benchmark"
     default n
     help
         Read-only register snapshot and timestamp statistics only during
         the existing authenticated idle benchmark. No streaming overhead.
-config FC_FRAME_TRIM_LINES
-    int "Experimental maximum extra frame lines to remove (0=stock)"
-    depends on FC_TIMING_DIAGNOSTICS
-    range 0 32
-    default 0
-    help
-        Only for SVGA at stock 20MHz XCLK and minimum clock divider.
-        Reduce already-programmed FLL blanking by at most 32 lines.
-        Verify writes and restore stock on failure. May affect exposure.
-config FC_ADAPT_QUALITY
-    bool "Adaptive JPEG compression (experimental)"
-    default n
-config FC_QUALITY_LIMIT
-    int "Maximum adaptive JPEG compression (larger means lower quality)"
-    range 10 63
-    default 28
 config FC_QUALITY
     int "JPEG quality (lower is better)"
     range 10 40
@@ -96,8 +54,11 @@ config FC_WIFI_POWER
 config FC_WIFI_PS
     bool "Wi-Fi minimum modem power saving (experimental)"
     default n
+config FC_DISCOVERY
+    bool "Advertise FastCam via mDNS for Home Assistant discovery"
+    default y
 config FC_LED_TOKEN
-    string "LED control token (empty disables remote control)"
+    string "Control token (empty disables writes and diagnostics)"
     default ""
 config FC_LED_MAX
     int "Maximum flash LED brightness (percent)"

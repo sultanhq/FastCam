@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FastCam settings</title>
+<style>body{font:16px system-ui;max-width:650px;margin:2rem auto;padding:0 1rem;color:#18232c;background:#f5f7fa}main{background:white;padding:1.2rem;border:1px solid #dce3eb;border-radius:12px}h1{margin-top:0}label{display:flex;justify-content:space-between;gap:1rem;margin:.7rem 0;align-items:center}input,select,button{font:inherit;padding:.45rem;max-width:55%}button{margin:.4rem .4rem .4rem 0}pre{white-space:pre-wrap;color:#465363}small{display:block;line-height:1.5}#message{white-space:pre-wrap}a{color:#12519e}</style>
+<main><h1>FastCam</h1><p>Native JPEG video · separate settings</p><p><a id="video" target="_blank" rel="noopener">Open MJPEG stream</a> (one viewer only)</p>
+<pre id="status">Loading settings...</pre>
+<label>Control token <input type="password" id="token" autocomplete="off"></label>
+<form id="settings"></form>
+<button id="save">Save settings</button><button id="refresh">Refresh</button><button id="reset">Restore firmware defaults</button>
+<label>Flash LED (%) <input type="number" id="led" min="0" max="25" value="0"></label><button id="flash">Set LED</button>
+<small>Saving changed camera settings ends the current video connection. Reconnect to apply them. 24 MHz is experimental; 20 MHz is the reference. No automatic video preview or background polling.</small>
+<p id="message" role="status"></p></main>
+<script>
+const $=id=>document.getElementById(id);
+const fields=[
+["resolution","Resolution",[[0,"640 × 480"],[1,"800 × 600"],[2,"1024 × 768"],[3,"1280 × 720 (cropped)"],[4,"1600 × 1200"]]],
+["xclk","Sensor clock",[[20,"20 MHz"],[24,"24 MHz (experimental)"]]],
+["fps","FPS cap",1,30],["quality","JPEG compression (lower = better)",10,40],
+["brightness","Brightness",-2,2],["contrast","Contrast",-2,2],["saturation","Saturation",-2,2],
+["wb_mode","White balance",[[0,"Auto"],[1,"Sunny"],[2,"Cloudy"],[3,"Office"],[4,"Home"]]],
+["ae_level","Exposure compensation",-2,2],["hmirror","Horizontal mirror",[[0,"Off"],[1,"On"]]],
+["vflip","Vertical flip",[[0,"Off"],[1,"On"]]],["auto_exposure","Automatic exposure",[[0,"Off"],[1,"On"]]],
+["auto_gain","Automatic gain",[[0,"Off"],[1,"On"]]],["auto_wb","Automatic white balance",[[0,"Off"],[1,"On"]]]];
+for(const [key,name,min,max] of fields){
+ const label=document.createElement("label");label.textContent=name;
+ const el=document.createElement(Array.isArray(min)?"select":"input");el.id=key;
+ if(Array.isArray(min))for(const [value,title] of min){const o=document.createElement("option");o.value=value;o.textContent=title;el.append(o)}
+ else {el.type="number";el.min=min;el.max=max;el.required=true}
+ label.append(el);$("settings").append(label)
+}
+const url=new URL(location.href);url.port="81";url.pathname="/stream";url.search="";url.hash="";$("video").href=url;
+async function request(path,body){
+ const opt=body===undefined?{}:{method:"POST",headers:{"X-FastCam-Token":$("token").value,"Content-Type":"text/plain"},body};
+ const r=await fetch(path,opt);if(!r.ok)throw Error(await r.text());return r.json();
+}
+function show(data){
+ for(const [key] of fields)$(key).value=data[key];
+ $("led").value=data.led;$("led").max=data.led_max;
+ $("status").textContent="Firmware "+data.firmware+" | "+(data.streaming?"Streaming":"Idle")+"\n"+data.fps_actual+" FPS · "+(data.bitrate_bps/1000000).toFixed(2)+" Mbps · "+data.rssi+" dBm\nInternal free: "+data.free_internal+" bytes";
+}
+async function action(fn){try{$("message").textContent="";await fn()}catch(e){$("message").textContent=e.message}}
+$("refresh").onclick=()=>action(async()=>show(await request("/api/settings")));
+$("save").onclick=()=>action(async()=>{if(!$("settings").reportValidity())return;show(await request("/api/settings",fields.map(([k])=>k+"="+$(k).value).join("\n")));$("message").textContent="Saved. Reconnect video if settings changed."});
+$("reset").onclick=()=>action(async()=>{if(confirm("Restore firmware defaults?"))show(await request("/api/settings","reset=1"))});
+$("flash").onclick=()=>action(async()=>{$("led").value=(await request("/api/led",$("led").value)).brightness});
+$("settings").onsubmit=e=>{e.preventDefault();$("save").click()};
+$("refresh").click();
+</script></html>

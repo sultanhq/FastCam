@@ -44,14 +44,14 @@ def main():
     if not 10<=a.seconds<=3600 or not 0<=a.warmup<=3600:
         p.error("Invalid duration")
     token=getpass.getpass("FastCam token: ")
-    input("Stop VLC and all other RTSP consumers. Press Enter for three capture benchmarks: ")
+    input("Stop VLC and all other video consumers. Press Enter for three capture benchmarks: ")
     captures=[]
     for i in range(3):
         result=json.loads(fetch(a.host,"/api/benchmark",token))
         captures.append(result)
         print("Capture",i+1,result["capture_only_fps"],"FPS")
     del token
-    input("Start VLC, check picture and press Enter: ")
+    input(f"Start VLC at http://{a.host}:81/stream, check picture and press Enter: ")
     time.sleep(a.warmup)
     before=metrics(a.host);start=time.monotonic()
     time.sleep(a.seconds)
