@@ -10,13 +10,13 @@
 // All fields have fixed width for the versioned NVS blob.
 typedef struct {
     int32_t version,resolution,xclk,fps,quality,brightness,contrast,saturation,
-            wb_mode,ae_level,hmirror,vflip,auto_exposure,auto_gain,auto_wb;
+            wb_mode,ae_level,hmirror,vflip,auto_exposure,auto_gain,auto_wb,aec_value,agc_gain;
 } fc_settings_t;
 #define FC_FIELDS(X) \
     X(resolution,0,4) X(xclk,20,24) X(fps,1,30) X(quality,10,40) \
     X(brightness,-2,2) X(contrast,-2,2) X(saturation,-2,2) X(wb_mode,0,4) \
     X(ae_level,-2,2) X(hmirror,0,1) X(vflip,0,1) \
-    X(auto_exposure,0,1) X(auto_gain,0,1) X(auto_wb,0,1)
+    X(auto_exposure,0,1) X(auto_gain,0,1) X(auto_wb,0,1) X(aec_value,0,1200) X(agc_gain,0,30)
 static inline bool fc_settings_valid(const fc_settings_t *s) {
     if(s->version!=1 || (s->xclk!=20 && s->xclk!=24))return false;
 #define CHECK(k,lo,hi) if(s->k<(lo)||s->k>(hi))return false;

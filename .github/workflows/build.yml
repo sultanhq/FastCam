@@ -14,6 +14,8 @@ jobs:
           /tmp/fastcam-timing-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_settings.c -o /tmp/fastcam-settings-test
           /tmp/fastcam-settings-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_mjpeg.c -o /tmp/fastcam-mjpeg-test
+          /tmp/fastcam-mjpeg-test
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
           python -m compileall -q custom_components/fastcam

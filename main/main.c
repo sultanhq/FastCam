@@ -15,6 +15,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "settings.h"
+#include "mjpeg_frame.h"
 #include "esp_mac.h"
 #ifdef CONFIG_FC_DISCOVERY
 #include "mdns.h"
@@ -39,7 +40,7 @@ static const fc_settings_t defaults={
     .version=1,.resolution=CONFIG_FC_RESOLUTION,.xclk=CONFIG_FC_XCLK==24?24:20,
     .fps=CONFIG_FC_FPS,.quality=CONFIG_FC_QUALITY,.brightness=CONFIG_FC_BRIGHTNESS,
     .contrast=0,.saturation=0,.wb_mode=CONFIG_FC_WB_MODE,.ae_level=CONFIG_FC_AE_LEVEL,
-    .auto_exposure=1,.auto_gain=1,.auto_wb=1
+    .auto_exposure=1,.auto_gain=1,.auto_wb=1,.aec_value=300,.agc_gain=15
 };
 static void settings_init(void){
     desired=defaults;
@@ -216,7 +217,7 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
     if(n<0||(size_t)n>=sizeof out)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     size_t used=(size_t)n;
-    n=snprintf(out+used,sizeof out-used,",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",measured.xclk,measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
+    n=snprintf(out+used,sizeof out-used,",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",(int)measured.xclk,(int)measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
     if(n<0||(size_t)n>=sizeof out-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
     used+=(size_t)n;
     for(unsigned i=0;i<sizeof regs/sizeof regs[0];i++){
@@ -294,10 +295,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
         if(!fb){fc_count(0,false);if(++bad>=3){e=ESP_FAIL;break;}continue;}
         size_t len=fb->len;
         // esp32-camera checks JPEG boundaries; confirm framing in O(1).
-        if(len<4||fb->buf[0]!=0xff||fb->buf[1]!=0xd8||fb->buf[len-2]!=0xff||fb->buf[len-1]!=0xd9){
+        if(!fc_jpeg_framed(fb->buf,len)){
             fc_count(0,false);esp_camera_fb_return(fb);if(++bad>=3){e=ESP_FAIL;break;}continue;
         }
-        bad=0;char hdr[112];int n=snprintf(hdr,sizeof hdr,"--fastcam\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",(unsigned)len);
+        bad=0;char hdr[112];int n=fc_mjpeg_header(hdr,sizeof hdr,len);
         if(n<0||(size_t)n>=sizeof hdr)e=ESP_FAIL;
         else if((e=httpd_resp_send_chunk(r,hdr,n))==ESP_OK &&
                 (e=httpd_resp_send_chunk(r,(const char *)fb->buf,len))==ESP_OK)
@@ -347,6 +348,8 @@ static esp_err_t camera_open(void){
     rc |= sensor->set_wb_mode(sensor,active.wb_mode);
     rc |= sensor->set_exposure_ctrl(sensor,active.auto_exposure);
     rc |= sensor->set_gain_ctrl(sensor,active.auto_gain);
+    if(!active.auto_exposure)rc |= sensor->set_aec_value(sensor,active.aec_value);
+    if(!active.auto_gain)rc |= sensor->set_agc_gain(sensor,active.agc_gain);
     rc |= sensor->set_ae_level(sensor,active.ae_level);
     rc |= sensor->set_brightness(sensor,active.brightness);
     rc |= sensor->set_contrast(sensor,active.contrast);

@@ -20,7 +20,7 @@ const fields=[
 ["wb_mode","White balance",[[0,"Auto"],[1,"Sunny"],[2,"Cloudy"],[3,"Office"],[4,"Home"]]],
 ["ae_level","Exposure compensation",-2,2],["hmirror","Horizontal mirror",[[0,"Off"],[1,"On"]]],
 ["vflip","Vertical flip",[[0,"Off"],[1,"On"]]],["auto_exposure","Automatic exposure",[[0,"Off"],[1,"On"]]],
-["auto_gain","Automatic gain",[[0,"Off"],[1,"On"]]],["auto_wb","Automatic white balance",[[0,"Off"],[1,"On"]]]];
+["auto_gain","Automatic gain",[[0,"Off"],[1,"On"]]],["aec_value","Manual exposure (auto exposure off)",0,1200],["agc_gain","Manual gain (auto gain off)",0,30],["auto_wb","Automatic white balance",[[0,"Off"],[1,"On"]]]];
 for(const [key,name,min,max] of fields){
  const label=document.createElement("label");label.textContent=name;
  const el=document.createElement(Array.isArray(min)?"select":"input");el.id=key;

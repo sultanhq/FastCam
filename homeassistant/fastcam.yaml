@@ -23,6 +23,8 @@ rest:
           - auto_exposure
           - auto_gain
           - auto_wb
+          - aec_value
+          - agc_gain
           - led
           - led_max
           - streaming
@@ -135,6 +137,36 @@ template:
           - action: rest_command.fastcam_setting
             data:
               key: ae_level
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Manual exposure (auto off)
+        unique_id: fastcam_manual_aec_value
+        min: 0
+        max: 1200
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'aec_value') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'aec_value') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: aec_value
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Manual gain (auto off)
+        unique_id: fastcam_manual_agc_gain
+        min: 0
+        max: 30
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'agc_gain') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'agc_gain') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: agc_gain
               value: "{{ value }}"
           - action: homeassistant.update_entity
             target:

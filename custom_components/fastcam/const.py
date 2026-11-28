@@ -8,6 +8,8 @@ NUMBERS = {
     "contrast": ("Contrast", -2, 2),
     "saturation": ("Saturation", -2, 2),
     "ae_level": ("Exposure compensation", -2, 2),
+    "aec_value": ("Manual exposure (auto off)", 0, 1200),
+    "agc_gain": ("Manual gain (auto off)", 0, 30),
 }
 SELECTS = {
     "resolution": ("Resolution", {0: "640 x 480", 1: "800 x 600", 2: "1024 x 768", 3: "1280 x 720", 4: "1600 x 1200"}),
