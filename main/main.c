@@ -244,7 +244,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.1\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.2\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -299,13 +299,15 @@ static esp_err_t network_info(httpd_req_t *r){
     esp_wifi_get_bandwidth(WIFI_IF_STA,&bw);
     esp_wifi_get_protocol(WIFI_IF_STA,&protocols);
     esp_wifi_get_max_tx_power(&power);
-    char out[768];
+    char out[1152];
     int n=snprintf(out,sizeof out,
         "{\"connected\":%s,\"rssi\":%d,\"channel\":%u,\"secondary_channel\":%u,"
         "\"station_bandwidth_mhz\":%d,\"station_protocol_mask\":%u,\"ap_11n\":%s,"
         "\"tx_power_quarter_dbm\":%d,\"tcp_send_buffer_config\":%d,"
         "\"wifi_static_tx_buffers\":%d,\"wifi_tx_ba_window\":%d,\"tcp_nodelay\":%s,"
-        "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"camera_busy\":%s}",
+        "\"wifi_dynamic_tx_buffers\":%d,\"mjpeg_transport\":\"%s\","
+        "\"association_bandwidth_mhz\":%u,\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+        "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"internal_min_bytes\":%u,\"camera_busy\":%s}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -324,8 +326,22 @@ static esp_err_t network_info(httpd_req_t *r){
 #else
         "false",
 #endif
+#ifdef CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM
+        CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM,
+#else
+        0,
+#endif
+#ifdef CONFIG_FC_DIRECT_MJPEG
+        "direct",
+#else
+        "chunked",
+#endif
+        connected?(ap.second==WIFI_SECOND_CHAN_NONE?20u:40u):0u,
+        (unsigned)ap.bssid[0],(unsigned)ap.bssid[1],(unsigned)ap.bssid[2],
+        (unsigned)ap.bssid[3],(unsigned)ap.bssid[4],(unsigned)ap.bssid[5],
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+        (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
         atomic_load(&busy)?"true":"false");
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -371,15 +387,30 @@ static esp_err_t network_benchmark(httpd_req_t *r){
     // Always close the benchmark socket.
     return ESP_FAIL;
 }
+static int raw_http_write(void *ctx,const char *buf,size_t len){
+    return httpd_send((httpd_req_t *)ctx,buf,len);
+}
+static esp_err_t video_write(httpd_req_t *r,bool direct,const char *buf,size_t len){
+    if(!direct)return httpd_resp_send_chunk(r,buf,len);
+    return fc_write_all(raw_http_write,r,buf,len)?ESP_OK:ESP_FAIL;
+}
 static esp_err_t mjpeg(httpd_req_t *r){
     if(!fc_claim()){httpd_resp_set_status(r,"503 Service Unavailable");return httpd_resp_sendstr(r,"Camera busy or unavailable");}
     configure_video_socket(r);
     atomic_store(&streaming,true);
-    httpd_resp_set_type(r,"multipart/x-mixed-replace; boundary=fastcam");
-    httpd_resp_set_hdr(r,"Cache-Control","no-store");
-    httpd_resp_set_hdr(r,"Connection","close");
+#ifdef CONFIG_FC_DIRECT_MJPEG
+    const bool direct=true;
+#else
+    const bool direct=false;
+#endif
     esp_err_t e=ESP_OK;unsigned bad=0;
-    while(atomic_load(&settings_generation)==active_generation){
+    if(direct)e=video_write(r,true,FC_DIRECT_HTTP_HEADER,sizeof FC_DIRECT_HTTP_HEADER-1);
+    else{
+        httpd_resp_set_type(r,"multipart/x-mixed-replace; boundary=fastcam");
+        httpd_resp_set_hdr(r,"Cache-Control","no-store");
+        httpd_resp_set_hdr(r,"Connection","close");
+    }
+    while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
         camera_fb_t *fb=esp_camera_fb_get();
         int64_t captured=esp_timer_get_time();
@@ -391,9 +422,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
         }
         bad=0;char hdr[112];int n=fc_mjpeg_header(hdr,sizeof hdr,len);
         if(n<0||(size_t)n>=sizeof hdr)e=ESP_FAIL;
-        else if((e=httpd_resp_send_chunk(r,hdr,n))==ESP_OK &&
-                (e=httpd_resp_send_chunk(r,(const char *)fb->buf,len))==ESP_OK)
-            e=httpd_resp_send_chunk(r,"\r\n",2);
+        else if((e=video_write(r,direct,hdr,n))==ESP_OK &&
+                (e=video_write(r,direct,(const char *)fb->buf,len))==ESP_OK)
+            e=video_write(r,direct,"\r\n",2);
         int64_t finished=esp_timer_get_time();
         esp_camera_fb_return(fb);
         if(e!=ESP_OK){fc_count(0,false);break;}
@@ -401,7 +432,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
     }
     atomic_store(&streaming,false);fc_release();
     // A changed configuration terminates the response; reconnect applies it.
-    if(e==ESP_OK){e=httpd_resp_send_chunk(r,"--fastcam--\r\n",13);if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);}
+    if(e==ESP_OK){
+        e=video_write(r,direct,"--fastcam--\r\n",sizeof "--fastcam--\r\n"-1);
+        if(e==ESP_OK && !direct)e=httpd_resp_send_chunk(r,NULL,0);
+    }
     // Return an error to HTTPD after ending the multipart response to close
     // the session even if the peer ignores Connection: close.
     return ESP_FAIL;

@@ -1,0 +1,2 @@
+# Change only MJPEG transport; overlay on net-stable.
+CONFIG_FC_DIRECT_MJPEG=y

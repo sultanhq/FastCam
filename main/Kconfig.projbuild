@@ -57,6 +57,9 @@ config FC_WIFI_PS
 config FC_TCP_NODELAY
     bool "Disable Nagle on video/benchmark sockets (experimental)"
     default n
+config FC_DIRECT_MJPEG
+    bool "Experimental direct multipart HTTP sender"
+    default n
 config FC_DISCOVERY
     bool "Advertise FastCam via mDNS for Home Assistant discovery"
     default y
