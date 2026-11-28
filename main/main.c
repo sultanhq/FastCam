@@ -254,6 +254,10 @@ static esp_err_t settings_get(httpd_req_t *r){
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
     return httpd_resp_sendstr(r,out);
 }
+static esp_err_t auth_get(httpd_req_t *r){
+    if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+    return httpd_resp_sendstr(r,"OK");
+}
 static esp_err_t settings_post(httpd_req_t *r){
     if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
     char body[512];
@@ -306,7 +310,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
     atomic_store(&streaming,false);fc_release();
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){e=httpd_resp_send_chunk(r,"--fastcam--\r\n",13);if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);}
-    return e;
+    // Return an error to HTTPD after ending the multipart response to close
+    // the session even if the peer ignores Connection: close.
+    return ESP_FAIL;
 }
 static void discovery_start(void){
 #ifdef CONFIG_FC_DISCOVERY
@@ -364,8 +370,8 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #else
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 #endif
-    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
-    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=4096;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
+    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
+    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
 }

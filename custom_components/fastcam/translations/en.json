@@ -1,0 +1,23 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect FastCam",
+        "description": "Enter the local camera address and control token. The camera permits only one active video consumer.",
+        "data": {
+          "host": "IP address or hostname",
+          "token": "Control token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to FastCam",
+      "invalid_auth": "Invalid control token"
+    },
+    "abort": {
+      "already_configured": "This camera is already configured",
+      "cannot_connect": "Could not connect to the discovered camera",
+      "not_fastcam": "The device did not match FastCam"
+    }
+  }
+}

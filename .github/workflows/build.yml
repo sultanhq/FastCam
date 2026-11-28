@@ -16,6 +16,7 @@ jobs:
           /tmp/fastcam-settings-test
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
+          python -m compileall -q custom_components/fastcam
           python tests/test_dma_patch.py
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults' set-target esp32
           idf.py build

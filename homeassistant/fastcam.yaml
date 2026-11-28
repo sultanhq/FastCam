@@ -1,0 +1,306 @@
+# Optional manual controls package. Do not install alongside the discovery integration.
+# Set secrets as described in homeassistant/README.md.
+rest:
+  - resource: !secret fastcam_status_url
+    scan_interval: 60
+    timeout: 8
+    sensor:
+      - name: FastCam Status
+        unique_id: fastcam_manual_status
+        value_template: "{{ value_json.firmware }}"
+        json_attributes:
+          - resolution
+          - xclk
+          - fps
+          - quality
+          - brightness
+          - contrast
+          - saturation
+          - wb_mode
+          - ae_level
+          - hmirror
+          - vflip
+          - auto_exposure
+          - auto_gain
+          - auto_wb
+          - led
+          - led_max
+          - streaming
+          - fps_actual
+          - bitrate_bps
+          - rssi
+          - temperature
+          - temperature_valid
+          - free_internal
+rest_command:
+  fastcam_setting:
+    url: !secret fastcam_status_url
+    method: POST
+    headers:
+      X-FastCam-Token: !secret fastcam_token
+    content_type: "text/plain"
+    payload: "{{ key }}={{ value | int }}"
+  fastcam_led:
+    url: !secret fastcam_led_url
+    method: POST
+    headers:
+      X-FastCam-Token: !secret fastcam_token
+    content_type: "text/plain"
+    payload: "{{ value | int }}"
+template:
+  - number:
+      - name: FastCam FPS limit
+        unique_id: fastcam_manual_fps
+        min: 1
+        max: 30
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'fps') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'fps') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: fps
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam JPEG compression
+        unique_id: fastcam_manual_quality
+        min: 10
+        max: 40
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'quality') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'quality') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: quality
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Brightness
+        unique_id: fastcam_manual_brightness
+        min: -2
+        max: 2
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'brightness') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'brightness') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: brightness
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Contrast
+        unique_id: fastcam_manual_contrast
+        min: -2
+        max: 2
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'contrast') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'contrast') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: contrast
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Saturation
+        unique_id: fastcam_manual_saturation
+        min: -2
+        max: 2
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'saturation') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'saturation') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: saturation
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Exposure compensation
+        unique_id: fastcam_manual_ae_level
+        min: -2
+        max: 2
+        step: 1
+        availability: "{{ state_attr('sensor.fastcam_status', 'ae_level') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'ae_level') | int(0) }}"
+        set_value:
+          - action: rest_command.fastcam_setting
+            data:
+              key: ae_level
+              value: "{{ value }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+  - select:
+      - name: FastCam Resolution
+        unique_id: fastcam_manual_resolution
+        availability: "{{ state_attr('sensor.fastcam_status', 'resolution') is not none }}"
+        options: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200'}.values() | list }}"
+        state: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200'}.get(state_attr('sensor.fastcam_status', 'resolution') | int(-1)) }}"
+        select_option:
+          - action: rest_command.fastcam_setting
+            data:
+              key: resolution
+              value: "{{ {'640 x 480': 0, '800 x 600': 1, '1024 x 768': 2, '1280 x 720': 3, '1600 x 1200': 4}[option] }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam Sensor clock
+        unique_id: fastcam_manual_xclk
+        availability: "{{ state_attr('sensor.fastcam_status', 'xclk') is not none }}"
+        options: "{{ {20: '20 MHz', 24: '24 MHz (experimental)'}.values() | list }}"
+        state: "{{ {20: '20 MHz', 24: '24 MHz (experimental)'}.get(state_attr('sensor.fastcam_status', 'xclk') | int(-1)) }}"
+        select_option:
+          - action: rest_command.fastcam_setting
+            data:
+              key: xclk
+              value: "{{ {'20 MHz': 20, '24 MHz (experimental)': 24}[option] }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+      - name: FastCam White balance
+        unique_id: fastcam_manual_wb_mode
+        availability: "{{ state_attr('sensor.fastcam_status', 'wb_mode') is not none }}"
+        options: "{{ {0: 'Auto', 1: 'Sunny', 2: 'Cloudy', 3: 'Office', 4: 'Home'}.values() | list }}"
+        state: "{{ {0: 'Auto', 1: 'Sunny', 2: 'Cloudy', 3: 'Office', 4: 'Home'}.get(state_attr('sensor.fastcam_status', 'wb_mode') | int(-1)) }}"
+        select_option:
+          - action: rest_command.fastcam_setting
+            data:
+              key: wb_mode
+              value: "{{ {'Auto': 0, 'Sunny': 1, 'Cloudy': 2, 'Office': 3, 'Home': 4}[option] }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.fastcam_status
+  - switch:
+      - name: FastCam Horizontal mirror
+        unique_id: fastcam_manual_hmirror
+        availability: "{{ state_attr('sensor.fastcam_status', 'hmirror') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'hmirror') | int(0) == 1 }}"
+        turn_on:
+          - action: rest_command.fastcam_setting
+            data: {key: hmirror, value: 1}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_setting
+            data: {key: hmirror, value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+      - name: FastCam Vertical flip
+        unique_id: fastcam_manual_vflip
+        availability: "{{ state_attr('sensor.fastcam_status', 'vflip') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'vflip') | int(0) == 1 }}"
+        turn_on:
+          - action: rest_command.fastcam_setting
+            data: {key: vflip, value: 1}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_setting
+            data: {key: vflip, value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+      - name: FastCam Auto exposure
+        unique_id: fastcam_manual_auto_exposure
+        availability: "{{ state_attr('sensor.fastcam_status', 'auto_exposure') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'auto_exposure') | int(0) == 1 }}"
+        turn_on:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_exposure, value: 1}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_exposure, value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+      - name: FastCam Auto gain
+        unique_id: fastcam_manual_auto_gain
+        availability: "{{ state_attr('sensor.fastcam_status', 'auto_gain') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'auto_gain') | int(0) == 1 }}"
+        turn_on:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_gain, value: 1}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_gain, value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+      - name: FastCam Auto white balance
+        unique_id: fastcam_manual_auto_wb
+        availability: "{{ state_attr('sensor.fastcam_status', 'auto_wb') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'auto_wb') | int(0) == 1 }}"
+        turn_on:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_wb, value: 1}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_setting
+            data: {key: auto_wb, value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+  - sensor:
+      - name: FastCam Streaming FPS
+        unique_id: fastcam_manual_fps_actual
+        unit_of_measurement: "fps"
+        availability: "{{ state_attr('sensor.fastcam_status', 'fps_actual') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'fps_actual') }}"
+      - name: FastCam JPEG bitrate
+        unique_id: fastcam_manual_bitrate_bps
+        unit_of_measurement: "bit/s"
+        availability: "{{ state_attr('sensor.fastcam_status', 'bitrate_bps') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'bitrate_bps') }}"
+      - name: FastCam Wi-Fi RSSI
+        unique_id: fastcam_manual_rssi
+        unit_of_measurement: "dBm"
+        availability: "{{ state_attr('sensor.fastcam_status', 'rssi') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'rssi') }}"
+      - name: FastCam CPU temperature
+        unique_id: fastcam_manual_temperature
+        unit_of_measurement: "°C"
+        availability: "{{ state_attr('sensor.fastcam_status', 'temperature') is not none and state_attr('sensor.fastcam_status', 'temperature_valid') == true }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'temperature') }}"
+      - name: FastCam Free internal RAM
+        unique_id: fastcam_manual_free_internal
+        unit_of_measurement: "B"
+        availability: "{{ state_attr('sensor.fastcam_status', 'free_internal') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'free_internal') }}"
+  - binary_sensor:
+      - name: FastCam Streaming
+        unique_id: fastcam_manual_streaming
+        availability: "{{ state_attr('sensor.fastcam_status', 'streaming') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'streaming') == true }}"
+  - light:
+      - name: FastCam Flash LED
+        unique_id: fastcam_manual_led
+        availability: "{{ state_attr('sensor.fastcam_status', 'led') is not none }}"
+        state: "{{ state_attr('sensor.fastcam_status', 'led') | int(0) > 0 }}"
+        level: "{{ (255 * (state_attr('sensor.fastcam_status', 'led') | int(0)) / ([1, state_attr('sensor.fastcam_status', 'led_max') | int(1)] | max)) | round(0) | int }}"
+        turn_on:
+          - action: rest_command.fastcam_led
+            data:
+              value: "{{ state_attr('sensor.fastcam_status', 'led_max') | int(1) }}"
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        turn_off:
+          - action: rest_command.fastcam_led
+            data: {value: 0}
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}
+        set_level:
+          - action: rest_command.fastcam_led
+            data:
+              value: "{{ (brightness * (state_attr('sensor.fastcam_status', 'led_max') | int(1)) / 255) | round(0) | int }}"
+          - action: homeassistant.update_entity
+            target: {entity_id: sensor.fastcam_status}

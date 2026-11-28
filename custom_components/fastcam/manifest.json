@@ -1,0 +1,17 @@
+{
+  "domain": "fastcam",
+  "name": "FastCam",
+  "version": "0.7.0",
+  "config_flow": true,
+  "documentation": "https://github.com/sultanhq/FastCam",
+  "issue_tracker": "https://github.com/sultanhq/FastCam/issues",
+  "codeowners": [
+    "@sultanhq"
+  ],
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "zeroconf": [
+    "_fastcam._tcp.local."
+  ],
+  "requirements": []
+}
