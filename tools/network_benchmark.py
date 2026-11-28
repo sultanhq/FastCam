@@ -3,6 +3,7 @@
 No video decode, tokens, images or payloads stored. Standard library only."""
 import argparse
 import getpass
+import http.client
 import json
 import time
 import urllib.request
@@ -25,14 +26,30 @@ def network(host, memory, token):
     )
     start = time.monotonic()
     count = 0
+    status = "complete"
+    error = None
     with urllib.request.urlopen(request, timeout=35) as response:
-        while chunk := response.read(65536):
-            count += len(chunk)
+        try:
+            while chunk := response.read(65536):
+                count += len(chunk)
+        except http.client.IncompleteRead as exc:
+            count += len(exc.partial)
+            status = "interrupted"
+            error = "HTTP response ended without a terminating chunk"
+        except (OSError, http.client.HTTPException) as exc:
+            status = "interrupted"
+            error = type(exc).__name__
     elapsed = time.monotonic() - start
-    if count != PAYLOAD:
-        raise ValueError(f"Incomplete {memory} transfer: {count} of {PAYLOAD} bytes")
-    return {"memory": memory, "bytes": count, "seconds": round(elapsed, 3),
-            "mbps": round(count * 8 / elapsed / 1e6, 3)}
+    if count > PAYLOAD:
+        raise ValueError(f"Unexpected payload size: {count}")
+    if status == "complete" and count < PAYLOAD:
+        status = "deadline" if count > 0 else "interrupted"
+    result = {"memory": memory, "bytes": count, "target_bytes": PAYLOAD,
+              "seconds": round(elapsed, 3), "mbps": round(count * 8 / elapsed / 1e6, 3),
+              "status": status, "valid": status != "interrupted" and count > 0}
+    if error:
+        result["error"] = error
+    return result
 
 
 def active(host, seconds):
@@ -74,7 +91,9 @@ def main():
             for memory in ("internal", "psram"):
                 row = network(a.host, memory, token)
                 result["runs"].append(row)
-                print(f"{memory}: {row['mbps']} Mbps", flush=True)
+                print(f"{memory}: {row['mbps']} Mbps ({row['status']}, {row['bytes']} bytes)", flush=True)
+                if not row["valid"]:
+                    print("Interrupted measurement; rate is diagnostic only. Check serial log and RSSI.", flush=True)
                 time.sleep(1)
     else:
         print(f"Measuring active video for {a.seconds} seconds...", flush=True)

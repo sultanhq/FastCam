@@ -244,7 +244,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.0\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.1\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -361,11 +361,14 @@ static esp_err_t network_benchmark(httpd_req_t *r){
         if(e!=ESP_OK)break;
         sent+=block;
     }
-    if(e==ESP_OK && sent==total)e=httpd_resp_send_chunk(r,NULL,0);
-    ESP_LOGI(TAG,"Network benchmark %s: %u bytes in %" PRId64 " us, status=%s",
-        mode,(unsigned)sent,esp_timer_get_time()-start,esp_err_to_name(e));
+    // A deadline-limited transfer is a valid measurement, not a broken HTTP response.
+    // Only actual send failures omit the terminating chunk.
+    bool deadline=sent<total && e==ESP_OK;
+    if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);
+    ESP_LOGI(TAG,"Network benchmark %s: %u bytes in %" PRId64 " us, status=%s, deadline=%d",
+        mode,(unsigned)sent,esp_timer_get_time()-start,esp_err_to_name(e),(int)deadline);
     free(buf);atomic_store(&busy,false);
-    // Incomplete transfers deliberately omit the terminating chunk. Always close.
+    // Always close the benchmark socket.
     return ESP_FAIL;
 }
 static esp_err_t mjpeg(httpd_req_t *r){

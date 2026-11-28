@@ -30,3 +30,5 @@ Run python3 tools/record_benchmark.py CAMERA_IP MJPEG-01 and open http://CAMERA_
 
 ## Network optimisation (v0.8.0)
 See [network experiment instructions](docs/NETWORK.md). No runtime benchmark overhead: the authenticated synthetic endpoint is on port 81, uses a single reusable 16 KiB buffer, sends 16 MiB per request (30-second soft deadline plus socket timeout), and requires video stopped. /api/network on port 80 reports configured TCP/Wi-Fi parameters and current DMA memory, not actual negotiated PHY bitrate. net-max is an aggressive candidate, not the stable default. Runtime NVS camera settings survive firmware flashes.
+
+Network benchmark v0.8.1: cleanly terminate deadline-limited responses; host recorder distinguishes complete/deadline/interrupted results. Interrupted rates are not valid benchmark results.

@@ -20,12 +20,29 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(result["seconds"], 1)
             self.assertNotIn("private", str(result))
 
-    def test_incomplete(self):
-        # Arrange
-        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=io.BytesIO(b"x"*8)):
-            # Act / Assert
-            with self.assertRaisesRegex(ValueError, "Incomplete"):
-                b.network("camera", "internal", "private")
+    def test_deadline(self):
+        # Arrange - a clean shorter response.
+        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=io.BytesIO(b"x"*8)), patch.object(b.time, "monotonic", side_effect=[1, 3]):
+            # Act
+            result = b.network("camera", "internal", "private")
+            # Assert
+            self.assertEqual(result["status"], "deadline")
+            self.assertTrue(result["valid"])
+            self.assertEqual(result["bytes"], 8)
+
+    def test_interrupted(self):
+        # Arrange - preserve both previously read bytes and exception partial bytes.
+        from unittest.mock import MagicMock
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.side_effect = [b"x"*4, b.http.client.IncompleteRead(b"xx")]
+        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=response), patch.object(b.time, "monotonic", side_effect=[1, 3]):
+            # Act
+            result = b.network("camera", "internal", "private")
+            # Assert
+            self.assertEqual(result["status"], "interrupted")
+            self.assertFalse(result["valid"])
+            self.assertEqual(result["bytes"], 6)
 
 
 if __name__ == "__main__":
