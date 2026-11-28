@@ -17,6 +17,8 @@
 #include "settings.h"
 #include "mjpeg_frame.h"
 #include "esp_mac.h"
+#include "lwip/sockets.h"
+#include "lwip/tcp.h"
 #ifdef CONFIG_FC_DISCOVERY
 #include "mdns.h"
 #endif
@@ -242,7 +244,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.7.0\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.0\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -281,8 +283,94 @@ static esp_err_t settings_post(httpd_req_t *r){
 }
 // Dedicated HTTP server handles the long-lived stream; the settings HTTP server
 // remains available. Exactly one camera owner, with no full-frame copy.
+static void configure_video_socket(httpd_req_t *r){
+#ifdef CONFIG_FC_TCP_NODELAY
+    int one=1;
+    if(setsockopt(httpd_req_to_sockfd(r),IPPROTO_TCP,TCP_NODELAY,&one,sizeof one)!=0)
+        ESP_LOGW(TAG,"TCP_NODELAY unavailable");
+#else
+    (void)r;
+#endif
+}
+static esp_err_t network_info(httpd_req_t *r){
+    wifi_ap_record_t ap={0};
+    bool connected=esp_wifi_sta_get_ap_info(&ap)==ESP_OK;
+    wifi_bandwidth_t bw=WIFI_BW_HT20;uint8_t protocols=0;int8_t power=0;
+    esp_wifi_get_bandwidth(WIFI_IF_STA,&bw);
+    esp_wifi_get_protocol(WIFI_IF_STA,&protocols);
+    esp_wifi_get_max_tx_power(&power);
+    char out[768];
+    int n=snprintf(out,sizeof out,
+        "{\"connected\":%s,\"rssi\":%d,\"channel\":%u,\"secondary_channel\":%u,"
+        "\"station_bandwidth_mhz\":%d,\"station_protocol_mask\":%u,\"ap_11n\":%s,"
+        "\"tx_power_quarter_dbm\":%d,\"tcp_send_buffer_config\":%d,"
+        "\"wifi_static_tx_buffers\":%d,\"wifi_tx_ba_window\":%d,\"tcp_nodelay\":%s,"
+        "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"camera_busy\":%s}",
+        connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
+        bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
+        CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
+#ifdef CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM
+        CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM,
+#else
+        0,
+#endif
+#ifdef CONFIG_ESP_WIFI_TX_BA_WIN
+        CONFIG_ESP_WIFI_TX_BA_WIN,
+#else
+        0,
+#endif
+#ifdef CONFIG_FC_TCP_NODELAY
+        "true",
+#else
+        "false",
+#endif
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+        atomic_load(&busy)?"true":"false");
+    if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
+    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
+    return httpd_resp_sendstr(r,out);
+}
+// Idle-only, authenticated, bounded throughput measurement. Use the same HTTP
+// server/socket path as video, but no capture or frame processing.
+static esp_err_t network_benchmark(httpd_req_t *r){
+    if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+    char query[48],mode[16];
+    if(httpd_req_get_url_query_str(r,query,sizeof query)!=ESP_OK ||
+       httpd_query_key_value(query,"memory",mode,sizeof mode)!=ESP_OK ||
+       (strcmp(mode,"internal")&&strcmp(mode,"psram")))
+        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Use memory=internal or memory=psram");
+    bool expected=false;
+    if(!atomic_compare_exchange_strong(&busy,&expected,true)){
+        httpd_resp_set_status(r,"409 Conflict");return httpd_resp_sendstr(r,"Camera busy");
+    }
+    const size_t block=16384,total=16u*1024u*1024u;
+    const uint32_t caps=MALLOC_CAP_8BIT|(!strcmp(mode,"internal")?MALLOC_CAP_INTERNAL:MALLOC_CAP_SPIRAM);
+    uint8_t *buf=heap_caps_malloc(block,caps);
+    if(!buf){atomic_store(&busy,false);return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark allocation failed");}
+    // Fixed pseudo-random bytes; generate once, outside the measured transfer.
+    uint32_t seed=0x2468ace1;
+    for(size_t i=0;i<block;i++){seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;buf[i]=(uint8_t)seed;}
+    configure_video_socket(r);
+    httpd_resp_set_type(r,"application/octet-stream");
+    httpd_resp_set_hdr(r,"Cache-Control","no-store");httpd_resp_set_hdr(r,"Connection","close");
+    size_t sent=0;esp_err_t e=ESP_OK;
+    int64_t start=esp_timer_get_time();
+    while(sent<total && esp_timer_get_time()-start<30000000LL){
+        e=httpd_resp_send_chunk(r,(const char *)buf,block);
+        if(e!=ESP_OK)break;
+        sent+=block;
+    }
+    if(e==ESP_OK && sent==total)e=httpd_resp_send_chunk(r,NULL,0);
+    ESP_LOGI(TAG,"Network benchmark %s: %u bytes in %" PRId64 " us, status=%s",
+        mode,(unsigned)sent,esp_timer_get_time()-start,esp_err_to_name(e));
+    free(buf);atomic_store(&busy,false);
+    // Incomplete transfers deliberately omit the terminating chunk. Always close.
+    return ESP_FAIL;
+}
 static esp_err_t mjpeg(httpd_req_t *r){
     if(!fc_claim()){httpd_resp_set_status(r,"503 Service Unavailable");return httpd_resp_sendstr(r,"Camera busy or unavailable");}
+    configure_video_socket(r);
     atomic_store(&streaming,true);
     httpd_resp_set_type(r,"multipart/x-mixed-replace; boundary=fastcam");
     httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -373,8 +461,8 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #else
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 #endif
-    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
+    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
-    ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
+    ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
 }

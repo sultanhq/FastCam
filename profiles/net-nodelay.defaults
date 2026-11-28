@@ -1,0 +1,2 @@
+# Test socket-local Nagle disable (may reduce small-write stalls).
+CONFIG_FC_TCP_NODELAY=y

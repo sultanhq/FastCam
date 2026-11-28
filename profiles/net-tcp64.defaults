@@ -1,0 +1,2 @@
+# Near 64 KiB without TCP window scaling.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=64240

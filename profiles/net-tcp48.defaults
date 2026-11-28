@@ -1,0 +1,2 @@
+# Increase TCP send capacity only, 32 full MSS segments.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=46720

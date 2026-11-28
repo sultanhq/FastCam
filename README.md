@@ -1,4 +1,4 @@
-# FastCam v0.7.0 — native MJPEG
+# FastCam v0.8.0 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -27,3 +27,6 @@ See [HA setup](homeassistant/README.md). Video uses native HTTP MJPEG, not a sec
 ## Performance
 
 Run python3 tools/record_benchmark.py CAMERA_IP MJPEG-01 and open http://CAMERA_IP:81/stream in VLC. Compare 20 MHz UXGA with UXGA-01 RTSP baseline; test experimental 24 MHz separately. Confirm decoded video, no reboots, control latency during streaming, settings persistence and 10+ minute stability before selecting a profile. See [historical benchmark ledger](docs/PERFORMANCE.md). Prior RTSP firmware remains in Git history at v0.6.1.
+
+## Network optimisation (v0.8.0)
+See [network experiment instructions](docs/NETWORK.md). No runtime benchmark overhead: the authenticated synthetic endpoint is on port 81, uses a single reusable 16 KiB buffer, sends 16 MiB per request (30-second soft deadline plus socket timeout), and requires video stopped. /api/network on port 80 reports configured TCP/Wi-Fi parameters and current DMA memory, not actual negotiated PHY bitrate. net-max is an aggressive candidate, not the stable default. Runtime NVS camera settings survive firmware flashes.

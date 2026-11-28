@@ -1,0 +1,2 @@
+# Adds ~13 KiB of internal Wi-Fi TX buffers; monitor DMA heap.
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=24

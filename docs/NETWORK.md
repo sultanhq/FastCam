@@ -1,0 +1,20 @@
+# Network throughput experiments
+
+Use wired Nimbus if possible and keep the same camera scene, 1600x1200, nominal 24 MHz and Q16 (check settings). Keep the same 240 MHz CPU, 40 MHz flash/PSRAM and stock DMA. No watchdog changes. Disable Frigate and any HA/VLC viewer for synthetic tests; re-enable Frigate for active measurements.
+
+1. Build reference: python tools/apply_profile.py mjpeg
+2. Build TCP-only candidates: python tools/apply_profile.py mjpeg net-tcp32 (then net-tcp48, net-tcp64).
+3. Test aggregation: python tools/apply_profile.py mjpeg net-tcp48 net-ampdu
+4. Test additional static Wi-Fi buffers: python tools/apply_profile.py mjpeg net-tcp48 net-ampdu net-tx24
+5. Aggressive combination: python tools/apply_profile.py mjpeg net-max
+6. Optional separate socket experiment: append net-nodelay to a winning profile.
+
+After each apply: idf.py reconfigure && idf.py build && idf.py -p /dev/ttyUSB0 -b 115200 flash monitor. Do not erase NVS. Profile changes need flash; ordinary imaging settings do not.
+
+On Nimbus from repo: python3 tools/network_benchmark.py CAMERA_IP network --label NET-BASE --output benchmark-results/NET-BASE.json
+
+Then restart Frigate and wait 30 seconds: python3 tools/network_benchmark.py CAMERA_IP active --label NET-BASE-Q16 --output benchmark-results/NET-BASE-Q16.json
+
+The synthetic test measures received TCP/HTTP payload over a complete 16 MiB transfer from internal and PSRAM memory separately; no camera capture or re-encoding. It measures client elapsed time including request setup. No synthetic traffic runs in the background. The active test measures sent JPEG counter deltas, not independent decode FPS. Compare medians, scene, camera settings, DMA free/largest blocks, heap low-water mark, reconnects and sustained temperature. If a profile reboots, stalls, fails allocations or degrades video, revert to mjpeg; do not increase buffers further. The 24 MHz waveform remains unverified. Do not use maximum synthetic throughput as a guarantee of camera throughput.
+
+IDF v5.4.2 reference: components/esp_wifi/Kconfig (static TX default 16, ~1.6 KB each, TX BA default 6, suggested 9–12 for iperf); components/lwip/Kconfig (send buffer maximum 65535 without window scaling). We deliberately do not copy the iperf example's watchdog disabling or extreme task priorities.

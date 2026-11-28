@@ -90,3 +90,6 @@ Repeat UXGA-01 at stock 20 MHz, DVP=12 and 40 MHz memory as MJPEG-01; then nomin
 
 ### MJPEG receiver isolation — Nimbus follow-up (2026-11-28)
 - Direct curl on Nimbus, discarding received MJPEG: 56,571,012 bytes, 942,842 bytes/s (~7.543 Mbps including multipart framing); approximately 6.3% higher than the Mac test. Runtime settings, frame counters, scene and actual receiver link characteristics not supplied. Both direct receiver tests remain below prior Frigate Q16/Q20 payload rates; no evidence that Frigate alone limits throughput. These are camera-plus-network tests, not independent network capacity benchmarks. Next: bounded authenticated idle TCP throughput test using reusable synthetic payload in internal RAM versus PSRAM, followed by controlled buffer and camera streaming comparisons. No performance claim until measured.
+
+## v0.8.0 network experiments
+Added authenticated, idle-only internal-RAM and PSRAM synthetic TCP tests and network diagnostics. Reference 23360-byte TCP buffer, 16 static TX buffers, BA window 6; test 32120, 46720, 64240 bytes; BA12; TX24; combined net-max, optional socket NODELAY independently. No measured v0.8 results yet. Record matched Q16 Frigate 60-second tests, network-only results, actual config and DMA memory. Keep proven camera timing and watchdogs unchanged.

@@ -54,6 +54,9 @@ config FC_WIFI_POWER
 config FC_WIFI_PS
     bool "Wi-Fi minimum modem power saving (experimental)"
     default n
+config FC_TCP_NODELAY
+    bool "Disable Nagle on video/benchmark sockets (experimental)"
+    default n
 config FC_DISCOVERY
     bool "Advertise FastCam via mDNS for Home Assistant discovery"
     default y
