@@ -23,6 +23,6 @@ jobs:
           python tests/test_dma_patch.py
           python tests/test_jpeg_buffer.py
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults;profiles/net-stage8.defaults' set-target esp32
-          python tools/jpeg_buffer.py
+          python tools/jpeg_buffer.py --percent 200
           idf.py build
-          python tools/jpeg_buffer.py --check
+          python tools/jpeg_buffer.py --percent 200 --check
