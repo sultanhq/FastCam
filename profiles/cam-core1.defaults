@@ -1,0 +1,4 @@
+# Isolate camera task affinity from Wi-Fi default core0. No priority, DMA, or clock changes.
+# CONFIG_CAMERA_CORE0 is not set
+CONFIG_CAMERA_CORE1=y
+# CONFIG_CAMERA_NO_AFFINITY is not set

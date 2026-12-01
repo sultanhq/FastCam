@@ -45,6 +45,26 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",c)
         self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",c)
         self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",c)
+    def test_camera_core_overlay_and_rollback(self):
+        # Arrange - stock camera core and independent network settings.
+        base=[(ROOT/"profiles"/name).read_text() for name in ("mjpeg.defaults","net-stable.defaults","net-direct.defaults")]
+        overlay=(ROOT/"profiles"/"cam-core1.defaults").read_text()
+        # Act - select core1, then restore stock core0.
+        experiment=merge("",base+[overlay])
+        rollback=merge(experiment,base)
+        # Assert - mutually exclusive affinity; preserve network baseline.
+        self.assertIn("CONFIG_CAMERA_CORE1=y",experiment)
+        self.assertIn("# CONFIG_CAMERA_CORE0 is not set",experiment)
+        self.assertIn("# CONFIG_CAMERA_NO_AFFINITY is not set",experiment)
+        self.assertIn("CONFIG_CAMERA_CORE0=y",rollback)
+        self.assertIn("# CONFIG_CAMERA_CORE1 is not set",rollback)
+        self.assertNotIn("CONFIG_CAMERA_CORE1=y",rollback)
+        for result in (experiment,rollback):
+            self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",result)
+            self.assertIn("CONFIG_ESP_WIFI_TX_BA_WIN=12",result)
+            self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",result)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",result)
+        self.assertEqual(merge(experiment,base+[overlay]).strip(),experiment.strip())
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

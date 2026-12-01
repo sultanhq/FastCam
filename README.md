@@ -1,4 +1,4 @@
-# FastCam v0.8.7 — native MJPEG
+# FastCam v0.8.8 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -50,3 +50,6 @@ Confirmed XGA Q2 repeated FB-OVF at stock 157286 bytes, then startup timeout. Th
 
 ## Selectable JPEG capacity (v0.8.7)
 The 150% experiment still produced XGA Q2 FB-OVF, EV-EOF-OVF and incomplete JPEG markers. `python tools/jpeg_buffer.py --percent 200` selects pixels*2/5; `--percent 250` selects pixels/2. With no argument the previous 150% profile is retained. Switching from any supported variant or undoing is hash-checked against exact stock driver. Use the same percentage with `--check` after building. Start with XGA Q2 at 200% (314572 bytes per buffer), only try 250% (393216) if necessary. Three UXGA buffers at 250% consume 2.88MB nominal PSRAM; avoid UXGA at that setting until memory headroom is validated. Larger buffers cannot correct event queue overflow, missing markers or bandwidth saturation; check serial logs and decoded output. No automatic application of patch by version number. CI builds 200% configuration.
+
+## Capture affinity experiment (v0.8.8)
+Pinned esp32-camera 2.1.3 defaults to camera task core0; ESP-IDF 5.4.2 defaults Wi-Fi to core0. The opt-in `cam-core1` overlay moves only the camera task to core1, using the existing driver Kconfig choice. Camera task priority stays configMAX_PRIORITIES-2; DMA and interrupt allocation unchanged. Base `mjpeg` restores core0. Check prior sdkconfig for camera and Wi-Fi affinity before applying, and verify `/api/network` fields `camera_task_core_config` and `wifi_task_core_config` (configured affinity, -1 unknown/no affinity). Do not claim actual interrupt or HTTP task affinity from these fields. Keep 200% JPEG patch applied and verify after build, direct NET-32 no staging. Test full XGA Q2 capture at24MHz against 12.641 FPS previous sample, inspect event/marker/FB errors; compare controlled repeated runs and full JSON. Then decoded streaming at Q10/8/6 in UXGA/XGA/SVGA. Camera task moving cores may change PSRAM contention; no guaranteed gain. CI builds core1 + 200% without staging. Reapply base without cam-core1 to roll back. LwIP IRAM stays separate until capture tested. No default quality or clock changes.

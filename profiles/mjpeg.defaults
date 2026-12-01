@@ -32,3 +32,8 @@ CONFIG_ESP_WIFI_TX_BA_WIN=6
 
 # CONFIG_FC_DIRECT_MJPEG is not set
 CONFIG_FC_MJPEG_STAGING_BYTES=0
+
+# Stock esp32-camera task affinity; reset experimental scheduling overlays.
+CONFIG_CAMERA_CORE0=y
+# CONFIG_CAMERA_CORE1 is not set
+# CONFIG_CAMERA_NO_AFFINITY is not set
