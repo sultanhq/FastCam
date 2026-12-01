@@ -128,8 +128,8 @@ void fc_observe(uint32_t capture_us,uint32_t parse_us,uint32_t send_us){
 static esp_err_t camera_open(void);
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
-bool fc_claim(void){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return false;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);esp_err_t e=camera_open();if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return false;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&quality_now,active.quality);
-return true;}
+esp_err_t fc_claim(void){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);esp_err_t e=camera_open();if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&quality_now,active.quality);
+return ESP_OK;}
 void fc_release(void){esp_err_t e=esp_camera_deinit();if(e!=ESP_OK)ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
 void fc_pace(int64_t start){int64_t left=1000000/active.fps-(esp_timer_get_time()-start);if(left>0){TickType_t t=pdMS_TO_TICKS((left+999)/1000);vTaskDelay(t?t:1);}}
@@ -162,11 +162,21 @@ static esp_err_t led_post(httpd_req_t *r){
 }
 static void led_init(void){led_lock=xSemaphoreCreateMutex();configASSERT(led_lock);ledc_timer_config_t t={.speed_mode=LEDC_HIGH_SPEED_MODE,.duty_resolution=LEDC_TIMER_10_BIT,.timer_num=LEDC_TIMER_1,.freq_hz=5000,.clk_cfg=LEDC_AUTO_CLK};ESP_ERROR_CHECK(ledc_timer_config(&t));ledc_channel_config_t c={.gpio_num=4,.speed_mode=LEDC_HIGH_SPEED_MODE,.channel=LEDC_CHANNEL_1,.timer_sel=LEDC_TIMER_1,.duty=0,.hpoint=0};ESP_ERROR_CHECK(ledc_channel_config(&c));ESP_ERROR_CHECK(led_set(0));configASSERT(xTaskCreate(led_watch,"led_guard",2048,NULL,3,NULL)==pdPASS);}
 // Raw JPEG diagnostic, not another video server. The video client owns the camera during playback.
+static esp_err_t claim_error(httpd_req_t *r,esp_err_t e){
+    if(e==ESP_ERR_INVALID_STATE){
+        httpd_resp_set_status(r,"409 Conflict");
+        return httpd_resp_sendstr(r,"Camera busy");
+    }
+    httpd_resp_set_status(r,"503 Service Unavailable");
+    char message[96];
+    snprintf(message,sizeof message,"Camera initialization failed: %s",esp_err_to_name(e));
+    return httpd_resp_sendstr(r,message);
+}
 static esp_err_t snapshot(httpd_req_t *r){
     char auth[128];size_t len=strlen(CONFIG_FC_LED_TOKEN);
     if(!len||len>=sizeof auth||httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)!=ESP_OK||strcmp(auth,CONFIG_FC_LED_TOKEN)){
         httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
-    if(!fc_claim()){httpd_resp_set_status(r,"409 Conflict");return httpd_resp_sendstr(r,"Stop video playback before requesting raw JPEG");}
+    esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
     camera_fb_t *fb=esp_camera_fb_get();
     if(!fb){fc_release();return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Capture failed");}
     httpd_resp_set_type(r,"image/jpeg");httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -178,7 +188,7 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
     char auth[128];size_t len=strlen(CONFIG_FC_LED_TOKEN);
     if(!len||len>=sizeof auth||httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)!=ESP_OK||strcmp(auth,CONFIG_FC_LED_TOKEN)){
         httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
-    if(!fc_claim()){httpd_resp_set_status(r,"409 Conflict");return httpd_resp_sendstr(r,"Stop video playback before benchmarking");}
+    esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
     unsigned count=0,failed=0;size_t bytes=0;
     unsigned width=0,height=0;size_t max_jpeg=0;
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
@@ -248,7 +258,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.9\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.10\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -445,7 +455,7 @@ static char *stage_start(void){
     return stage;
 }
 static esp_err_t mjpeg(httpd_req_t *r){
-    if(!fc_claim()){httpd_resp_set_status(r,"503 Service Unavailable");return httpd_resp_sendstr(r,"Camera busy or unavailable");}
+    esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
     configure_video_socket(r);
     atomic_store(&streaming,true);
 #ifdef CONFIG_FC_DIRECT_MJPEG

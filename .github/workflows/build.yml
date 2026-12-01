@@ -22,9 +22,12 @@ jobs:
           python -m compileall -q custom_components/fastcam
           python tests/test_dma_patch.py
           python tests/test_jpeg_buffer.py
+          python tests/test_quality_matrix.py
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults;profiles/cam-core1.defaults;profiles/net-iram.defaults' set-target esp32
           grep -qx 'CONFIG_CAMERA_CORE1=y' sdkconfig
           grep -qx 'CONFIG_LWIP_IRAM_OPTIMIZATION=y' sdkconfig
           python tools/jpeg_buffer.py --percent 200
+          python tools/dma_ring.py
           idf.py build
           python tools/jpeg_buffer.py --percent 200 --check
+          python tools/dma_ring.py --check
