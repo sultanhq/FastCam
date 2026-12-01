@@ -227,3 +227,21 @@ Pinned esp32-camera v2.1.3 Kconfig CAMERA_TASK_PINNED_TO_CORE defaults CAMERA_CO
 
 ### v0.8.10 automated testing and isolated DMA ring experiment
 Preserve known v0.8.9 baseline (200% JPEG, core1, basic IRAM, direct NET32). Driver JPEG ring hardcoded8x4096, queue7; opt-in exact source hash verified patch selects10x4096 (40960 bytes, queue9), no IRQ frequency/block size/filter/clock changes. Additional8192 bytes internal DMA plus descriptors/queue; monitor heap and stability. Stock default remains unchanged without patch; serial verifies. New quality_matrix.py automates quick4/full10 cases, 3 capture benchmarks, FFmpeg wall-clock60s, retries, per-case errors/logs/metrics, summary and settings restoration; no raw video or tokens saved. Test same scene before/after, evaluate decoder output and driver errors; warning count not corrupted frame count. Claim errors distinct busy409/init503. CI tests runner helpers and ring transform/build; hardware comparison and exact DMA error counters outstanding.
+
+### v0.8.10 DMA40 full quality matrix (2026-12-01)
+Boot confirms app0.8.10, ESP32-D0WD-V3 rev3.1 CPU240, flash4MB DIO40, 8MB physical PSRAM/4MB mapped at40MHz, firmware978992 bytes in 1MiB factory partition, WiFi core0 and basic LWIP IRAM enabled, PS disabled. User summary saved benchmark-results/DMA40-20261201T231140425259Z. Ring40KiB inferred from requested build/label; actual camera serial allocation not supplied.
+
+| Mode | Median capture FPS | FFmpeg wall FPS | Warning lines | Mean sent JPEG KB | Status |
+|---|---:|---:|---:|---:|---|
+| UXGA Q10 20MHz cap12 |12.507|11.426|3|103.3|completed_window/warnings/send-fail|
+| UXGA Q8 20MHz cap12 |12.302|11.265|0|117.0|completed_window/send-fail|
+| UXGA Q6 20MHz cap12 |12.104|3.612|0|265.1|completed_window/errors/send-fail|
+| UXGA Q10 24MHz cap15 |14.997|5.318|3|197.9|completed_window/warnings/send-fail|
+| XGA Q10 24MHz cap15 |14.996|14.620|0|33.0|completed_window/send-fail|
+| XGA Q8 24MHz cap15 |14.997|14.623|0|45.6|completed_window/send-fail|
+| XGA Q6 24MHz cap15 |14.996|11.602|2|105.4|completed_window/warnings/send-fail|
+| SVGA Q10 24MHz cap30 |29.987|29.297|0|19.3|completed_window/send-fail|
+| SVGA Q8 24MHz cap30 |29.988|28.979|0|44.6|completed_window/send-fail|
+| SVGA Q6 24MHz cap30 |29.988|29.031|0|29.4|completed_window/send-fail|
+
+Provisional best tested no-decoder-warning near-target modes UXGA Q8/20MHz/12 cap, XGA Q8/24MHz/15, SVGA Q6/24MHz/30. UXGA Q8 wall FPS ~95% above prior346/60; Q6 regressed, with 265.1KB mean sent frame requiring25.45Mbps at12FPS, greater than prior idle synthetic PSRAM19.48Mbps. Different scene/JPEG sizes, startup duration and host metrics mean no isolated attribution to ring. All rows send-fail because counter delta includes intentional FFmpeg shutdown (potentially expected final failed send); actual counts and errors not provided, do not assume all failures teardown. Warning lines not corrupted-frame counts; no exact driver counters or ring serial verification. Need compact JSON deltas and UXGA Q6 errors, serial evidence, matched 32/40KiB repeats before promoting ring; retain preferred quality settings provisionally. No firmware change.
