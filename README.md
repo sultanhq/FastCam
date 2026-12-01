@@ -1,4 +1,4 @@
-# FastCam v0.8.4 — native MJPEG
+# FastCam v0.8.5 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -41,3 +41,6 @@ Apply `mjpeg net-stable net-direct net-stage4` for a 4 KiB staging experiment; r
 
 ## CIF/QVGA capture exploration (v0.8.4)
 Two new resolution values, 5 = CIF 400x296 and 6 = QVGA 320x240, select the existing esp32-camera 2.1.3 CIF readout path. Existing IDs 0–4 and NVS blob layout are unchanged. FPS cap accepts 1–60; defaults and current pacing implementation are unchanged. Higher cap does not change sensor timing. Web and optional HA controls expose the new values; upgrade firmware before selecting new options in HA. Sensor 60 FPS is a specified CIF mode limit, not a measured FastCam result. See [sensor research and benchmark plan](docs/SENSOR-MODES.md). No driver register writes, clock changes or network profile changes were added. Use existing `mjpeg net-stable net-direct` profile. Restore resolution0–4 and fps<=30 before downgrading to old firmware to preserve saved settings.
+
+## JPEG quality exploration (v0.8.5)
+The authenticated settings API, web UI and HA controls accept JPEG quality 0–63. Q0–9 are experimental; Q0 is not lossless. Default Q16, NVS layout, resolution IDs, sensor timing, JPEG buffer allocation and network settings are unchanged. Driver auto JPEG capacity is width × height / 5 bytes per buffer; high-detail scenes at low Q can overflow. Test Q10,8,6,4,2,0 in descending order using fixed scene/light, capture-only and decoded streaming measurements. If capture fails, frame corruption occurs or the stream stalls, restore Q10 via the control endpoint before retrying. Keep Frigate stopped when using a separate FFmpeg consumer. Restore Q10–40 before firmware downgrade. Upgrade camera firmware before using the new HA range. No hardware performance improvement is claimed until tested.

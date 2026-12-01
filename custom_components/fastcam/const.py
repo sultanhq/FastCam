@@ -3,7 +3,7 @@ DOMAIN = "fastcam"
 PLATFORMS = ["camera", "number", "select", "switch", "sensor", "binary_sensor", "light", "button"]
 NUMBERS = {
     "fps": ("FPS limit", 1, 60),
-    "quality": ("JPEG compression", 10, 40),
+    "quality": ("JPEG compression", 0, 63),
     "brightness": ("Brightness", -2, 2),
     "contrast": ("Contrast", -2, 2),
     "saturation": ("Saturation", -2, 2),

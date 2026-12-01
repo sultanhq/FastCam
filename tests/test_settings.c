@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdio.h>
 #include "../main/settings.h"
 int main(void){
     // Arrange - valid known reference profile.
@@ -27,5 +28,20 @@ int main(void){
     assert(!fc_settings_parse(&old,bad_fps,&out)&&!memcmp(&old,&out,sizeof old));
     char bad_res[]="resolution=7";out=old;
     assert(!fc_settings_parse(&old,bad_res,&out)&&!memcmp(&old,&out,sizeof old));
+    // Arrange - exercise the entire newly supported JPEG quality range.
+    const int qualities[]={0,2,4,6,8,10,40,63};
+    for(size_t i=0;i<sizeof qualities/sizeof qualities[0];i++){
+        char body[16];snprintf(body,sizeof body,"quality=%d",qualities[i]);
+        // Act
+        bool accepted=fc_settings_parse(&old,body,&out);
+        // Assert
+        assert(accepted&&out.quality==qualities[i]&&out.resolution==old.resolution&&out.version==old.version);
+    }
+    // Arrange - reject invalid quality even after a valid field.
+    char too_low[]="resolution=1\nquality=-1";out=old;
+    // Act / Assert
+    assert(!fc_settings_parse(&old,too_low,&out)&&!memcmp(&old,&out,sizeof old));
+    char too_high[]="quality=64";out=old;
+    assert(!fc_settings_parse(&old,too_high,&out)&&!memcmp(&old,&out,sizeof old));
     return 0;
 }

@@ -8,14 +8,14 @@
 <form id="settings"></form>
 <button id="save">Save settings</button><button id="refresh">Refresh</button><button id="reset">Restore firmware defaults</button>
 <label>Flash LED (%) <input type="number" id="led" min="0" max="25" value="0"></label><button id="flash">Set LED</button>
-<small>Saving changed camera settings ends the current video connection. Reconnect to apply them. 24 MHz is experimental; 20 MHz is the reference. No automatic video preview or background polling.</small>
+<small>Saving changed camera settings ends the current video connection. Reconnect to apply them. 24 MHz is experimental; 20 MHz is the reference. JPEG quality below 10 is experimental: larger frames may overflow buffers or reduce frame rate. Q0 is not lossless. Restore Q10 if capture or streaming fails. No automatic video preview or background polling.</small>
 <p id="message" role="status"></p></main>
 <script>
 const $=id=>document.getElementById(id);
 const fields=[
 ["resolution","Resolution",[[0,"640 × 480"],[1,"800 × 600"],[2,"1024 × 768"],[3,"1280 × 720 (cropped)"],[4,"1600 × 1200"],[5,"400 × 296 (CIF, experimental)"],[6,"320 × 240 (QVGA, experimental)"]]],
 ["xclk","Sensor clock",[[20,"20 MHz"],[24,"24 MHz (experimental)"]]],
-["fps","FPS cap",1,60],["quality","JPEG compression (lower = better)",10,40],
+["fps","FPS cap",1,60],["quality","JPEG compression (lower = better)",0,63],
 ["brightness","Brightness",-2,2],["contrast","Contrast",-2,2],["saturation","Saturation",-2,2],
 ["wb_mode","White balance",[[0,"Auto"],[1,"Sunny"],[2,"Cloudy"],[3,"Office"],[4,"Home"]]],
 ["ae_level","Exposure compensation",-2,2],["hmirror","Horizontal mirror",[[0,"Off"],[1,"On"]]],

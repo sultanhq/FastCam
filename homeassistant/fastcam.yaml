@@ -68,8 +68,8 @@ template:
               entity_id: sensor.fastcam_status
       - name: FastCam JPEG compression
         unique_id: fastcam_manual_quality
-        min: 10
-        max: 40
+        min: 0
+        max: 63
         step: 1
         availability: "{{ state_attr('sensor.fastcam_status', 'quality') is not none }}"
         state: "{{ state_attr('sensor.fastcam_status', 'quality') | int(0) }}"

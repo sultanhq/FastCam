@@ -41,8 +41,12 @@ config FC_TIMING_DIAGNOSTICS
         the existing authenticated idle benchmark. No streaming overhead.
 config FC_QUALITY
     int "JPEG quality (lower is better)"
-    range 10 40
+    range 0 63
     default 16
+    help
+        Values below 10 are experimental and may exceed JPEG frame
+        buffer capacity or available network throughput. Zero is not
+        lossless. Existing defaults are unchanged.
 config FC_BUFFERS
     int "Frame buffers"
     range 1 3
