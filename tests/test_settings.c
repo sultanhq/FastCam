@@ -13,5 +13,19 @@ int main(void){
     char fractional[]="fps=2.5";assert(!fc_settings_parse(&old,fractional,&out));
     char fractional_clock[]="xclk=21";assert(!fc_settings_parse(&old,fractional_clock,&out));
     char invalid[]="quality=9999999999999999999999";assert(!fc_settings_parse(&old,invalid,&out));
+    // Arrange - retain existing persistent setting IDs and blob version.
+    char cif[]="resolution=5\nfps=60";
+    // Act
+    assert(fc_settings_parse(&old,cif,&out));
+    // Assert
+    assert(out.version==1 && out.resolution==5 && out.fps==60);
+    // Arrange / Act / Assert - QVGA and maximum valid FPS.
+    char qvga[]="resolution=6\nfps=60";
+    assert(fc_settings_parse(&old,qvga,&out)&&out.resolution==6&&out.fps==60);
+    // Arrange / Act / Assert - reject out-of-range settings atomically.
+    char bad_fps[]="resolution=5\nfps=61";out=old;
+    assert(!fc_settings_parse(&old,bad_fps,&out)&&!memcmp(&old,&out,sizeof old));
+    char bad_res[]="resolution=7";out=old;
+    assert(!fc_settings_parse(&old,bad_res,&out)&&!memcmp(&old,&out,sizeof old));
     return 0;
 }

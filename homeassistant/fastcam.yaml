@@ -54,7 +54,7 @@ template:
       - name: FastCam FPS limit
         unique_id: fastcam_manual_fps
         min: 1
-        max: 30
+        max: 60
         step: 1
         availability: "{{ state_attr('sensor.fastcam_status', 'fps') is not none }}"
         state: "{{ state_attr('sensor.fastcam_status', 'fps') | int(0) }}"
@@ -175,13 +175,13 @@ template:
       - name: FastCam Resolution
         unique_id: fastcam_manual_resolution
         availability: "{{ state_attr('sensor.fastcam_status', 'resolution') is not none }}"
-        options: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200'}.values() | list }}"
-        state: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200'}.get(state_attr('sensor.fastcam_status', 'resolution') | int(-1)) }}"
+        options: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200', 5: '400 x 296 (CIF)', 6: '320 x 240 (QVGA)'}.values() | list }}"
+        state: "{{ {0: '640 x 480', 1: '800 x 600', 2: '1024 x 768', 3: '1280 x 720', 4: '1600 x 1200', 5: '400 x 296 (CIF)', 6: '320 x 240 (QVGA)'}.get(state_attr('sensor.fastcam_status', 'resolution') | int(-1)) }}"
         select_option:
           - action: rest_command.fastcam_setting
             data:
               key: resolution
-              value: "{{ {'640 x 480': 0, '800 x 600': 1, '1024 x 768': 2, '1280 x 720': 3, '1600 x 1200': 4}[option] }}"
+              value: "{{ {'640 x 480': 0, '800 x 600': 1, '1024 x 768': 2, '1280 x 720': 3, '1600 x 1200': 4, '400 x 296 (CIF)': 5, '320 x 240 (QVGA)': 6}[option] }}"
           - action: homeassistant.update_entity
             target:
               entity_id: sensor.fastcam_status

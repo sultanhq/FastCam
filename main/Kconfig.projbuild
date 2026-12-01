@@ -6,8 +6,8 @@ config FC_PASSWORD
     string "Wi-Fi password"
     default ""
 config FC_RESOLUTION
-    int "Resolution (0=VGA, 1=SVGA, 2=XGA, 3=HD, 4=UXGA)"
-    range 0 4
+    int "Resolution (0=VGA, 1=SVGA, 2=XGA, 3=HD, 4=UXGA, 5=CIF, 6=QVGA)"
+    range 0 6
     default 1
 config FC_WB_MODE
     int "White balance (0=Auto, 1=Sunny, 2=Cloudy, 3=Office, 4=Home)"
@@ -22,8 +22,8 @@ config FC_BRIGHTNESS
     range -2 2
     default 0
 config FC_FPS
-    int "Maximum transmitted FPS"
-    range 1 30
+    int "Maximum transmitted FPS (up to 60 for CIF/QVGA experiments)"
+    range 1 60
     default 15
 config FC_XCLK
     int "Sensor XCLK (MHz)"

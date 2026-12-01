@@ -2,7 +2,7 @@
 DOMAIN = "fastcam"
 PLATFORMS = ["camera", "number", "select", "switch", "sensor", "binary_sensor", "light", "button"]
 NUMBERS = {
-    "fps": ("FPS limit", 1, 30),
+    "fps": ("FPS limit", 1, 60),
     "quality": ("JPEG compression", 10, 40),
     "brightness": ("Brightness", -2, 2),
     "contrast": ("Contrast", -2, 2),
@@ -12,7 +12,7 @@ NUMBERS = {
     "agc_gain": ("Manual gain (auto off)", 0, 30),
 }
 SELECTS = {
-    "resolution": ("Resolution", {0: "640 x 480", 1: "800 x 600", 2: "1024 x 768", 3: "1280 x 720", 4: "1600 x 1200"}),
+    "resolution": ("Resolution", {0: "640 x 480", 1: "800 x 600", 2: "1024 x 768", 3: "1280 x 720", 4: "1600 x 1200", 5: "400 x 296 (CIF)", 6: "320 x 240 (QVGA)"}),
     "xclk": ("Sensor clock", {20: "20 MHz", 24: "24 MHz (experimental)"}),
     "wb_mode": ("White balance", {0: "Auto", 1: "Sunny", 2: "Cloudy", 3: "Office", 4: "Home"}),
 }
