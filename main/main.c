@@ -72,6 +72,8 @@ static bool authorized(httpd_req_t *r){
     return n && n<sizeof auth && httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)==ESP_OK && !strcmp(auth,CONFIG_FC_LED_TOKEN);
 }
 static atomic_uint frames=0, failures=0;
+static atomic_uint stream_capture_failures=0, stream_write_failures=0;
+extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 static atomic_uint bytes_kib=0;
 static size_t byte_remainder=0;
 static atomic_uint stream_mfps=0, stream_bps=0, cpu0=0, cpu1=0;
@@ -139,6 +141,12 @@ static esp_err_t status(httpd_req_t *r){char s[2048];wifi_ap_record_t ap={0};int
     snprintf(s+used,sizeof s-used,"fastcam_cpu_temperature_valid %d\nfastcam_cpu_usage_valid %d\nfastcam_stream_fps %.3f\nfastcam_jpeg_bitrate_bps %u\nfastcam_cpu_frequency_mhz %d\nfastcam_free_internal_heap_bytes %u\nfastcam_min_free_internal_heap_bytes %u\n",atomic_load(&temperature_valid),atomic_load(&cpu_valid),atomic_load(&stream_mfps)/1000.0,atomic_load(&stream_bps),CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
     used=strlen(s);if(atomic_load(&temperature_valid))snprintf(s+used,sizeof s-used,"fastcam_cpu_temperature_celsius %.1f\n",atomic_load(&temperature_tenths)/10.0);
     used=strlen(s);if(atomic_load(&cpu_valid))snprintf(s+used,sizeof s-used,"fastcam_cpu0_usage_percent %u\nfastcam_cpu1_usage_percent %u\n",atomic_load(&cpu0),atomic_load(&cpu1));
+    used=strlen(s);
+    snprintf(s+used,sizeof s-used,"fastcam_stream_capture_failures_total %u\nfastcam_stream_write_failures_total %u\nfastcam_driver_diagnostics %d\n",atomic_load(&stream_capture_failures),atomic_load(&stream_write_failures),fastcam_driver_stats!=NULL);
+    if(fastcam_driver_stats){
+        uint32_t d[9];fastcam_driver_stats(d);used=strlen(s);
+        snprintf(s+used,sizeof s-used,"fastcam_dma_eof_overflows_total %u\nfastcam_dma_vsync_overflows_total %u\nfastcam_frame_buffer_overflows_total %u\nfastcam_jpeg_bad_soi_total %u\nfastcam_jpeg_missing_eoi_total %u\nfastcam_camera_timeouts_total %u\nfastcam_dma_ring_bytes %u\nfastcam_dma_block_bytes %u\nfastcam_jpeg_buffer_bytes %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],(unsigned)d[8]);
+    }
     httpd_resp_set_type(r,"text/plain; version=0.0.4");return httpd_resp_sendstr(r,s);}
 static SemaphoreHandle_t led_lock;
 static unsigned led_level;
@@ -258,7 +266,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.10\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.11\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -475,11 +483,11 @@ static esp_err_t mjpeg(httpd_req_t *r){
         int64_t start=esp_timer_get_time();
         camera_fb_t *fb=esp_camera_fb_get();
         int64_t captured=esp_timer_get_time();
-        if(!fb){fc_count(0,false);if(++bad>=3){e=ESP_FAIL;break;}continue;}
+        if(!fb){atomic_fetch_add(&stream_capture_failures,1);fc_count(0,false);if(++bad>=3){e=ESP_FAIL;break;}continue;}
         size_t len=fb->len;
         // esp32-camera checks JPEG boundaries; confirm framing in O(1).
         if(!fc_jpeg_framed(fb->buf,len)){
-            fc_count(0,false);esp_camera_fb_return(fb);if(++bad>=3){e=ESP_FAIL;break;}continue;
+            atomic_fetch_add(&stream_capture_failures,1);fc_count(0,false);esp_camera_fb_return(fb);if(++bad>=3){e=ESP_FAIL;break;}continue;
         }
         // Only switch between frames; never replay a partially sent JPEG.
         if(stage && heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)<FC_STAGE_RESERVE){
@@ -495,7 +503,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
         }
         int64_t finished=esp_timer_get_time();
         esp_camera_fb_return(fb);
-        if(e!=ESP_OK){fc_count(0,false);break;}
+        if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
         if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,finished-captured);fc_pace(start);
     }

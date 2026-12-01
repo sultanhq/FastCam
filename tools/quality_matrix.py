@@ -23,7 +23,12 @@ from record_benchmark import metrics
 FIELDS = ("resolution", "quality", "xclk", "fps")
 QUICK = [(4, 10, 20, 12), (4, 8, 20, 12), (4, 6, 20, 12), (4, 10, 24, 15)]
 FULL = QUICK + [(r, q, 24, fps) for r, fps in ((2, 15), (1, 30)) for q in (10, 8, 6)]
+FINE = FULL + [(4,q,20,12) for q in (9,7)] + [(4,q,24,15) for q in (9,8)] + [(2,q,24,15) for q in (9,7)] + [(1,q,24,30) for q in (4,2)]
 NAMES = {4: "UXGA", 2: "XGA", 1: "SVGA"}
+DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_total",
+             "fastcam_frame_buffer_overflows_total", "fastcam_jpeg_bad_soi_total",
+             "fastcam_jpeg_missing_eoi_total", "fastcam_camera_timeouts_total",
+             "fastcam_stream_capture_failures_total", "fastcam_stream_write_failures_total")
 
 
 def request(host, path, token=None, settings=None):
@@ -67,6 +72,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -134,6 +140,7 @@ def run_case(host, token, case, args, folder):
             raise RuntimeError("Settings did not match request")
         time.sleep(10)
         row["network_before"] = request(host, "/api/network")
+        capture_before = metrics(host)
         for i in range(args.captures):
             for attempt in range(2):
                 try:
@@ -148,6 +155,7 @@ def run_case(host, token, case, args, folder):
         if row["captures"]:
             row["median_capture_fps"] = statistics.median(c["capture_only_fps"] for c in row["captures"])
         idle(host)
+        row["capture_counters"] = counter_delta(capture_before, metrics(host))
         row["stream"] = decode(host, args.seconds, folder / (label + "-ffmpeg.log"))
         row["network_after"] = request(host, "/api/network")
         row["settings_after"] = request(host, "/api/settings")
@@ -159,7 +167,7 @@ def run_case(host, token, case, args, folder):
 
 
 def summary(rows):
-    lines = ["Mode                      Capture   Decode  Warnings   Sent KB  Status"]
+    lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent KB  Status"]
     for row in rows:
         stream = row.get("stream", {})
         cap = row.get("median_capture_fps")
@@ -169,19 +177,47 @@ def summary(rows):
             status += "/errors"
         if stream.get("warning_lines"):
             status += "/warnings"
-        if stream.get("counter_delta", {}).get("fastcam_failed_frames_total", 0):
-            status += "/send-fail"
+        counters = stream.get("counter_delta", {})
+        writes = counters.get("fastcam_stream_write_failures_total")
+        if writes == 1 and stream.get("status") == "completed_window":
+            status += "/final-write?"
+        elif writes:
+            status += "/write-fail"
+        if counters.get("fastcam_stream_capture_failures_total"):
+            status += "/capture-fail"
+        if writes is None and counters.get("fastcam_failed_frames_total", 0):
+            status += "/legacy-fail"
+        diag = " ".join(f"{counters.get(k, '-'):>5}" for k in DIAG_KEYS)
         lines.append(f"{row['label']:<26} {cap if cap is not None else '-':>7} "
-                     f"{stream.get('wall_fps', '-'):>8} {stream.get('warning_lines', '-'):>9} "
+                     f"{stream.get('wall_fps', '-'):>8} {stream.get('warning_lines', '-'):>5} {diag} "
                      f"{round(size/1000,1) if size is not None else '-':>9}  {status}")
+    return "\n".join(lines)
+
+
+def compare(rows, baseline):
+    previous = {}
+    for path in baseline.glob("*fps.json"):
+        row = json.loads(path.read_text())
+        previous[row["label"]] = row
+    lines = ["Matched baseline comparison (wall-clock decode FPS; different scenes may confound)"]
+    for row in rows:
+        old = previous.get(row["label"], {}).get("stream", {})
+        new = row.get("stream", {})
+        if old.get("wall_fps") is not None and new.get("wall_fps") is not None:
+            lines.append(f"{row['label']}: {old['wall_fps']:.3f} -> {new['wall_fps']:.3f} FPS "
+                         f"({new['wall_fps']-old['wall_fps']:+.3f}); "
+                         f"warnings {old.get('warning_lines','-')} -> {new.get('warning_lines','-')}")
+    if len(lines) == 1:
+        lines.append("No matching results")
     return "\n".join(lines)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
-    p.add_argument("--preset", choices=("quick", "full"), default="quick")
+    p.add_argument("--preset", choices=("quick", "full", "fine"), default="quick")
     p.add_argument("--label", default="quality")
+    p.add_argument("--baseline", type=Path)
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
     p.add_argument("--output", type=Path, default=Path("benchmark-results"))
@@ -190,6 +226,8 @@ def main():
         p.error("seconds 10–600; captures 1–5")
     if not a.label or not all(c.isascii() and (c.isalnum() or c in "-_") for c in a.label):
         p.error("label must contain only ASCII letters, numbers, hyphens or underscores")
+    if a.baseline and not a.baseline.is_dir():
+        p.error("baseline directory does not exist")
     if not shutil.which("ffmpeg"):
         p.error("ffmpeg is required")
     token = os.environ.get("FASTCAM_TOKEN") or getpass.getpass("FastCam token: ")
@@ -201,7 +239,7 @@ def main():
     (folder / "initial.json").write_text(json.dumps({"settings": initial, "network": request(a.host, "/api/network")}, indent=2))
     rows = []
     try:
-        for case in (QUICK if a.preset == "quick" else FULL):
+        for case in {"quick": QUICK, "full": FULL, "fine": FINE}[a.preset]:
             rows.append(run_case(a.host, token, case, a, folder))
             print(summary(rows[-1:]), flush=True)
             time.sleep(10)
@@ -212,6 +250,8 @@ def main():
         except Exception as exc:
             print(f"WARNING: settings restoration failed: {exc}", flush=True)
         report = summary(rows)
+        if a.baseline:
+            report += "\n\n" + compare(rows, a.baseline)
         (folder / "summary.txt").write_text(report + "\n")
         print("\n" + report + "\nSaved: " + str(folder), flush=True)
 

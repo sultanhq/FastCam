@@ -7,6 +7,7 @@ Without --percent the original 150% experiment is selected.
 import argparse
 from pathlib import Path
 from packed_dma import git_blob_sha
+from camera_diagnostics import strip_diagnostics
 
 UPSTREAM_BLOB = "768d93ae87c277b101ba97b28a7da8586c8ea509"
 OLD = """#ifdef CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO
@@ -45,11 +46,11 @@ def main():
                    default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
     args = p.parse_args()
     source = args.driver.read_bytes().decode("utf-8")
-    stock = transform(source, True)
+    stock = transform(strip_diagnostics(source), True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 cam_hal.c; no changes made")
     if args.check:
-        if source != transform(stock, percent=args.percent):
+        if strip_diagnostics(source) != transform(stock, percent=args.percent):
             raise SystemExit("Requested JPEG buffer experiment is not applied")
         print(f"{args.percent}% JPEG auto buffer patch verified")
         return

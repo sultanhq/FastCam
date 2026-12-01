@@ -27,7 +27,9 @@ jobs:
           grep -qx 'CONFIG_CAMERA_CORE1=y' sdkconfig
           grep -qx 'CONFIG_LWIP_IRAM_OPTIMIZATION=y' sdkconfig
           python tools/jpeg_buffer.py --percent 200
-          python tools/dma_ring.py
+          python tools/camera_diagnostics.py
+          python tools/dma_ring.py --block-kib 8
           idf.py build
           python tools/jpeg_buffer.py --percent 200 --check
-          python tools/dma_ring.py --check
+          python tools/camera_diagnostics.py --check
+          python tools/dma_ring.py --block-kib 8 --check

@@ -13,15 +13,16 @@ OLD = """        cam->dma_half_buffer_cnt = 8;
         cam->dma_node_buffer_size = 2048;
         cam->dma_half_buffer_size = cam->dma_node_buffer_size * 2;"""
 NEW = OLD.replace("dma_half_buffer_cnt = 8;", "dma_half_buffer_cnt = 10;")
+BLOCK8 = OLD.replace("dma_half_buffer_cnt = 8;", "dma_half_buffer_cnt = 5;").replace("dma_node_buffer_size * 2;", "dma_node_buffer_size * 4;")
 
 
-def transform(source, undo=False):
-    old, new = (NEW, OLD) if undo else (OLD, NEW)
-    if source.count(new) == 1 and old not in source:
-        return source
-    if source.count(old) != 1 or new in source:
+def transform(source, undo=False, block_kib=4):
+    if block_kib not in (4, 8):
+        raise ValueError("Unsupported DMA block size")
+    matches = [(s, source.count(s)) for s in (OLD, NEW, BLOCK8) if s in source]
+    if len(matches) != 1 or matches[0][1] != 1:
         raise ValueError("Unexpected DMA ring source; no changes made")
-    return source.replace(old, new, 1)
+    return source.replace(matches[0][0], OLD if undo else (NEW if block_kib == 4 else BLOCK8), 1)
 
 
 def main():
@@ -29,6 +30,7 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--undo", action="store_true")
     mode.add_argument("--check", action="store_true")
+    p.add_argument("--block-kib", type=int, choices=(4, 8), default=4)
     p.add_argument("--driver", type=Path,
                    default=Path("managed_components/espressif__esp32-camera/target/esp32/ll_cam.c"))
     a = p.parse_args()
@@ -37,13 +39,13 @@ def main():
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 ll_cam.c; no changes made")
     if a.check:
-        if source != transform(stock):
+        if source != transform(stock, block_kib=a.block_kib):
             raise SystemExit("40KiB DMA ring not applied")
     else:
-        updated = transform(source, a.undo)
+        updated = transform(source, a.undo, a.block_kib)
         if updated != source:
             a.driver.write_bytes(updated.encode("utf-8"))
-    print("Stock 32KiB DMA ring" if a.undo else "Experimental 40KiB DMA ring verified")
+    print("Stock 32KiB DMA ring" if a.undo else f"Experimental 40KiB ring, {a.block_kib}KiB blocks verified")
 
 
 if __name__ == "__main__":
