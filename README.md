@@ -1,4 +1,4 @@
-# FastCam v0.8.5 — native MJPEG
+# FastCam v0.8.6 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -44,3 +44,6 @@ Two new resolution values, 5 = CIF 400x296 and 6 = QVGA 320x240, select the exis
 
 ## JPEG quality exploration (v0.8.5)
 The authenticated settings API, web UI and HA controls accept JPEG quality 0–63. Q0–9 are experimental; Q0 is not lossless. Default Q16, NVS layout, resolution IDs, sensor timing, JPEG buffer allocation and network settings are unchanged. Driver auto JPEG capacity is width × height / 5 bytes per buffer; high-detail scenes at low Q can overflow. Test Q10,8,6,4,2,0 in descending order using fixed scene/light, capture-only and decoded streaming measurements. If capture fails, frame corruption occurs or the stream stalls, restore Q10 via the control endpoint before retrying. Keep Frigate stopped when using a separate FFmpeg consumer. Restore Q10–40 before firmware downgrade. Upgrade camera firmware before using the new HA range. No hardware performance improvement is claimed until tested.
+
+## Experimental larger JPEG buffers (v0.8.6)
+Confirmed XGA Q2 repeated FB-OVF at stock 157286 bytes, then startup timeout. The opt-in `tools/jpeg_buffer.py` applies a reversible, exact upstream blob-verified patch to esp32-camera v2.1.3 `cam_hal.c` after reconfigure. It changes only the auto JPEG receive/frame capacity from pixels/5 to pixels*3/10 (150%); no fixed custom size or driver timing change. Use `python tools/jpeg_buffer.py` after `idf.py reconfigure`, then `idf.py build`, `python tools/jpeg_buffer.py --check`, and flash. Ensure automatic JPEG sizing is enabled (`CONFIG_CAMERA_JPEG_MODE_FRAME_SIZE_AUTO=y`). Recheck serial allocation sizes after flash (UXGA576000, XGA235929, SVGA144000, VGA92160 bytes). Stock remains default unless the patch is applied; firmware version alone does not identify buffer sizing. Undo with `python tools/jpeg_buffer.py --undo`, rebuild and flash. A component refresh may restore stock source; check patch and serial allocation. This experiment consumes more PSRAM, and larger receive capacity changes derived DMA copy counts. Compare capture failures, decoded JPEGs, PSRAM heap and throughput. No claim of Q2/Q0 success until hardware results. CI builds the patched variant. Do not use alongside experimental packed DMA changes during the comparison.
