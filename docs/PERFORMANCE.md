@@ -245,3 +245,21 @@ Boot confirms app0.8.10, ESP32-D0WD-V3 rev3.1 CPU240, flash4MB DIO40, 8MB physic
 | SVGA Q6 24MHz cap30 |29.988|29.031|0|29.4|completed_window/send-fail|
 
 Provisional best tested no-decoder-warning near-target modes UXGA Q8/20MHz/12 cap, XGA Q8/24MHz/15, SVGA Q6/24MHz/30. UXGA Q8 wall FPS ~95% above prior346/60; Q6 regressed, with 265.1KB mean sent frame requiring25.45Mbps at12FPS, greater than prior idle synthetic PSRAM19.48Mbps. Different scene/JPEG sizes, startup duration and host metrics mean no isolated attribution to ring. All rows send-fail because counter delta includes intentional FFmpeg shutdown (potentially expected final failed send); actual counts and errors not provided, do not assume all failures teardown. Warning lines not corrupted-frame counts; no exact driver counters or ring serial verification. Need compact JSON deltas and UXGA Q6 errors, serial evidence, matched 32/40KiB repeats before promoting ring; retain preferred quality settings provisionally. No firmware change.
+
+### DMA40 full matrix counter follow-up (2026-12-01)
+User supplied complete per-case stream counter summary (same DMA40-20261201T231140425259Z folder):
+
+| Mode | Sent frames | Failed counter delta | Approx payload Mbps |
+|---|---:|---:|---:|
+| SVGA Q10 24MHz cap30 |1760|1|4.536|
+| SVGA Q6 24MHz cap30 |1744|1|6.838|
+| SVGA Q8 24MHz cap30 |1741|1|10.350|
+| UXGA Q10 20MHz cap12 |688|1|9.453|
+| UXGA Q10 24MHz cap15 |322|1|8.447|
+| UXGA Q6 20MHz cap12 |219|1|7.694|
+| UXGA Q8 20MHz cap12 |678|1|10.561|
+| XGA Q10 24MHz cap15 |880|1|3.862|
+| XGA Q6 24MHz cap15 |699|1|9.802|
+| XGA Q8 24MHz cap15 |880|1|5.339|
+
+All ten counter deltas exactly1, completed measurement windows, consistent with final intentional FFmpeg disconnect, not proof of cause. UXGA Q6 capture2 attempt1 HTTP503 Camera initialization failed ESP_FAIL; retry succeeded per full matrix capture median (no other errors listed). Max observed payload10.561Mbps ~54.2% of earlier idle synthetic PSRAM19.48075Mbps, not measured link utilisation or proof of bottleneck. Lower-rate cases have lower frame size requirements or dropped cadence. Next instrument capture-stage driver faults and separate transport termination counters; compare DMA40/stock matched and isolate concurrent capture/send. No firmware change.
