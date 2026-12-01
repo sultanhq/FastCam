@@ -65,6 +65,23 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",result)
             self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",result)
         self.assertEqual(merge(experiment,base+[overlay]).strip(),experiment.strip())
+    def test_iram_overlay_and_rollback(self):
+        # Arrange - retain the current direct network and capture affinity.
+        base=[(ROOT/"profiles"/name).read_text() for name in ("mjpeg.defaults","net-stable.defaults","net-direct.defaults","cam-core1.defaults")]
+        overlay=(ROOT/"profiles"/"net-iram.defaults").read_text()
+        # Act
+        enabled=merge("",base+[overlay])
+        restored=merge(enabled,base)
+        # Assert - independent reversible experiment; no extra IRAM variant.
+        self.assertIn("CONFIG_LWIP_IRAM_OPTIMIZATION=y",enabled)
+        self.assertIn("# CONFIG_LWIP_IRAM_OPTIMIZATION is not set",restored)
+        self.assertNotIn("CONFIG_LWIP_IRAM_OPTIMIZATION=y",restored)
+        for result in (enabled,restored):
+            self.assertIn("# CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION is not set",result)
+            self.assertIn("CONFIG_CAMERA_CORE1=y",result)
+            self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",result)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",result)
+        self.assertEqual(merge(enabled,base+[overlay]).strip(),enabled.strip())
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

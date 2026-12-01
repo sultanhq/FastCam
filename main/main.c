@@ -248,7 +248,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.8\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.9\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -328,7 +328,8 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"association_bandwidth_mhz\":%u,\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
         "\"staging_config_bytes\":%u,\"staging_active_bytes\":%u,\"staged_frames_total\":%u,\"staging_fallbacks_total\":%u,"
         "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"internal_min_bytes\":%u,\"camera_busy\":%s,"
-        "\"camera_task_core_config\":%d,\"wifi_task_core_config\":%d}",
+        "\"camera_task_core_config\":%d,\"wifi_task_core_config\":%d,"
+        "\"lwip_iram_optimization\":%s,\"lwip_extra_iram_optimization\":%s}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -365,7 +366,18 @@ static esp_err_t network_info(httpd_req_t *r){
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-        atomic_load(&busy)?"true":"false",FC_CAMERA_TASK_CORE,FC_WIFI_TASK_CORE);
+        atomic_load(&busy)?"true":"false",FC_CAMERA_TASK_CORE,FC_WIFI_TASK_CORE,
+#ifdef CONFIG_LWIP_IRAM_OPTIMIZATION
+        "true",
+#else
+        "false",
+#endif
+#ifdef CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION
+        "true"
+#else
+        "false"
+#endif
+        );
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
     return httpd_resp_sendstr(r,out);

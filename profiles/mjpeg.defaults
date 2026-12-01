@@ -37,3 +37,7 @@ CONFIG_FC_MJPEG_STAGING_BYTES=0
 CONFIG_CAMERA_CORE0=y
 # CONFIG_CAMERA_CORE1 is not set
 # CONFIG_CAMERA_NO_AFFINITY is not set
+
+# Stock lwIP code placement; reset experimental IRAM overlays.
+# CONFIG_LWIP_IRAM_OPTIMIZATION is not set
+# CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION is not set

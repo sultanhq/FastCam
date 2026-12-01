@@ -1,4 +1,4 @@
-# FastCam v0.8.8 — native MJPEG
+# FastCam v0.8.9 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -53,3 +53,6 @@ The 150% experiment still produced XGA Q2 FB-OVF, EV-EOF-OVF and incomplete JPEG
 
 ## Capture affinity experiment (v0.8.8)
 Pinned esp32-camera 2.1.3 defaults to camera task core0; ESP-IDF 5.4.2 defaults Wi-Fi to core0. The opt-in `cam-core1` overlay moves only the camera task to core1, using the existing driver Kconfig choice. Camera task priority stays configMAX_PRIORITIES-2; DMA and interrupt allocation unchanged. Base `mjpeg` restores core0. Check prior sdkconfig for camera and Wi-Fi affinity before applying, and verify `/api/network` fields `camera_task_core_config` and `wifi_task_core_config` (configured affinity, -1 unknown/no affinity). Do not claim actual interrupt or HTTP task affinity from these fields. Keep 200% JPEG patch applied and verify after build, direct NET-32 no staging. Test full XGA Q2 capture at24MHz against 12.641 FPS previous sample, inspect event/marker/FB errors; compare controlled repeated runs and full JSON. Then decoded streaming at Q10/8/6 in UXGA/XGA/SVGA. Camera task moving cores may change PSRAM contention; no guaranteed gain. CI builds core1 + 200% without staging. Reapply base without cam-core1 to roll back. LwIP IRAM stays separate until capture tested. No default quality or clock changes.
+
+## Basic lwIP IRAM experiment (v0.8.9)
+Optional `net-iram` overlay enables `CONFIG_LWIP_IRAM_OPTIMIZATION` only, as documented in ESP-IDF 5.4.2 components/lwip/Kconfig (~10KB IRAM, less benefit expected on dual-core). Extra TCP IRAM (~17KB) remains disabled. Use `mjpeg net-stable net-direct cam-core1 net-iram` and retain the 200% JPEG driver patch. Compare `/api/network` (lwip flags, heap and affinity), `idf.py size`, idle synthetic TCP from PSRAM/internal memory and matched streaming tests against the previous build. Do not infer a fix for send error11: inspect receiver log and compare raw HTTP download before attributing failure to firmware. Keep the 3s send timeout unchanged; no DMA changes. Reapplying base without net-iram disables it. CI builds this combination. Monitor internal heap and reject if stability/headroom worsens.

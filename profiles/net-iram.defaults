@@ -1,0 +1,3 @@
+# Isolated basic RX/TX lwIP IRAM placement (approximately 10KB IRAM).
+CONFIG_LWIP_IRAM_OPTIMIZATION=y
+# CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION is not set
