@@ -35,6 +35,7 @@ CONFIG_FC_MJPEG_STAGING_BYTES=0
 
 # Stock video HTTP task affinity; reset experimental video overlays.
 CONFIG_FC_VIDEO_TASK_CORE=-1
+CONFIG_FC_VIDEO_STACK_BYTES=8192
 # CONFIG_FC_PRECISE_PACING is not set
 # CONFIG_FC_EARLY_FB_RETURN is not set
 
