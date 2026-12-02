@@ -1,0 +1,2 @@
+# Experimental video HTTP server affinity; no change to control server.
+CONFIG_FC_VIDEO_TASK_CORE=1
