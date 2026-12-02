@@ -16,6 +16,7 @@
 #include "nvs.h"
 #include "settings.h"
 #include "mjpeg_frame.h"
+#include "frame_pacing.h"
 #include "esp_mac.h"
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
@@ -88,6 +89,27 @@ static atomic_uint stream_capture_failures=0, stream_write_failures=0;
 extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
+// Stream-session phase averages; no per-frame allocation or logging.
+static atomic_uint header_avg=0, payload_avg=0, trailer_avg=0, return_avg=0;
+static atomic_uint pace_wait_avg=0, pace_overshoot_avg=0, pace_samples=0;
+static atomic_uint pace_overruns=0, pace_fallbacks=0;
+static atomic_uint video_stack_low_water=0;
+static atomic_bool video_stack_sampled=false;
+#ifdef CONFIG_FC_PRECISE_PACING
+static SemaphoreHandle_t pace_ready;
+static esp_timer_handle_t pace_timer;
+static void pace_signal(void *arg){xSemaphoreGive((SemaphoreHandle_t)arg);}
+static void pace_init(void){
+    pace_ready=xSemaphoreCreateBinary();
+    if(!pace_ready)return;
+    const esp_timer_create_args_t args={.callback=pace_signal,.arg=pace_ready,
+        .dispatch_method=ESP_TIMER_TASK,.name="fc_pace"};
+    if(esp_timer_create(&args,&pace_timer)!=ESP_OK){
+        vSemaphoreDelete(pace_ready);pace_ready=NULL;
+        ESP_LOGW(TAG,"Precise pacing unavailable; using tick fallback");
+    }
+}
+#endif
 static atomic_uint bytes_kib=0;
 static size_t byte_remainder=0;
 static atomic_uint stream_mfps=0, stream_bps=0, cpu0=0, cpu1=0;
@@ -149,10 +171,60 @@ static esp_err_t camera_open(void);
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
 esp_err_t fc_claim(void){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);esp_err_t e=camera_open();if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&capture_peak,0);atomic_store(&write_peak,0);atomic_store(&slow_writes,0);atomic_store(&quality_now,active.quality);
+atomic_store(&header_avg,0);atomic_store(&payload_avg,0);atomic_store(&trailer_avg,0);atomic_store(&return_avg,0);
+atomic_store(&pace_wait_avg,0);atomic_store(&pace_overshoot_avg,0);atomic_store(&pace_samples,0);
+atomic_store(&pace_overruns,0);atomic_store(&pace_fallbacks,0);
 return ESP_OK;}
 void fc_release(void){esp_err_t e=esp_camera_deinit();if(e!=ESP_OK)ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
-void fc_pace(int64_t start){int64_t left=1000000/active.fps-(esp_timer_get_time()-start);if(left>0){TickType_t t=pdMS_TO_TICKS((left+999)/1000);vTaskDelay(t?t:1);}}
+static void pace_tick(uint32_t left){
+    if(left){TickType_t t=pdMS_TO_TICKS((left+999)/1000);vTaskDelay(t?t:1);}
+}
+static void phase_avg(atomic_uint *value,uint32_t sample,unsigned count){
+    unsigned old=atomic_load(value);
+    atomic_store(value,count?(unsigned)(((uint64_t)old*7+sample)/8):sample);
+}
+void fc_pace(int64_t start){
+    const int64_t deadline=fc_frame_deadline_us(start,active.fps);
+    int64_t before=esp_timer_get_time();
+    uint32_t left=fc_pacing_remaining_us(deadline,before);
+    if(!left)atomic_fetch_add(&pace_overruns,1);
+    if(left){
+#ifdef CONFIG_FC_PRECISE_PACING
+        bool armed=false;
+        if(pace_timer){
+            // Timer and semaphore live for the entire boot. Stale callbacks
+            // cannot access a freed session; recheck the absolute deadline.
+            (void)xSemaphoreTake(pace_ready,0);
+            left=fc_pacing_remaining_us(deadline,esp_timer_get_time());
+            if(left)armed=esp_timer_start_once(pace_timer,left)==ESP_OK;
+        }
+        if(armed){
+            while(fc_pacing_remaining_us(deadline,esp_timer_get_time())){
+                // Bounded wait even if the timer callback is delayed or lost.
+                uint32_t remaining=fc_pacing_remaining_us(deadline,esp_timer_get_time());
+                if(xSemaphoreTake(pace_ready,pdMS_TO_TICKS((remaining+999)/1000+100)+1)!=pdTRUE){
+                    (void)esp_timer_stop(pace_timer);
+                    atomic_fetch_add(&pace_fallbacks,1);
+                    pace_tick(fc_pacing_remaining_us(deadline,esp_timer_get_time()));
+                    break;
+                }
+            }
+        }else if(left){
+            atomic_fetch_add(&pace_fallbacks,1);
+            pace_tick(fc_pacing_remaining_us(deadline,esp_timer_get_time()));
+        }
+#else
+        // Preserve the previous tick policy exactly, including integer floor.
+        pace_tick(fc_pacing_remaining_us(start+1000000/active.fps,before));
+#endif
+    }
+    int64_t after=esp_timer_get_time();
+    unsigned count=atomic_load(&pace_samples);
+    phase_avg(&pace_wait_avg,(uint32_t)(after-before),count);
+    phase_avg(&pace_overshoot_avg,fc_pacing_overshoot_us(deadline,after),count);
+    atomic_fetch_add(&pace_samples,1);
+}
 static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int rss=esp_wifi_sta_get_ap_info(&ap)==ESP_OK?ap.rssi:0;
     snprintf(s,sizeof s,"fastcam_stream_active %d\nfastcam_frames_total %u\nfastcam_failed_frames_total %u\nfastcam_jpeg_kib_total %u\nfastcam_free_heap_bytes %u\nfastcam_free_psram_bytes %u\nfastcam_wifi_rssi_dbm %d\nfastcam_uptime_seconds %" PRId64 "\nfastcam_capture_wait_ewma_us %u\nfastcam_jpeg_parse_ewma_us %u\nfastcam_send_ewma_us %u\nfastcam_jpeg_quality_setting %u\nfastcam_largest_internal_block_bytes %u\n",atomic_load(&streaming),atomic_load(&frames),atomic_load(&failures),atomic_load(&bytes_kib),(unsigned)esp_get_free_heap_size(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),rss,esp_timer_get_time()/1000000,atomic_load(&capture_avg),atomic_load(&parse_avg),atomic_load(&send_avg),atomic_load(&quality_now),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
     size_t used=strlen(s);
@@ -174,6 +246,16 @@ static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int
     used=strlen(s);
     unsigned connections=atomic_load(&wifi_connects);
     snprintf(s+used,sizeof s-used,"fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
+    used=strlen(s);
+    int extra=snprintf(s+used,sizeof s-used,
+        "fastcam_header_write_ewma_us %u\nfastcam_payload_write_ewma_us %u\nfastcam_trailer_write_ewma_us %u\n"
+        "fastcam_fb_return_ewma_us %u\nfastcam_pace_wait_ewma_us %u\nfastcam_pace_overshoot_ewma_us %u\n"
+        "fastcam_pace_samples %u\nfastcam_pace_overruns %u\nfastcam_pace_fallbacks %u\n"
+        "fastcam_video_stack_sampled %u\nfastcam_video_stack_high_water %u\n",
+        atomic_load(&header_avg),atomic_load(&payload_avg),atomic_load(&trailer_avg),atomic_load(&return_avg),
+        atomic_load(&pace_wait_avg),atomic_load(&pace_overshoot_avg),atomic_load(&pace_samples),
+        atomic_load(&pace_overruns),atomic_load(&pace_fallbacks),(unsigned)atomic_load(&video_stack_sampled),atomic_load(&video_stack_low_water));
+    if(extra<0||(size_t)extra>=sizeof s-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Metrics buffer too small");
     httpd_resp_set_type(r,"text/plain; version=0.0.4");return httpd_resp_sendstr(r,s);}
 static SemaphoreHandle_t led_lock;
 static unsigned led_level;
@@ -293,7 +375,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.15\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.16\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -378,7 +460,8 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"lwip_iram_optimization\":%s,\"lwip_extra_iram_optimization\":%s,"
         "\"wifi_scan_policy\":\"%s\",\"wifi_associations_total\":%u,\"wifi_reconnections_total\":%u,"
         "\"wifi_disconnects_total\":%u,\"wifi_ap_changes_total\":%u,\"wifi_connect_errors_total\":%u,"
-        "\"wifi_last_disconnect_reason\":%u,\"wifi_connection_age_seconds\":%u}",
+        "\"wifi_last_disconnect_reason\":%u,\"wifi_connection_age_seconds\":%u,"
+        "\"precise_pacing_config\":%s,\"precise_pacing_available\":%s,\"early_fb_return\":%s}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -433,7 +516,17 @@ static esp_err_t network_info(httpd_req_t *r){
 #endif
         connections,connections?connections-1:0,atomic_load(&wifi_disconnects),
         atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),
-        atomic_load(&wifi_last_disconnect_reason),wifi_connection_age()
+        atomic_load(&wifi_last_disconnect_reason),wifi_connection_age(),
+#ifdef CONFIG_FC_PRECISE_PACING
+        "true",pace_timer?"true":"false",
+#else
+        "false","false",
+#endif
+#ifdef CONFIG_FC_EARLY_FB_RETURN
+        "true"
+#else
+        "false"
+#endif
         );
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -535,24 +628,47 @@ static esp_err_t mjpeg(httpd_req_t *r){
             ESP_LOGW(TAG,"JPEG staging released under memory pressure; direct PSRAM for rest of session");
         }
         bad=0;char hdr[112];int n=fc_mjpeg_header(hdr,sizeof hdr,len);
-        int64_t writing=esp_timer_get_time();
+        int64_t writing=esp_timer_get_time(), header_done, payload_done, finished;
+        uint32_t return_us=0;
         if(n<0||(size_t)n>=sizeof hdr)e=ESP_FAIL;
-        else if((e=video_write(r,direct,hdr,n))==ESP_OK){
+        else e=video_write(r,direct,hdr,n);
+        header_done=esp_timer_get_time();
+        if(e==ESP_OK){
             if(stage)e=fc_write_staged(raw_http_write,r,(const char *)fb->buf,len,stage,CONFIG_FC_MJPEG_STAGING_BYTES)?ESP_OK:ESP_FAIL;
             else e=video_write(r,direct,(const char *)fb->buf,len);
-            if(e==ESP_OK)e=video_write(r,direct,"\r\n",2);
         }
-        int64_t finished=esp_timer_get_time();
-        uint32_t write_us=(uint32_t)(finished-writing);
+        payload_done=esp_timer_get_time();
+#ifdef CONFIG_FC_EARLY_FB_RETURN
+        // All synchronous JPEG writes have returned. Never touch fb again.
+        esp_camera_fb_return(fb);fb=NULL;
+        return_us=(uint32_t)(esp_timer_get_time()-payload_done);
+#endif
+        int64_t trailer_start=esp_timer_get_time();
+        if(e==ESP_OK)e=video_write(r,direct,"\r\n",2);
+        finished=esp_timer_get_time();
+        uint32_t write_us=(uint32_t)((payload_done-writing)+(finished-trailer_start));
         peak_update(&write_peak,write_us);
         if(write_us>100000)atomic_fetch_add(&slow_writes,1);
-        esp_camera_fb_return(fb);
+        if(fb){
+            esp_camera_fb_return(fb);
+            return_us=(uint32_t)(esp_timer_get_time()-finished);
+        }
+        if(e==ESP_OK){
+            unsigned count=atomic_load(&pace_samples);
+            phase_avg(&header_avg,(uint32_t)(header_done-writing),count);
+            phase_avg(&payload_avg,(uint32_t)(payload_done-header_done),count);
+            phase_avg(&trailer_avg,(uint32_t)(finished-trailer_start),count);
+            phase_avg(&return_avg,return_us,count);
+        }
         if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
         if(stage)atomic_fetch_add(&staged_frames,1);
-        fc_count(len,true);fc_observe(captured-start,0,finished-captured);fc_pace(start);
+        fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);fc_pace(start);
     }
     stage_drop(&stage);
     atomic_store(&streaming,false);fc_release();
+    // Sample outside the hot path; task lifetime watermark, not a session minimum.
+    atomic_store(&video_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
+    atomic_store(&video_stack_sampled,true);
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){
         e=video_write(r,direct,"--fastcam--\r\n",sizeof "--fastcam--\r\n"-1);
@@ -665,6 +781,9 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #endif
     httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
+#ifdef CONFIG_FC_PRECISE_PACING
+    pace_init();
+#endif
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
