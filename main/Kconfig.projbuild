@@ -55,6 +55,13 @@ config FC_WIFI_POWER
     int "Maximum Wi-Fi TX power (quarter dBm)"
     range 8 78
     default 60
+config FC_WIFI_STRONGEST_AP
+    bool "Prefer strongest compatible Wi-Fi access point"
+    default y
+    help
+        Scan all channels and sort matching APs by RSSI on connection
+        and reconnection. Keep weaker APs as fallback. Disable to restore
+        the previous fast-scan connection policy. No active roaming.
 config FC_WIFI_PS
     bool "Wi-Fi minimum modem power saving (experimental)"
     default n

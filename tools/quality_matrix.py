@@ -32,6 +32,38 @@ DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_tot
              "fastcam_stream_capture_failures_total", "fastcam_stream_write_failures_total")
 
 
+WIFI_COUNTERS = ("fastcam_wifi_associations_total", "fastcam_wifi_reconnections_total",
+                 "fastcam_wifi_disconnects_total", "fastcam_wifi_ap_changes_total",
+                 "fastcam_wifi_connect_errors_total")
+
+
+def wifi_flags(row):
+    """Flag potentially confounded benchmarks without declaring their cause."""
+    before, after = (row.get(k, {}) for k in ("network_before", "network_after"))
+    capture = row.get("capture_counters", {})
+    stream = row.get("stream", {}).get("counter_delta", {})
+
+    def observed_event(key):
+        # The endpoint counters also cover gaps between measurement phases.
+        api_key = key.removeprefix("fastcam_")
+        start, end = before.get(api_key), after.get(api_key)
+        return (capture.get(key, 0) > 0 or stream.get(key, 0) > 0
+                or (isinstance(start, (int, float)) and isinstance(end, (int, float))
+                    and end > start))
+
+    flags = []
+    if any(n.get("connected") is True and isinstance(n.get("rssi"), (float, int))
+           and n["rssi"] <= -70 for n in (before, after)):
+        flags.append("weak-wifi")
+    if (before.get("connected") is True and after.get("connected") is True
+            and before.get("bssid") and after.get("bssid")
+            and before["bssid"] != after["bssid"]) or observed_event("fastcam_wifi_ap_changes_total"):
+        flags.append("ap-changed")
+    if observed_event("fastcam_wifi_disconnects_total"):
+        flags.append("wifi-disconnect")
+    return flags
+
+
 def request(host, path, token=None, settings=None):
     headers = {} if token is None else {"X-FastCam-Token": token}
     data = None
@@ -73,7 +105,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -188,6 +220,8 @@ def summary(rows):
             status += "/capture-fail"
         if writes is None and counters.get("fastcam_failed_frames_total", 0):
             status += "/legacy-fail"
+        for flag in wifi_flags(row):
+            status += "/" + flag
         diag = " ".join(f"{counters.get(k, '-'):>5}" for k in DIAG_KEYS)
         lines.append(f"{row['label']:<26} {cap if cap is not None else '-':>7} "
                      f"{stream.get('wall_fps', '-'):>8} {stream.get('warning_lines', '-'):>5} {diag} "
