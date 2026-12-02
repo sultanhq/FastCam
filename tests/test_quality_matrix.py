@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags
-from dma_ring import OLD, NEW, BLOCK8, transform
+from dma_ring import OLD, NEW, BLOCK8, DMA64_BLOCK8, transform
 from camera_diagnostics import REPLACEMENTS, SAMPLE_REPLACEMENTS, transform as diag_transform
 
 
@@ -134,6 +134,33 @@ class MatrixTest(unittest.TestCase):
         self.assertIn(BLOCK8, patched)
         self.assertEqual(transform(patched), transform(source))
         self.assertEqual(transform(patched, undo=True), source)
+
+    def test_dma64_switch_and_rollback(self):
+        # Arrange - each existing geometry including unmodified upstream.
+        source = "prefix\n" + OLD + "\nsuffix"
+        for original in (OLD, NEW, BLOCK8, DMA64_BLOCK8):
+            with self.subTest(original=original):
+                existing = source.replace(OLD, original)
+                # Act
+                patched = transform(existing, block_kib=8, ring_kib=64)
+                # Assert
+                self.assertEqual(patched, source.replace(OLD, DMA64_BLOCK8))
+                self.assertIn("dma_half_buffer_cnt = 8;", patched)
+                self.assertIn("dma_half_buffer_size = cam->dma_node_buffer_size * 4;", patched)
+                self.assertEqual(transform(patched, block_kib=8, ring_kib=64), patched)
+                self.assertEqual(transform(patched, block_kib=8), source.replace(OLD, BLOCK8))
+                self.assertEqual(transform(patched, undo=True), source)
+
+    def test_dma64_invalid_geometry_and_duplicate(self):
+        # Arrange
+        source = "prefix\n" + OLD + "\nsuffix"
+        # Act / Assert
+        with self.assertRaises(ValueError):
+            transform(source, ring_kib=64)
+        with self.assertRaises(ValueError):
+            transform(source + DMA64_BLOCK8, ring_kib=64, block_kib=8)
+        with self.assertRaises(ValueError):
+            transform(source, ring_kib=48, block_kib=8)
 
     def test_ring_roundtrip(self):
         # Arrange

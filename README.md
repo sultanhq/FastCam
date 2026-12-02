@@ -1,4 +1,4 @@
-# FastCam v0.8.13 — native MJPEG
+# FastCam v0.8.14 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -76,3 +76,18 @@ Repeat folders preserve raw per-case data; aggregate reports min/median/max comp
 The v0.8.12 BLOCK8 runs completed 0/12 windows on an AP at -76 to -79 dBm and 12/12 after reboot on a different AP at -49 to -52 dBm. Prefer the strongest compatible AP at startup and on disconnect using ESP-IDF all-channel scan and signal ordering (CONFIG_FC_WIFI_STRONGEST_AP=y, default). Keep existing WPA2 minimum, no BSSID pin or new RSSI cutoff; weaker matching APs remain fallback candidates. Disable the option in menuconfig to restore fast scan. No periodic scans, intentional disconnections, active roaming or automatic reboot in this iteration. No DMA, TCP or camera scheduling changes. Association may take longer. Association is not proof of IP connectivity or sustained throughput.
 
 /metrics and /api/network report boot-lifetime associations, reconnections (associations after first), disconnect events (including connection failures), AP changes between successful associations, immediate connect API errors, last disconnect reason (0 before any), and association age (0 disconnected). /api/network also reports scan policy. Benchmark deltas include new counters when present; summary flags weak-wifi (connected RSSI <= -70 at either endpoint), ap-changed and wifi-disconnect. These flags indicate potential confounding, not causation. Compare repeated cold boots with the same scene and two APs in range, then the v0.8.12 stability preset without moving the camera. Verify no connection failures on a single weak AP, and verify reconnect after AP loss. Hardware verification outstanding. Do not use automatic roaming until the connection policy has been tested.
+
+## v0.8.14 opt-in DMA64-BLOCK8
+Five v0.8.13 serial resets selected the stronger AP (-49 to -51 dBm, zero disconnect/connect errors at each observation). Actual AP loss/recovery remains untested. The v0.8.12 DMA40-BLOCK8 reference completed 12/12 windows; UXGA Q10 at 24 MHz median 13.232 FPS with 317 EOF overflows over three 120s windows. Sampled pending peak 3 after dequeue, queue capacity 4. The larger ring is an isolated experiment: 8 x 8192 byte blocks, 32 x 2048 byte descriptors, 7 event slots instead of 4. Exact upstream v2.1.3 blob verification retained. No changes to Wi-Fi, camera scheduling or TCP. Default patch remains DMA40; unpatched builds remain stock. CI builds both experimental geometries.
+
+After reconfigure and applying JPEG200% and camera diagnostics:
+
+```sh
+python tools/dma_ring.py --ring-kib 64 --block-kib 8
+idf.py build
+python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+```
+
+Requires another 24 KiB of contiguous DMA buffer allocation plus descriptors and queue overhead. The driver reports allocation failure; this experiment does not automatically fall back at runtime. Before testing, stop other video clients; confirm the same strong AP and inspect /api/network for DMA free/largest blocks and internal minimum. Start a short test, then verify /metrics reports ring 65536, block 8192, event capacity 7 during or immediately after capture and no camera startup errors. Check the internal heap low-water mark, resets and serial allocation errors. Stop and roll back if init fails, heap becomes critically low or instability appears. A pre-stream largest block alone does not guarantee successful allocation; do not treat a successful compile as a memory safety proof.
+
+Run a same-scene DMA40-BLOCK8 control on v0.8.14 before or after DMA64, using identical settings, AP and stability preset with repeat 3, seconds 120, captures 1. Compare completion, decoded FPS, driver overflow counters per window, JPEG warnings, send latency and internal memory. Keep all raw results. Do not claim improvements until compared. Roll back by applying `python tools/dma_ring.py --block-kib 8`, rebuilding and reflashing (preserve NVS). `--undo` restores stock, not DMA40. No automatic runtime fallback or changes to the default profile.
