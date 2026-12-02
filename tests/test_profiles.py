@@ -122,6 +122,28 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_FC_VIDEO_TASK_CORE=-1", config)
             self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", config)
 
+    def test_video_stack_overlay_and_rollback(self):
+        # Arrange - current reference profile with the optional precise pacing.
+        names = ("mjpeg", "net-stable", "net-direct", "cam-core1", "net-iram")
+        base = [(ROOT/"profiles"/(name+".defaults")).read_text() for name in names]
+        stack = (ROOT/"profiles"/"net-video-stack6.defaults").read_text()
+        pace = (ROOT/"profiles"/"net-precise-pace.defaults").read_text()
+        # Act
+        reduced = merge("", base + [stack])
+        paced = merge(reduced, [pace])
+        rollback = merge(paced, base)
+        # Assert - stack, pacing, core affinity and transport stay independent.
+        for config in (reduced, paced):
+            self.assertIn("CONFIG_FC_VIDEO_STACK_BYTES=6144\n", config)
+            self.assertIn("CONFIG_FC_VIDEO_TASK_CORE=-1", config)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", config)
+            self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120", config)
+        self.assertIn("CONFIG_FC_PRECISE_PACING=y", paced)
+        self.assertIn("# CONFIG_FC_PRECISE_PACING is not set", reduced)
+        self.assertIn("CONFIG_FC_VIDEO_STACK_BYTES=8192\n", rollback)
+        self.assertEqual(rollback.count("CONFIG_FC_VIDEO_STACK_BYTES="), 1)
+        self.assertIn("# CONFIG_FC_PRECISE_PACING is not set", rollback)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

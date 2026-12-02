@@ -64,6 +64,27 @@ def wifi_flags(row):
     return flags
 
 
+def memory_flags(row):
+    """Conservative warnings, not a guarantee of safe operating headroom."""
+    stream = row.get("stream", {})
+    m = stream.get("metrics_after", {})
+    flags = []
+    boot = m.get("fastcam_min_free_internal_heap_bytes")
+    if isinstance(boot, (int, float)) and 0 <= boot < 8192:
+        flags.append("low-boot-heap")
+    # Ignore stale session samples on a stream that never sent a frame.
+    if (stream.get("counter_delta", {}).get("fastcam_frames_total", 0) > 0
+            and m.get("fastcam_stream_heap_samples", 0) > 0):
+        active = m.get("fastcam_stream_heap_min_bytes")
+        if isinstance(active, (int, float)) and 0 <= active < 8192:
+            flags.append("low-stream-heap")
+    if m.get("fastcam_video_stack_sampled") == 1:
+        stack = m.get("fastcam_video_stack_high_water")
+        if isinstance(stack, (int, float)) and 0 <= stack < 1536:
+            flags.append("low-video-stack")
+    return flags
+
+
 def request(host, path, token=None, settings=None):
     headers = {} if token is None else {"X-FastCam-Token": token}
     data = None
@@ -220,7 +241,7 @@ def summary(rows):
             status += "/capture-fail"
         if writes is None and counters.get("fastcam_failed_frames_total", 0):
             status += "/legacy-fail"
-        for flag in wifi_flags(row):
+        for flag in wifi_flags(row) + memory_flags(row):
             status += "/" + flag
         diag = " ".join(f"{counters.get(k, '-'):>5}" for k in DIAG_KEYS)
         lines.append(f"{row['label']:<26} {cap if cap is not None else '-':>7} "
@@ -270,6 +291,7 @@ def main():
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
     p.add_argument("--repeat", type=int, default=1, help="repeat entire preset in separate round folders")
+    p.add_argument("--stop-on-low-heap", action="store_true", help="stop after a saved case with a low heap or stack warning")
     p.add_argument("--output", type=Path, default=Path("benchmark-results"))
     a = p.parse_args()
     if not 10 <= a.seconds <= 600 or not 1 <= a.captures <= 5:
@@ -300,6 +322,8 @@ def main():
             for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY}[a.preset]:
                 rows.append(run_case(a.host, token, case, a, destination))
                 print(summary(rows[-1:]), flush=True)
+                if a.stop_on_low_heap and memory_flags(rows[-1]):
+                    raise SystemExit("Stopped after saved case: " + ", ".join(memory_flags(rows[-1])))
                 time.sleep(10)
     finally:
         try:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Original ESP32 JPEG DMA ring experiment; exact upstream v2.1.3 only.
 
-40 KiB ring with 4 or 8 KiB blocks; opt-in 64 KiB ring with 8 KiB blocks.
+40 KiB ring with 4 or 8 KiB blocks; opt-in 56/64 KiB rings with 8 KiB blocks.
 The driver derives its event queue from the ring count. No queue-only patch.
 Descriptors remain 2 KiB. Larger ring requires more contiguous internal DMA RAM.
 """
@@ -18,7 +18,8 @@ BLOCK8 = OLD.replace("dma_half_buffer_cnt = 8;", "dma_half_buffer_cnt = 5;").rep
 
 
 DMA64_BLOCK8 = BLOCK8.replace("dma_half_buffer_cnt = 5;", "dma_half_buffer_cnt = 8;")
-GEOMETRIES = {(40, 4): NEW, (40, 8): BLOCK8, (64, 8): DMA64_BLOCK8}
+DMA56_BLOCK8 = BLOCK8.replace("dma_half_buffer_cnt = 5;", "dma_half_buffer_cnt = 7;")
+GEOMETRIES = {(40, 4): NEW, (40, 8): BLOCK8, (56, 8): DMA56_BLOCK8, (64, 8): DMA64_BLOCK8}
 
 
 def transform(source, undo=False, block_kib=4, ring_kib=40):
@@ -36,12 +37,12 @@ def main():
     mode.add_argument("--undo", action="store_true")
     mode.add_argument("--check", action="store_true")
     p.add_argument("--block-kib", type=int, choices=(4, 8), default=4)
-    p.add_argument("--ring-kib", type=int, choices=(40, 64), default=40)
+    p.add_argument("--ring-kib", type=int, choices=(40, 56, 64), default=40)
     p.add_argument("--driver", type=Path,
                    default=Path("managed_components/espressif__esp32-camera/target/esp32/ll_cam.c"))
     a = p.parse_args()
     if (a.ring_kib, a.block_kib) not in GEOMETRIES:
-        p.error("64KiB ring requires --block-kib 8")
+        p.error("56/64KiB rings require --block-kib 8")
     source = a.driver.read_bytes().decode("utf-8")
     stock = transform(source, True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
