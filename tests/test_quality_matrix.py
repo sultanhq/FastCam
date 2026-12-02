@@ -4,7 +4,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags
 from dma_ring import OLD, NEW, BLOCK8, DMA64_BLOCK8, transform
-from camera_diagnostics import REPLACEMENTS, SAMPLE_REPLACEMENTS, transform as diag_transform
+from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
+                                LEGACY_SAMPLE_REPLACEMENTS, transform as diag_transform)
 
 
 class MatrixTest(unittest.TestCase):
@@ -124,6 +125,23 @@ class MatrixTest(unittest.TestCase):
         # Assert
         self.assertEqual(patched, diag_transform(source))
         self.assertEqual(diag_transform(patched, undo=True), source)
+
+    def test_diagnostics_migrate_previous_sampled_patch(self):
+        # Arrange - exact earlier sampled diagnostic replacement set.
+        source = "\n".join("\n".join([old] * count) for old, new, count
+                           in REPLACEMENTS + SAMPLE_REPLACEMENTS[1:])
+        legacy = source
+        for old, new, count in REPLACEMENTS + LEGACY_SAMPLE_REPLACEMENTS:
+            legacy = legacy.replace(old, new)
+        # Act
+        patched = diag_transform(legacy)
+        # Assert
+        self.assertEqual(patched, diag_transform(source))
+        self.assertEqual(diag_transform(patched), patched)
+        self.assertEqual(diag_transform(patched, undo=True), source)
+        sample_path = SAMPLE_REPLACEMENTS[2][1]
+        self.assertEqual(sample_path.count("portENTER_CRITICAL(&fc_diag_mux)"), 1)
+        self.assertIn("fc_sample_pending = uxQueueMessagesWaiting", sample_path)
 
     def test_dma_block_switch(self):
         # Arrange

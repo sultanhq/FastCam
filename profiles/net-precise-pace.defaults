@@ -1,0 +1,2 @@
+# Experimental timer-based frame pacing (no busy wait).
+CONFIG_FC_PRECISE_PACING=y

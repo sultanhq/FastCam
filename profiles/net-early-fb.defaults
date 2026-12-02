@@ -1,0 +1,2 @@
+# Release JPEG buffer after synchronous payload send, before multipart trailer.
+CONFIG_FC_EARLY_FB_RETURN=y
