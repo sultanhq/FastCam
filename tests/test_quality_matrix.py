@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY
+from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags
 from dma_ring import OLD, NEW, BLOCK8, transform
 from camera_diagnostics import REPLACEMENTS, SAMPLE_REPLACEMENTS, transform as diag_transform
 
@@ -27,6 +27,38 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(delta["fastcam_frames_total"], 600)
         with self.assertRaises(ValueError):
             counter_delta(before, dict(after, fastcam_uptime_seconds=1))
+
+    def test_wifi_flags(self):
+        # Arrange - weak connection, AP change and a disconnect within the window.
+        row = {"network_before": {"connected": True, "rssi": -78, "bssid": "a"},
+               "network_after": {"connected": True, "rssi": -50, "bssid": "b"},
+               "stream": {"counter_delta": {"fastcam_wifi_disconnects_total": 1}}}
+        # Act
+        flags = wifi_flags(row)
+        # Assert
+        self.assertEqual(flags, ["weak-wifi", "ap-changed", "wifi-disconnect"])
+
+    def test_wifi_flags_legacy_and_transient_change(self):
+        # Arrange - absent metrics are not a signal of failure; AP can change and return.
+        row = {"stream": {"counter_delta": {"fastcam_wifi_ap_changes_total": 2}}}
+        # Act
+        flags = wifi_flags(row)
+        # Assert
+        self.assertEqual(flags, ["ap-changed"])
+        self.assertEqual(wifi_flags({}), [])
+        self.assertEqual(wifi_flags({"network_before": {"connected": False, "rssi": -90}}), [])
+
+    def test_wifi_counter_delta(self):
+        # Arrange
+        before = dict(fastcam_uptime_seconds=10, fastcam_frames_total=0,
+                      fastcam_failed_frames_total=0, fastcam_jpeg_kib_total=0,
+                      fastcam_wifi_disconnects_total=3)
+        after = dict(before, fastcam_wifi_disconnects_total=5)
+        # Act
+        delta = counter_delta(before, after)
+        # Assert
+        self.assertEqual(delta["fastcam_wifi_disconnects_total"], 2)
+        self.assertNotIn("fastcam_wifi_ap_changes_total", delta)
 
     def test_failed_case_summary(self):
         # Arrange
