@@ -74,15 +74,18 @@ config FC_VIDEO_TASK_CORE
         Camera initialisation runs in the requesting task, so the stream
         may also allocate camera interrupts on this core. Control HTTP
         server and camera processing task configuration are unchanged.
-config FC_VIDEO_TASK_CORE
-    int "Video HTTP server core (-1=unpinned, 0 or 1=experimental)"
-    range -1 1
-    default -1
+config FC_PRECISE_PACING
+    bool "Experimental microsecond timer frame pacing"
+    default n
     help
-        Applies to the port 81 server including the network benchmark.
-        Camera initialisation runs in the requesting task, so the stream
-        may also allocate camera interrupts on this core. Control HTTP
-        server and camera processing task configuration are unchanged.
+        Wait only for the remaining frame period using the ESP timer task.
+        No busy wait or catch-up bursts. Fall back to tick delay on error.
+config FC_EARLY_FB_RETURN
+    bool "Experimental early JPEG frame buffer return"
+    default n
+    help
+        Return the frame after synchronous payload writes, before writing
+        the multipart trailer. No JPEG copying or quality change.
 config FC_TCP_NODELAY
     bool "Disable Nagle on video/benchmark sockets (experimental)"
     default n
