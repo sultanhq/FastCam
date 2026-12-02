@@ -71,6 +71,18 @@ static bool authorized(httpd_req_t *r){
     char auth[128];size_t n=strlen(CONFIG_FC_LED_TOKEN);
     return n && n<sizeof auth && httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)==ESP_OK && !strcmp(auth,CONFIG_FC_LED_TOKEN);
 }
+// Boot-lifetime Wi-Fi event counters; BSSID history is owned by the event loop.
+static atomic_uint wifi_connects=0, wifi_disconnects=0, wifi_ap_changes=0;
+static atomic_uint wifi_connect_errors=0, wifi_last_disconnect_reason=0;
+static atomic_uint wifi_connected_since=0;
+static atomic_bool wifi_associated=false;
+static uint8_t wifi_previous_bssid[6];
+static unsigned wifi_connection_age(void){
+    if(!atomic_load(&wifi_associated))return 0;
+    unsigned now=(unsigned)(esp_timer_get_time()/1000000);
+    unsigned since=atomic_load(&wifi_connected_since);
+    return now>=since?now-since:0;
+}
 static atomic_uint frames=0, failures=0;
 static atomic_uint stream_capture_failures=0, stream_write_failures=0;
 extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
@@ -159,6 +171,9 @@ static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int
         uint32_t d[4];fastcam_driver_samples(d);used=strlen(s);
         snprintf(s+used,sizeof s-used,"fastcam_dma_event_queue_capacity %u\nfastcam_dma_sampled_pending_peak %u\nfastcam_dma_sampled_processing_peak_us %u\nfastcam_dma_processing_samples %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3]);
     }
+    used=strlen(s);
+    unsigned connections=atomic_load(&wifi_connects);
+    snprintf(s+used,sizeof s-used,"fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
     httpd_resp_set_type(r,"text/plain; version=0.0.4");return httpd_resp_sendstr(r,s);}
 static SemaphoreHandle_t led_lock;
 static unsigned led_level;
@@ -278,7 +293,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.12\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.13\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -348,7 +363,8 @@ static esp_err_t network_info(httpd_req_t *r){
     esp_wifi_get_bandwidth(WIFI_IF_STA,&bw);
     esp_wifi_get_protocol(WIFI_IF_STA,&protocols);
     esp_wifi_get_max_tx_power(&power);
-    char out[1152];
+    char out[1536];
+    unsigned connections=atomic_load(&wifi_connects);
     int n=snprintf(out,sizeof out,
         "{\"connected\":%s,\"rssi\":%d,\"channel\":%u,\"secondary_channel\":%u,"
         "\"station_bandwidth_mhz\":%d,\"station_protocol_mask\":%u,\"ap_11n\":%s,"
@@ -359,7 +375,10 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"staging_config_bytes\":%u,\"staging_active_bytes\":%u,\"staged_frames_total\":%u,\"staging_fallbacks_total\":%u,"
         "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"internal_min_bytes\":%u,\"camera_busy\":%s,"
         "\"camera_task_core_config\":%d,\"wifi_task_core_config\":%d,"
-        "\"lwip_iram_optimization\":%s,\"lwip_extra_iram_optimization\":%s}",
+        "\"lwip_iram_optimization\":%s,\"lwip_extra_iram_optimization\":%s,"
+        "\"wifi_scan_policy\":\"%s\",\"wifi_associations_total\":%u,\"wifi_reconnections_total\":%u,"
+        "\"wifi_disconnects_total\":%u,\"wifi_ap_changes_total\":%u,\"wifi_connect_errors_total\":%u,"
+        "\"wifi_last_disconnect_reason\":%u,\"wifi_connection_age_seconds\":%u}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -403,10 +422,18 @@ static esp_err_t network_info(httpd_req_t *r){
         "false",
 #endif
 #ifdef CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION
-        "true"
+        "true",
 #else
-        "false"
+        "false",
 #endif
+#ifdef CONFIG_FC_WIFI_STRONGEST_AP
+        "all_channels_signal",
+#else
+        "fast_scan",
+#endif
+        connections,connections?connections-1:0,atomic_load(&wifi_disconnects),
+        atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),
+        atomic_load(&wifi_last_disconnect_reason),wifi_connection_age()
         );
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -546,7 +573,42 @@ static void discovery_start(void){
     if(e!=ESP_OK)ESP_LOGW(TAG,"mDNS unavailable: %s",esp_err_to_name(e));
 #endif
 }
-static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){if(base==WIFI_EVENT&&(id==WIFI_EVENT_STA_START||id==WIFI_EVENT_STA_DISCONNECTED))esp_wifi_connect();else if(base==IP_EVENT&&id==IP_EVENT_STA_GOT_IP){ip_event_got_ip_t *e=data;ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));}}
+static void wifi_connect(void){
+    esp_err_t e=esp_wifi_connect();
+    if(e!=ESP_OK){
+        atomic_fetch_add(&wifi_connect_errors,1);
+        ESP_LOGW(TAG,"Wi-Fi connect request: %s",esp_err_to_name(e));
+    }
+}
+static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
+    (void)arg;
+    if(base==WIFI_EVENT){
+        if(id==WIFI_EVENT_STA_START){
+            wifi_connect();
+        }else if(id==WIFI_EVENT_STA_CONNECTED){
+            const wifi_event_sta_connected_t *e=data;
+            if(atomic_load(&wifi_connects)&&memcmp(wifi_previous_bssid,e->bssid,6))
+                atomic_fetch_add(&wifi_ap_changes,1);
+            memcpy(wifi_previous_bssid,e->bssid,6);
+            atomic_store(&wifi_connected_since,(unsigned)(esp_timer_get_time()/1000000));
+            atomic_fetch_add(&wifi_connects,1);
+            atomic_store(&wifi_associated,true);
+            ESP_LOGI(TAG,"Wi-Fi associated: " MACSTR " channel %u",MAC2STR(e->bssid),(unsigned)e->channel);
+        }else if(id==WIFI_EVENT_STA_DISCONNECTED){
+            const wifi_event_sta_disconnected_t *e=data;
+            atomic_store(&wifi_associated,false);
+            atomic_fetch_add(&wifi_disconnects,1);
+            atomic_store(&wifi_last_disconnect_reason,e->reason);
+            ESP_LOGW(TAG,"Wi-Fi disconnected: reason %u",(unsigned)e->reason);
+            wifi_connect();
+        }else if(id==WIFI_EVENT_STA_STOP){
+            atomic_store(&wifi_associated,false);
+        }
+    }else if(base==IP_EVENT&&id==IP_EVENT_STA_GOT_IP){
+        ip_event_got_ip_t *e=data;
+        ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));
+    }
+}
 static esp_err_t camera_open(void){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=active.quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
@@ -587,6 +649,14 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
     ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());esp_netif_create_default_wifi_sta();wifi_init_config_t w=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&w));ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
     wifi_config_t cfg={0};if(!strlen(CONFIG_FC_SSID)||strlen(CONFIG_FC_SSID)>sizeof cfg.sta.ssid||strlen(CONFIG_FC_PASSWORD)>sizeof cfg.sta.password){ESP_LOGE(TAG,"Set Wi-Fi credentials via menuconfig");return;}
     memcpy(cfg.sta.ssid,CONFIG_FC_SSID,strlen(CONFIG_FC_SSID));memcpy(cfg.sta.password,CONFIG_FC_PASSWORD,strlen(CONFIG_FC_PASSWORD));cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
+    // Scan the entire configured regulatory channel set before selecting an AP.
+    // No hardcoded BSSID or minimum RSSI: weaker APs remain a fallback.
+#ifdef CONFIG_FC_WIFI_STRONGEST_AP
+    cfg.sta.scan_method=WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method=WIFI_CONNECT_AP_BY_SIGNAL;
+#else
+    cfg.sta.scan_method=WIFI_FAST_SCAN;
+#endif
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA,&cfg));ESP_ERROR_CHECK(esp_wifi_start());ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(CONFIG_FC_WIFI_POWER));
 #ifdef CONFIG_FC_WIFI_PS
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
