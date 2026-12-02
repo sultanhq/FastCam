@@ -1,4 +1,4 @@
-# FastCam v0.8.12 — native MJPEG
+# FastCam v0.8.13 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -71,3 +71,8 @@ FASTCAM_TOKEN=... python3 tools/quality_matrix.py CAMERA_IP --label DMA40-BLOCK8
 ```
 
 Repeat folders preserve raw per-case data; aggregate reports min/median/max completed-window FPS and completion counts for attempted windows. A completed window is not a quality pass. Compare matched block4 and block8 using the same scene and settings; no automatic performance claim. Hardware testing required.
+
+## v0.8.13 strongest-AP selection and Wi-Fi diagnostics
+The v0.8.12 BLOCK8 runs completed 0/12 windows on an AP at -76 to -79 dBm and 12/12 after reboot on a different AP at -49 to -52 dBm. Prefer the strongest compatible AP at startup and on disconnect using ESP-IDF all-channel scan and signal ordering (CONFIG_FC_WIFI_STRONGEST_AP=y, default). Keep existing WPA2 minimum, no BSSID pin or new RSSI cutoff; weaker matching APs remain fallback candidates. Disable the option in menuconfig to restore fast scan. No periodic scans, intentional disconnections, active roaming or automatic reboot in this iteration. No DMA, TCP or camera scheduling changes. Association may take longer. Association is not proof of IP connectivity or sustained throughput.
+
+/metrics and /api/network report boot-lifetime associations, reconnections (associations after first), disconnect events (including connection failures), AP changes between successful associations, immediate connect API errors, last disconnect reason (0 before any), and association age (0 disconnected). /api/network also reports scan policy. Benchmark deltas include new counters when present; summary flags weak-wifi (connected RSSI <= -70 at either endpoint), ap-changed and wifi-disconnect. These flags indicate potential confounding, not causation. Compare repeated cold boots with the same scene and two APs in range, then the v0.8.12 stability preset without moving the camera. Verify no connection failures on a single weak AP, and verify reconnect after AP loss. Hardware verification outstanding. Do not use automatic roaming until the connection policy has been tested.
