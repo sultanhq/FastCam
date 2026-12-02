@@ -95,6 +95,25 @@ static atomic_uint pace_wait_avg=0, pace_overshoot_avg=0, pace_samples=0;
 static atomic_uint pace_overruns=0, pace_fallbacks=0;
 static atomic_uint video_stack_low_water=0;
 static atomic_bool video_stack_sampled=false;
+// Only the video HTTP task updates session heap samples. Other tasks read atomics.
+static atomic_uint stream_heap_samples=0, stream_heap_min=0, stream_dma_largest_min=0;
+static atomic_uint stream_heap_start=0, stream_heap_after_init=0;
+static atomic_uint control_stack_low_water=0, telemetry_stack_low_water=0, led_stack_low_water=0;
+static void sample_video_stack(void){
+    atomic_store(&video_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
+    atomic_store(&video_stack_sampled,true);
+}
+static unsigned internal_free(void){
+    return (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+}
+static void sample_stream_heap(void){
+    unsigned free_bytes=internal_free();
+    unsigned largest=(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA);
+    unsigned count=atomic_load(&stream_heap_samples);
+    if(!count || free_bytes<atomic_load(&stream_heap_min))atomic_store(&stream_heap_min,free_bytes);
+    if(!count || largest<atomic_load(&stream_dma_largest_min))atomic_store(&stream_dma_largest_min,largest);
+    atomic_fetch_add(&stream_heap_samples,1);
+}
 #ifdef CONFIG_FC_PRECISE_PACING
 static SemaphoreHandle_t pace_ready;
 static esp_timer_handle_t pace_timer;
@@ -133,6 +152,7 @@ static void telemetry_task(void *arg){
             atomic_store(&stream_bps,(unsigned)((uint64_t)(k-old_kib)*8192000000ULL/elapsed));
         }
         old_frames=f;old_kib=k;old_time=now;
+        atomic_store(&telemetry_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
         uint8_t raw=temprature_sens_read();
         int temp=((int)raw-32)*50/9;
         // Original ESP32 ROM reading is uncalibrated; 128 is a known invalid constant.
@@ -260,7 +280,23 @@ static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int
         atomic_load(&pace_wait_avg),atomic_load(&pace_overshoot_avg),atomic_load(&pace_samples),
         atomic_load(&pace_overruns),atomic_load(&pace_fallbacks),(unsigned)atomic_load(&video_stack_sampled),atomic_load(&video_stack_low_water));
     if(extra<0||(size_t)extra>=sizeof s-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Metrics buffer too small");
-    httpd_resp_set_type(r,"text/plain; version=0.0.4");return httpd_resp_sendstr(r,s);}
+    used=strlen(s);
+    extra=snprintf(s+used,sizeof s-used,
+        "fastcam_video_stack_config_bytes %u\nfastcam_control_stack_high_water %u\n"
+        "fastcam_telemetry_stack_high_water %u\nfastcam_led_stack_high_water %u\n"
+        "fastcam_stream_heap_samples %u\nfastcam_stream_heap_start_bytes %u\n"
+        "fastcam_stream_heap_after_init_bytes %u\nfastcam_stream_heap_min_bytes %u\n"
+        "fastcam_stream_dma_largest_min_bytes %u\n",
+        (unsigned)CONFIG_FC_VIDEO_STACK_BYTES,atomic_load(&control_stack_low_water),
+        atomic_load(&telemetry_stack_low_water),atomic_load(&led_stack_low_water),
+        atomic_load(&stream_heap_samples),atomic_load(&stream_heap_start),
+        atomic_load(&stream_heap_after_init),atomic_load(&stream_heap_min),atomic_load(&stream_dma_largest_min));
+    if(extra<0||(size_t)extra>=sizeof s-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Metrics buffer too small");
+    httpd_resp_set_type(r,"text/plain; version=0.0.4");
+    esp_err_t e=httpd_resp_sendstr(r,s);
+    // Control-task lifetime watermark, includes earlier handlers and this send.
+    atomic_store(&control_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
+    return e;}
 static SemaphoreHandle_t led_lock;
 static unsigned led_level;
 static int64_t led_deadline;
@@ -270,7 +306,7 @@ static esp_err_t led_set(unsigned percent){
     if(e==ESP_OK){led_level=percent;led_deadline=percent?esp_timer_get_time()+CONFIG_FC_LED_TIMEOUT*1000000LL:0;}
     return e;
 }
-static void led_watch(void *arg){(void)arg;for(;;){vTaskDelay(pdMS_TO_TICKS(500));xSemaphoreTake(led_lock,portMAX_DELAY);if(led_deadline&&esp_timer_get_time()>=led_deadline)led_set(0);xSemaphoreGive(led_lock);}}
+static void led_watch(void *arg){(void)arg;unsigned loops=0;for(;;){vTaskDelay(pdMS_TO_TICKS(500));xSemaphoreTake(led_lock,portMAX_DELAY);if(led_deadline&&esp_timer_get_time()>=led_deadline)led_set(0);xSemaphoreGive(led_lock);if(++loops%20==0)atomic_store(&led_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));}}
 static esp_err_t led_get(httpd_req_t *r){char out[80];xSemaphoreTake(led_lock,portMAX_DELAY);unsigned level=led_level;xSemaphoreGive(led_lock);snprintf(out,sizeof out,"{\"brightness\":%u,\"max_brightness\":%d}",level,CONFIG_FC_LED_MAX);httpd_resp_set_type(r,"application/json");return httpd_resp_sendstr(r,out);}
 static esp_err_t led_post(httpd_req_t *r){
     char auth[128],body[12];size_t len=strlen(CONFIG_FC_LED_TOKEN);
@@ -379,7 +415,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.16\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.17\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -465,7 +501,7 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"wifi_scan_policy\":\"%s\",\"wifi_associations_total\":%u,\"wifi_reconnections_total\":%u,"
         "\"wifi_disconnects_total\":%u,\"wifi_ap_changes_total\":%u,\"wifi_connect_errors_total\":%u,"
         "\"wifi_last_disconnect_reason\":%u,\"wifi_connection_age_seconds\":%u,"
-        "\"precise_pacing_config\":%s,\"precise_pacing_available\":%s,\"early_fb_return\":%s}",
+        "\"precise_pacing_config\":%s,\"precise_pacing_available\":%s,\"early_fb_return\":%s,\"video_stack_config_bytes\":%u}",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -527,10 +563,11 @@ static esp_err_t network_info(httpd_req_t *r){
         "false","false",
 #endif
 #ifdef CONFIG_FC_EARLY_FB_RETURN
-        "true"
+        "true",
 #else
-        "false"
+        "false",
 #endif
+        (unsigned)CONFIG_FC_VIDEO_STACK_BYTES
         );
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
@@ -538,7 +575,7 @@ static esp_err_t network_info(httpd_req_t *r){
 }
 // Idle-only, authenticated, bounded throughput measurement. Use the same HTTP
 // server/socket path as video, but no capture or frame processing.
-static esp_err_t network_benchmark(httpd_req_t *r){
+static esp_err_t network_benchmark_impl(httpd_req_t *r){
     if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
     char query[48],mode[16];
     if(httpd_req_get_url_query_str(r,query,sizeof query)!=ESP_OK ||
@@ -576,6 +613,11 @@ static esp_err_t network_benchmark(httpd_req_t *r){
     // Always close the benchmark socket.
     return ESP_FAIL;
 }
+static esp_err_t network_benchmark(httpd_req_t *r){
+    esp_err_t e=network_benchmark_impl(r);
+    sample_video_stack();
+    return e;
+}
 static int raw_http_write(void *ctx,const char *buf,size_t len){
     return httpd_send((httpd_req_t *)ctx,buf,len);
 }
@@ -599,7 +641,16 @@ static char *stage_start(void){
     return stage;
 }
 static esp_err_t mjpeg(httpd_req_t *r){
-    esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
+    unsigned before_init=internal_free();
+    esp_err_t claimed=fc_claim();
+    if(claimed!=ESP_OK){
+        esp_err_t e=claim_error(r,claimed);
+        sample_video_stack();
+        return e;
+    }
+    atomic_store(&stream_heap_samples,0);
+    atomic_store(&stream_heap_start,before_init);
+    atomic_store(&stream_heap_after_init,internal_free());
     configure_video_socket(r);
     atomic_store(&streaming,true);
 #ifdef CONFIG_FC_DIRECT_MJPEG
@@ -615,8 +666,14 @@ static esp_err_t mjpeg(httpd_req_t *r){
         httpd_resp_set_hdr(r,"Cache-Control","no-store");
         httpd_resp_set_hdr(r,"Connection","close");
     }
+    sample_stream_heap();
+    int64_t next_heap_sample=esp_timer_get_time()+1000000;
     while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
+        if(start>=next_heap_sample){
+            sample_stream_heap();
+            next_heap_sample=start+1000000;
+        }
         camera_fb_t *fb=esp_camera_fb_get();
         int64_t captured=esp_timer_get_time();
         peak_update(&capture_peak,(uint32_t)(captured-start));
@@ -668,16 +725,15 @@ static esp_err_t mjpeg(httpd_req_t *r){
         if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);fc_pace(start);
     }
+    sample_stream_heap(); // camera and any staging allocation are still live
     stage_drop(&stage);
     atomic_store(&streaming,false);fc_release();
-    // Sample outside the hot path; task lifetime watermark, not a session minimum.
-    atomic_store(&video_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
-    atomic_store(&video_stack_sampled,true);
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){
         e=video_write(r,direct,"--fastcam--\r\n",sizeof "--fastcam--\r\n"-1);
         if(e==ESP_OK && !direct)e=httpd_resp_send_chunk(r,NULL,0);
     }
+    sample_video_stack();
     // Return an error to HTTPD after ending the multipart response to close
     // the session even if the peer ignores Connection: close.
     return ESP_FAIL;
@@ -788,7 +844,7 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
     pace_init();
 #endif
     httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
-    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
+    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=CONFIG_FC_VIDEO_STACK_BYTES;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
