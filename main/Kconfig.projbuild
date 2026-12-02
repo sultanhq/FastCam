@@ -74,6 +74,14 @@ config FC_VIDEO_TASK_CORE
         Camera initialisation runs in the requesting task, so the stream
         may also allocate camera interrupts on this core. Control HTTP
         server and camera processing task configuration are unchanged.
+config FC_VIDEO_STACK_BYTES
+    int "Video HTTP server stack size (bytes)"
+    range 6144 8192
+    default 8192
+    help
+        Experimental 6144-byte stack saves 2048 bytes versus the default.
+        Validate both streaming and network benchmark/error paths and inspect
+        the task watermark before adopting. Control HTTP stack is unchanged.
 config FC_PRECISE_PACING
     bool "Experimental microsecond timer frame pacing"
     default n
