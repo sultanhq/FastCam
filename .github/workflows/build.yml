@@ -16,6 +16,8 @@ jobs:
           /tmp/fastcam-settings-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_mjpeg.c -o /tmp/fastcam-mjpeg-test
           /tmp/fastcam-mjpeg-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_frame_pacing.c -o /tmp/fastcam-pacing-test
+          /tmp/fastcam-pacing-test
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
           python tests/test_network_benchmark.py
@@ -52,5 +54,22 @@ jobs:
           python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
           idf.py reconfigure
           grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
+          python tools/apply_profile.py net-precise-pace
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+          idf.py build
+          python tools/apply_profile.py net-early-fb
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_EARLY_FB_RETURN=y' sdkconfig
+          grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
+          idf.py build
+          python tools/camera_diagnostics.py --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRECISE_PACING is not set' sdkconfig
+          grep -qx '# CONFIG_FC_EARLY_FB_RETURN is not set' sdkconfig
           python tools/dma_ring.py --block-kib 8
           python tools/dma_ring.py --block-kib 8 --check
