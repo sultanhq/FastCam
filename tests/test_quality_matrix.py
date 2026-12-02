@@ -2,9 +2,9 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from quality_matrix import parse_progress, counter_delta, summary
+from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY
 from dma_ring import OLD, NEW, BLOCK8, transform
-from camera_diagnostics import REPLACEMENTS, transform as diag_transform
+from camera_diagnostics import REPLACEMENTS, SAMPLE_REPLACEMENTS, transform as diag_transform
 
 
 class MatrixTest(unittest.TestCase):
@@ -36,11 +36,36 @@ class MatrixTest(unittest.TestCase):
 
     def test_diagnostics_roundtrip(self):
         # Arrange - synthetic exact error sites.
-        source = "\n".join("\n".join([old] * count) for old, new, count in REPLACEMENTS)
+        source = "\n".join("\n".join([old] * count) for old, new, count in REPLACEMENTS + SAMPLE_REPLACEMENTS[1:])
         # Act
         patched = diag_transform(source)
         # Assert
         self.assertEqual(diag_transform(patched), patched)
+        self.assertEqual(diag_transform(patched, undo=True), source)
+
+    def test_repeat_summary(self):
+        # Arrange - two completed windows and one early failure.
+        def row(fps, status):
+            return {"label": "UXGA", "stream": {"wall_fps": fps, "status": status}}
+        rounds = [[row(12.0, "completed_window")], [row(6.0, "completed_window")],
+                  [row(0.0, "failed_or_short")]]
+        # Act
+        report = repeat_summary(rounds)
+        # Assert
+        self.assertIn("2/3 completed", report)
+        self.assertIn("6.000/9.000/12.000 FPS", report)
+        self.assertEqual(len(STABILITY), len(set(STABILITY)))
+
+    def test_diagnostics_migrate_legacy(self):
+        # Arrange - previous patch and exact unmodified sampling sites.
+        source = "\n".join("\n".join([old] * count) for old, new, count in REPLACEMENTS + SAMPLE_REPLACEMENTS[1:])
+        legacy = source
+        for old, new, count in REPLACEMENTS:
+            legacy = legacy.replace(old, new)
+        # Act
+        patched = diag_transform(legacy)
+        # Assert
+        self.assertEqual(patched, diag_transform(source))
         self.assertEqual(diag_transform(patched, undo=True), source)
 
     def test_dma_block_switch(self):

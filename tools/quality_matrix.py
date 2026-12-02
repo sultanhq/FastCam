@@ -24,6 +24,7 @@ FIELDS = ("resolution", "quality", "xclk", "fps")
 QUICK = [(4, 10, 20, 12), (4, 8, 20, 12), (4, 6, 20, 12), (4, 10, 24, 15)]
 FULL = QUICK + [(r, q, 24, fps) for r, fps in ((2, 15), (1, 30)) for q in (10, 8, 6)]
 FINE = FULL + [(4,q,20,12) for q in (9,7)] + [(4,q,24,15) for q in (9,8)] + [(2,q,24,15) for q in (9,7)] + [(1,q,24,30) for q in (4,2)]
+STABILITY = [(1, 10, 24, 30), (2, 10, 24, 15), (4, 10, 24, 15), (4, 8, 20, 12)]
 NAMES = {4: "UXGA", 2: "XGA", 1: "SVGA"}
 DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_total",
              "fastcam_frame_buffer_overflows_total", "fastcam_jpeg_bad_soi_total",
@@ -212,18 +213,35 @@ def compare(rows, baseline):
     return "\n".join(lines)
 
 
+def repeat_summary(rounds):
+    lines = ["Repeatability (attempted windows; completion is not a quality pass)"]
+    labels = dict.fromkeys(row["label"] for rows in rounds for row in rows)
+    for label in labels:
+        attempts = [row for rows in rounds for row in rows if row["label"] == label]
+        completed = [row["stream"]["wall_fps"] for row in attempts
+                     if row.get("stream", {}).get("status") == "completed_window"
+                     and row["stream"].get("wall_fps") is not None]
+        stats = (f"min/median/max {min(completed):.3f}/{statistics.median(completed):.3f}/{max(completed):.3f} FPS"
+                 if completed else "no completed windows")
+        lines.append(f"{label}: {len(completed)}/{len(attempts)} completed; {stats}")
+    return "\n".join(lines)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
-    p.add_argument("--preset", choices=("quick", "full", "fine"), default="quick")
+    p.add_argument("--preset", choices=("quick", "full", "fine", "stability"), default="quick")
     p.add_argument("--label", default="quality")
     p.add_argument("--baseline", type=Path)
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
+    p.add_argument("--repeat", type=int, default=1, help="repeat entire preset in separate round folders")
     p.add_argument("--output", type=Path, default=Path("benchmark-results"))
     a = p.parse_args()
     if not 10 <= a.seconds <= 600 or not 1 <= a.captures <= 5:
         p.error("seconds 10–600; captures 1–5")
+    if not 1 <= a.repeat <= 10:
+        p.error("repeat 1–10")
     if not a.label or not all(c.isascii() and (c.isalnum() or c in "-_") for c in a.label):
         p.error("label must contain only ASCII letters, numbers, hyphens or underscores")
     if a.baseline and not a.baseline.is_dir():
@@ -237,21 +255,33 @@ def main():
     folder = a.output / (a.label + "-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     folder.mkdir(parents=True)
     (folder / "initial.json").write_text(json.dumps({"settings": initial, "network": request(a.host, "/api/network")}, indent=2))
-    rows = []
+    rounds = []
     try:
-        for case in {"quick": QUICK, "full": FULL, "fine": FINE}[a.preset]:
-            rows.append(run_case(a.host, token, case, a, folder))
-            print(summary(rows[-1:]), flush=True)
-            time.sleep(10)
+        for i in range(a.repeat):
+            rows = []
+            rounds.append(rows)
+            destination = folder if a.repeat == 1 else folder / f"round-{i+1:02d}"
+            destination.mkdir(exist_ok=True)
+            print(f"Round {i+1}/{a.repeat}", flush=True)
+            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY}[a.preset]:
+                rows.append(run_case(a.host, token, case, a, destination))
+                print(summary(rows[-1:]), flush=True)
+                time.sleep(10)
     finally:
         try:
             idle(a.host)
             request(a.host, "/api/settings", token, original)
         except Exception as exc:
             print(f"WARNING: settings restoration failed: {exc}", flush=True)
-        report = summary(rows)
-        if a.baseline:
-            report += "\n\n" + compare(rows, a.baseline)
+        reports = []
+        for i, rows in enumerate(rounds):
+            report = summary(rows)
+            if a.baseline:
+                report += "\n\n" + compare(rows, a.baseline)
+            reports.append((f"Round {i+1}\n" if a.repeat > 1 else "") + report)
+        if a.repeat > 1:
+            reports.append(repeat_summary(rounds))
+        report = "\n\n".join(reports)
         (folder / "summary.txt").write_text(report + "\n")
         print("\n" + report + "\nSaved: " + str(folder), flush=True)
 

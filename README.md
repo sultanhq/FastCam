@@ -1,4 +1,4 @@
-# FastCam v0.8.11 — native MJPEG
+# FastCam v0.8.12 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -62,3 +62,12 @@ Run `FASTCAM_TOKEN=... python3 tools/quality_matrix.py CAMERA_IP --label baselin
 
 ## v0.8.11 diagnostics and DMA block experiment
 Apply JPEG200%, `python tools/camera_diagnostics.py`, and `python tools/dma_ring.py --block-kib 8` after reconfigure; build and check all three patches. Diagnostics report boot-lifetime driver EOF/VSYNC queue overflow, FB overflow, rejected SOI, missing EOI, get-frame timeout counters and last configured ring/block/JPEG bytes via /metrics. Counter increments occur before log throttling; counts are events, not unique dropped frames. Stream capture and write failures separate, legacy aggregate preserved. A single write failure at completed-window termination remains ambiguous, labelled final-write?. Diagnostic patch can be removed with --undo; stock builds report diagnostics unavailable. Experimental DMA40 8KiB blocks means 5 blocks/4 queue slots vs 10/9 at4KiB, same40KiB ring/2KiB descriptors; expected lower EOF interrupt frequency, less queue slots, not guaranteed faster. Use `python tools/dma_ring.py --block-kib 4` for same-firmware control. `quality_matrix.py --preset fine` adds Q9/Q7 UXGA20/XGA24, Q9/Q8 UXGA24 and SVGA Q4/Q2 to full; `--baseline PATH` appends matched decode FPS/warning comparisons. Capture and streaming counter deltas saved separately; metrics include intentional shutdown. Keep scene fixed. CI builds block8; verify hardware and heap before adopting. No exact lost-frame or clean-decode count claimed.
+
+## v0.8.12 stall diagnostics and repeatability
+Retain DMA40 block4 and block8 as separate profiles. Apply the same JPEG200%, diagnostics and DMA ring commands as v0.8.11; the diagnostics patch upgrades the previous exact patch. Driver metrics sample one in 32 dequeued camera events in task context: queue capacity, peak sampled pending events **after dequeue** (not true high-water), peak sampled processing elapsed time (includes preemption, excludes waiting for the next event), and completed samples. Reset per camera task session. No ISR sampling or queue capacity/priority change. Stream metrics expose session peak capture wait, peak frame write duration including failed attempts and count of frame writes exceeding 100ms; reset on successful claim. Frame write duration includes staging and HTTP framing, not just network time. Existing EWMA retained. Run repeated fixed-scene tests with other viewers stopped:
+
+```sh
+FASTCAM_TOKEN=... python3 tools/quality_matrix.py CAMERA_IP --label DMA40-BLOCK8-STABILITY --preset stability --repeat 3 --seconds 120 --captures 1
+```
+
+Repeat folders preserve raw per-case data; aggregate reports min/median/max completed-window FPS and completion counts for attempted windows. A completed window is not a quality pass. Compare matched block4 and block8 using the same scene and settings; no automatic performance claim. Hardware testing required.

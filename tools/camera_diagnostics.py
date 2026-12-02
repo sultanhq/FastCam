@@ -2,7 +2,7 @@
 """Instrument exact esp32-camera 2.1.3; compatible with JPEG capacity patches.
 
 Boot-lifetime counters, incremented at the actual error sites before log throttling.
-Use ISR-safe critical sections only on errors; no work added to successful DMA events.
+Use ISR-safe critical sections on errors; sample every 32 dequeued events in task context.
 """
 import argparse
 from pathlib import Path
@@ -51,10 +51,50 @@ REPLACEMENTS = [
 ]
 
 
+# Sample one in 32 dequeued events in task context, never in the ISR.
+# Processing elapsed time includes preemption but excludes waiting for events.
+SAMPLE_REPLACEMENTS = [
+    ("static uint32_t fc_diag[9];", """static uint32_t fc_diag[9];
+static uint32_t fc_sample[4];
+void fastcam_driver_samples(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_sample, sizeof(fc_sample));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}""", 1),
+    ("    xQueueReset(cam_obj->event_queue);", """    xQueueReset(cam_obj->event_queue);
+    /* FastCam sampled task backlog and processing duration. */
+    unsigned fc_sample_seq = 0;
+    int64_t fc_sample_start = 0;
+    portENTER_CRITICAL(&fc_diag_mux);
+    memset(fc_sample, 0, sizeof(fc_sample));
+    fc_sample[0] = cam_obj->dma_half_buffer_cnt > 1 ? cam_obj->dma_half_buffer_cnt - 1 : 1;
+    portEXIT_CRITICAL(&fc_diag_mux);""", 1),
+    ("        xQueueReceive(cam_obj->event_queue, (void *)&cam_event, portMAX_DELAY);",
+     """        if (fc_sample_start) {
+            uint32_t elapsed = (uint32_t)(esp_timer_get_time() - fc_sample_start);
+            portENTER_CRITICAL(&fc_diag_mux);
+            if (elapsed > fc_sample[2]) fc_sample[2] = elapsed;
+            ++fc_sample[3];
+            portEXIT_CRITICAL(&fc_diag_mux);
+            fc_sample_start = 0;
+        }
+        xQueueReceive(cam_obj->event_queue, (void *)&cam_event, portMAX_DELAY);
+        if ((++fc_sample_seq & 31U) == 0) {
+            uint32_t pending = uxQueueMessagesWaiting(cam_obj->event_queue);
+            portENTER_CRITICAL(&fc_diag_mux);
+            if (pending > fc_sample[1]) fc_sample[1] = pending;
+            portEXIT_CRITICAL(&fc_diag_mux);
+            fc_sample_start = esp_timer_get_time();
+        }""", 1),
+]
+
+
 def strip_diagnostics(source):
     if "/* FastCam boot-lifetime driver diagnostics" not in source:
         return source
-    for old, new, count in reversed(REPLACEMENTS):
+    patches = REPLACEMENTS + SAMPLE_REPLACEMENTS if "FastCam sampled task backlog" in source else REPLACEMENTS
+    for old, new, count in reversed(patches):
         if source.count(new) != count:
             raise ValueError("Unexpected diagnostic patch; no changes made")
         source = source.replace(new, old)
@@ -65,7 +105,7 @@ def transform(source, undo=False):
     stock = strip_diagnostics(source)
     if undo:
         return stock
-    for old, new, count in REPLACEMENTS:
+    for old, new, count in REPLACEMENTS + SAMPLE_REPLACEMENTS:
         if stock.count(old) != count:
             raise ValueError("Unexpected camera diagnostic site; no changes made")
         stock = stock.replace(old, new)
