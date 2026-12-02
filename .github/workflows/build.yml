@@ -34,3 +34,10 @@ jobs:
           python tools/jpeg_buffer.py --percent 200 --check
           python tools/camera_diagnostics.py --check
           python tools/dma_ring.py --block-kib 8 --check
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8
+          idf.py build
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/camera_diagnostics.py --check
+          python tools/dma_ring.py --block-kib 8
+          python tools/dma_ring.py --block-kib 8 --check
