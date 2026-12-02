@@ -48,6 +48,31 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(wifi_flags({}), [])
         self.assertEqual(wifi_flags({"network_before": {"connected": False, "rssi": -90}}), [])
 
+    def test_wifi_flags_capture_phase(self):
+        # Arrange - Wi-Fi changes AP and returns during capture, then streams cleanly.
+        endpoint = {"connected": True, "rssi": -50, "bssid": "a"}
+        row = {"label": "UXGA", "errors": [],
+               "network_before": dict(endpoint), "network_after": dict(endpoint),
+               "capture_counters": {"fastcam_wifi_disconnects_total": 2,
+                                    "fastcam_wifi_ap_changes_total": 2},
+               "stream": {"status": "completed_window", "counter_delta": {
+                   "fastcam_wifi_disconnects_total": 0, "fastcam_wifi_ap_changes_total": 0}}}
+        # Act
+        flags = wifi_flags(row)
+        report = summary([row])
+        # Assert
+        self.assertEqual(flags, ["ap-changed", "wifi-disconnect"])
+        self.assertIn("/ap-changed/wifi-disconnect", report)
+
+    def test_wifi_flags_between_phases(self):
+        # Arrange - endpoint counters record events missed by both measurement windows.
+        row = {"network_before": {"wifi_disconnects_total": 2, "wifi_ap_changes_total": 1},
+               "network_after": {"wifi_disconnects_total": 4, "wifi_ap_changes_total": 3}}
+        # Act
+        flags = wifi_flags(row)
+        # Assert
+        self.assertEqual(flags, ["ap-changed", "wifi-disconnect"])
+
     def test_wifi_counter_delta(self):
         # Arrange
         before = dict(fastcam_uptime_seconds=10, fastcam_frames_total=0,
