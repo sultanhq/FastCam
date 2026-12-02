@@ -53,7 +53,7 @@ REPLACEMENTS = [
 
 # Sample one in 32 dequeued events in task context, never in the ISR.
 # Processing elapsed time includes preemption but excludes waiting for events.
-SAMPLE_REPLACEMENTS = [
+LEGACY_SAMPLE_REPLACEMENTS = [
     ("static uint32_t fc_diag[9];", """static uint32_t fc_diag[9];
 static uint32_t fc_sample[4];
 void fastcam_driver_samples(uint32_t *out)
@@ -90,10 +90,42 @@ void fastcam_driver_samples(uint32_t *out)
 ]
 
 
+# Keep the exact v0.8.12 patch reversible. Publish pending and elapsed
+# together, reducing the sampled diagnostic path to one critical section.
+SAMPLE_REPLACEMENTS = [
+    LEGACY_SAMPLE_REPLACEMENTS[0],
+    (LEGACY_SAMPLE_REPLACEMENTS[1][0],
+     LEGACY_SAMPLE_REPLACEMENTS[1][1].replace(
+         "unsigned fc_sample_seq = 0;",
+         "unsigned fc_sample_seq = 0;\n    uint32_t fc_sample_pending = 0;"),
+     1),
+    (LEGACY_SAMPLE_REPLACEMENTS[2][0],
+     """        if (fc_sample_start) {
+            uint32_t elapsed = (uint32_t)(esp_timer_get_time() - fc_sample_start);
+            portENTER_CRITICAL(&fc_diag_mux);
+            if (fc_sample_pending > fc_sample[1]) fc_sample[1] = fc_sample_pending;
+            if (elapsed > fc_sample[2]) fc_sample[2] = elapsed;
+            ++fc_sample[3];
+            portEXIT_CRITICAL(&fc_diag_mux);
+            fc_sample_start = 0;
+        }
+        xQueueReceive(cam_obj->event_queue, (void *)&cam_event, portMAX_DELAY);
+        if ((++fc_sample_seq & 31U) == 0) {
+            fc_sample_pending = uxQueueMessagesWaiting(cam_obj->event_queue);
+            fc_sample_start = esp_timer_get_time();
+        }""", 1),
+]
+
+
 def strip_diagnostics(source):
     if "/* FastCam boot-lifetime driver diagnostics" not in source:
         return source
-    patches = REPLACEMENTS + SAMPLE_REPLACEMENTS if "FastCam sampled task backlog" in source else REPLACEMENTS
+    if "uint32_t fc_sample_pending = 0;" in source:
+        patches = REPLACEMENTS + SAMPLE_REPLACEMENTS
+    elif "FastCam sampled task backlog" in source:
+        patches = REPLACEMENTS + LEGACY_SAMPLE_REPLACEMENTS
+    else:
+        patches = REPLACEMENTS
     for old, new, count in reversed(patches):
         if source.count(new) != count:
             raise ValueError("Unexpected diagnostic patch; no changes made")
