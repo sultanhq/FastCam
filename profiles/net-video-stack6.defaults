@@ -1,0 +1,2 @@
+# Experimental 6 KiB video HTTP stack; control stack unchanged.
+CONFIG_FC_VIDEO_STACK_BYTES=6144
