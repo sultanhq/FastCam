@@ -293,7 +293,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.14\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.15\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -374,7 +374,7 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"association_bandwidth_mhz\":%u,\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
         "\"staging_config_bytes\":%u,\"staging_active_bytes\":%u,\"staged_frames_total\":%u,\"staging_fallbacks_total\":%u,"
         "\"dma_free_bytes\":%u,\"dma_largest_bytes\":%u,\"internal_min_bytes\":%u,\"camera_busy\":%s,"
-        "\"camera_task_core_config\":%d,\"wifi_task_core_config\":%d,"
+        "\"camera_task_core_config\":%d,\"wifi_task_core_config\":%d,\"video_task_core_config\":%d,"
         "\"lwip_iram_optimization\":%s,\"lwip_extra_iram_optimization\":%s,"
         "\"wifi_scan_policy\":\"%s\",\"wifi_associations_total\":%u,\"wifi_reconnections_total\":%u,"
         "\"wifi_disconnects_total\":%u,\"wifi_ap_changes_total\":%u,\"wifi_connect_errors_total\":%u,"
@@ -415,7 +415,7 @@ static esp_err_t network_info(httpd_req_t *r){
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-        atomic_load(&busy)?"true":"false",FC_CAMERA_TASK_CORE,FC_WIFI_TASK_CORE,
+        atomic_load(&busy)?"true":"false",FC_CAMERA_TASK_CORE,FC_WIFI_TASK_CORE,CONFIG_FC_VIDEO_TASK_CORE,
 #ifdef CONFIG_LWIP_IRAM_OPTIMIZATION
         "true",
 #else
@@ -665,6 +665,7 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #endif
     httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
+    if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
 }
