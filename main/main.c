@@ -105,7 +105,7 @@ static void pace_init(void){
     const esp_timer_create_args_t args={.callback=pace_signal,.arg=pace_ready,
         .dispatch_method=ESP_TIMER_TASK,.name="fc_pace"};
     if(esp_timer_create(&args,&pace_timer)!=ESP_OK){
-        vSemaphoreDelete(pace_ready);pace_ready=NULL;
+        vSemaphoreDelete(pace_ready);pace_ready=NULL;pace_timer=NULL;
         ESP_LOGW(TAG,"Precise pacing unavailable; using tick fallback");
     }
 }
@@ -200,16 +200,20 @@ void fc_pace(int64_t start){
             if(left)armed=esp_timer_start_once(pace_timer,left)==ESP_OK;
         }
         if(armed){
-            while(fc_pacing_remaining_us(deadline,esp_timer_get_time())){
-                // Bounded wait even if the timer callback is delayed or lost.
+            for(;;){
+                // Read remaining time once; do not block after the deadline.
                 uint32_t remaining=fc_pacing_remaining_us(deadline,esp_timer_get_time());
+                if(!remaining)break;
+                // Bounded wait even if the timer callback is delayed or lost.
                 if(xSemaphoreTake(pace_ready,pdMS_TO_TICKS((remaining+999)/1000+100)+1)!=pdTRUE){
-                    (void)esp_timer_stop(pace_timer);
                     atomic_fetch_add(&pace_fallbacks,1);
                     pace_tick(fc_pacing_remaining_us(deadline,esp_timer_get_time()));
                     break;
                 }
             }
+            // If the task resumed before the timer dispatch, cancel the
+            // outstanding alarm. A callback already in flight is harmless.
+            (void)esp_timer_stop(pace_timer);
         }else if(left){
             atomic_fetch_add(&pace_fallbacks,1);
             pace_tick(fc_pacing_remaining_us(deadline,esp_timer_get_time()));
@@ -779,11 +783,12 @@ void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES
 #else
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 #endif
-    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
-    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
 #ifdef CONFIG_FC_PRECISE_PACING
+    // Initialise before either HTTP task can read the timer handle.
     pace_init();
 #endif
+    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
+    httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=8192;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",3072,NULL,2,NULL)==pdPASS);
