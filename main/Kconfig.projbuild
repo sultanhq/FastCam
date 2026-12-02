@@ -65,6 +65,15 @@ config FC_WIFI_STRONGEST_AP
 config FC_WIFI_PS
     bool "Wi-Fi minimum modem power saving (experimental)"
     default n
+config FC_VIDEO_TASK_CORE
+    int "Video HTTP server core (-1=unpinned, 0 or 1=experimental)"
+    range -1 1
+    default -1
+    help
+        Applies to the port 81 server including the network benchmark.
+        Camera initialisation runs in the requesting task, so the stream
+        may also allocate camera interrupts on this core. Control HTTP
+        server and camera processing task configuration are unchanged.
 config FC_TCP_NODELAY
     bool "Disable Nagle on video/benchmark sockets (experimental)"
     default n
