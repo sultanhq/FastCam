@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags
+from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags, memory_flags
 from dma_ring import OLD, NEW, BLOCK8, DMA56_BLOCK8, DMA64_BLOCK8, transform
 from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
                                 LEGACY_SAMPLE_REPLACEMENTS, transform as diag_transform)
@@ -85,6 +85,34 @@ class MatrixTest(unittest.TestCase):
         # Assert
         self.assertEqual(delta["fastcam_wifi_disconnects_total"], 2)
         self.assertNotIn("fastcam_wifi_ap_changes_total", delta)
+
+    def test_memory_flags(self):
+        # Arrange - boot floor, sampled live heap and stack below test thresholds.
+        row = {"label": "UXGA", "errors": [], "stream": {
+            "status": "completed_window", "counter_delta": {"fastcam_frames_total": 100},
+            "metrics_after": {"fastcam_min_free_internal_heap_bytes": 907,
+                              "fastcam_stream_heap_samples": 4,
+                              "fastcam_stream_heap_min_bytes": 4096,
+                              "fastcam_video_stack_sampled": 1,
+                              "fastcam_video_stack_high_water": 1024}}}
+        # Act
+        flags = memory_flags(row)
+        # Assert
+        self.assertEqual(flags, ["low-boot-heap", "low-stream-heap", "low-video-stack"])
+        self.assertIn("/low-boot-heap/low-stream-heap/low-video-stack", summary([row]))
+
+    def test_memory_flags_legacy_and_stale(self):
+        # Arrange - missing metrics and an old sample from a stream that sent no frames.
+        row = {"stream": {"counter_delta": {"fastcam_frames_total": 0},
+                          "metrics_after": {"fastcam_stream_heap_samples": 3,
+                                            "fastcam_stream_heap_min_bytes": 0}}}
+        # Act / Assert
+        self.assertEqual(memory_flags({}), [])
+        self.assertEqual(memory_flags(row), [])
+        row["stream"]["counter_delta"]["fastcam_frames_total"] = 1
+        self.assertEqual(memory_flags(row), ["low-stream-heap"])
+        row["stream"]["metrics_after"]["fastcam_stream_heap_min_bytes"] = 8192
+        self.assertEqual(memory_flags(row), [])
 
     def test_failed_case_summary(self):
         # Arrange
