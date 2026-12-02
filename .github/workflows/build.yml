@@ -25,6 +25,7 @@ jobs:
           python tests/test_quality_matrix.py
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults;profiles/cam-core1.defaults;profiles/net-iram.defaults' set-target esp32
           grep -qx 'CONFIG_FC_WIFI_STRONGEST_AP=y' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
           grep -qx 'CONFIG_CAMERA_CORE1=y' sdkconfig
           grep -qx 'CONFIG_LWIP_IRAM_OPTIMIZATION=y' sdkconfig
           python tools/jpeg_buffer.py --percent 200
@@ -39,5 +40,17 @@ jobs:
           python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
           python tools/jpeg_buffer.py --percent 200 --check
           python tools/camera_diagnostics.py --check
+          for core in 0 1; do
+            python tools/apply_profile.py net-video-core$core
+            idf.py reconfigure
+            grep -qx "CONFIG_FC_VIDEO_TASK_CORE=$core" sdkconfig
+            python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+            python tools/camera_diagnostics.py --check
+            python tools/jpeg_buffer.py --percent 200 --check
+            idf.py build
+          done
+          python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
           python tools/dma_ring.py --block-kib 8
           python tools/dma_ring.py --block-kib 8 --check

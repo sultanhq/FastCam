@@ -82,6 +82,26 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120",result)
             self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0",result)
         self.assertEqual(merge(enabled,base+[overlay]).strip(),enabled.strip())
+    def test_video_core_overlays_and_rollback(self):
+        # Arrange - preserve the working DMA64 test's network and camera configuration.
+        names = ("mjpeg", "net-stable", "net-direct", "cam-core1", "net-iram")
+        base = [(ROOT/"profiles"/(name+".defaults")).read_text() for name in names]
+        core0 = (ROOT/"profiles"/"net-video-core0.defaults").read_text()
+        core1 = (ROOT/"profiles"/"net-video-core1.defaults").read_text()
+        # Act
+        a = merge("", base + [core0])
+        b = merge(a, base + [core1])
+        c = merge(b, base)
+        # Assert
+        for result, core in ((a, 0), (b, 1), (c, -1)):
+            self.assertIn(f"CONFIG_FC_VIDEO_TASK_CORE={core}\n", result)
+            self.assertEqual(result.count("CONFIG_FC_VIDEO_TASK_CORE="), 1)
+            self.assertIn("CONFIG_CAMERA_CORE1=y", result)
+            self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", result)
+            self.assertIn("CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120", result)
+            self.assertIn("CONFIG_LWIP_IRAM_OPTIMIZATION=y", result)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", result)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
