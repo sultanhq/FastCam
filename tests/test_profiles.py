@@ -102,6 +102,26 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_LWIP_IRAM_OPTIMIZATION=y", result)
             self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", result)
 
+    def test_pacing_and_early_return_independent_overlays(self):
+        # Arrange - unpinned reference profile.
+        names = ("mjpeg", "net-stable", "net-direct", "cam-core1", "net-iram")
+        base = [(ROOT/"profiles"/(name+".defaults")).read_text() for name in names]
+        pace = (ROOT/"profiles"/"net-precise-pace.defaults").read_text()
+        early = (ROOT/"profiles"/"net-early-fb.defaults").read_text()
+        # Act
+        paced = merge("", base + [pace])
+        both = merge(paced, base + [pace, early])
+        rollback = merge(both, base)
+        # Assert
+        self.assertIn("CONFIG_FC_PRECISE_PACING=y", paced)
+        self.assertIn("# CONFIG_FC_EARLY_FB_RETURN is not set", paced)
+        self.assertIn("CONFIG_FC_EARLY_FB_RETURN=y", both)
+        self.assertIn("# CONFIG_FC_PRECISE_PACING is not set", rollback)
+        self.assertIn("# CONFIG_FC_EARLY_FB_RETURN is not set", rollback)
+        for config in (paced, both, rollback):
+            self.assertIn("CONFIG_FC_VIDEO_TASK_CORE=-1", config)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", config)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
