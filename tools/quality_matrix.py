@@ -40,16 +40,26 @@ WIFI_COUNTERS = ("fastcam_wifi_associations_total", "fastcam_wifi_reconnections_
 def wifi_flags(row):
     """Flag potentially confounded benchmarks without declaring their cause."""
     before, after = (row.get(k, {}) for k in ("network_before", "network_after"))
-    counters = row.get("stream", {}).get("counter_delta", {})
+    capture = row.get("capture_counters", {})
+    stream = row.get("stream", {}).get("counter_delta", {})
+
+    def observed_event(key):
+        # The endpoint counters also cover gaps between measurement phases.
+        api_key = key.removeprefix("fastcam_")
+        start, end = before.get(api_key), after.get(api_key)
+        return (capture.get(key, 0) > 0 or stream.get(key, 0) > 0
+                or (isinstance(start, (int, float)) and isinstance(end, (int, float))
+                    and end > start))
+
     flags = []
     if any(n.get("connected") is True and isinstance(n.get("rssi"), (float, int))
            and n["rssi"] <= -70 for n in (before, after)):
         flags.append("weak-wifi")
     if (before.get("connected") is True and after.get("connected") is True
             and before.get("bssid") and after.get("bssid")
-            and before["bssid"] != after["bssid"]) or counters.get("fastcam_wifi_ap_changes_total", 0) > 0:
+            and before["bssid"] != after["bssid"]) or observed_event("fastcam_wifi_ap_changes_total"):
         flags.append("ap-changed")
-    if counters.get("fastcam_wifi_disconnects_total", 0) > 0:
+    if observed_event("fastcam_wifi_disconnects_total"):
         flags.append("wifi-disconnect")
     return flags
 
