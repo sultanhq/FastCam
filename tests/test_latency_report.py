@@ -24,7 +24,7 @@ class LatencyTest(unittest.TestCase):
         # Act / Assert - overflow percentile remains a bounded interval.
         m[p+"_bucket_1000_us"] = 94
         m[p+"_bucket_overflow"] = 2
-        self.assertEqual(histogram(m, "tx_frame")["p99_ms"], "1000–1200")
+        self.assertEqual(histogram(m, "tx_frame")["p99_ms"], "1000.001–1200")
         # Act / Assert - inconsistent snapshots are rejected.
         m[p+"_samples"] = 99
         with self.assertRaises(ValueError):
