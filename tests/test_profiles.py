@@ -144,6 +144,30 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(rollback.count("CONFIG_FC_VIDEO_STACK_BYTES="), 1)
         self.assertIn("# CONFIG_FC_PRECISE_PACING is not set", rollback)
 
+    def test_transmission_overlays_and_rollback(self):
+        # Arrange - independent experimental settings and stock reference.
+        base = [(ROOT/"profiles"/(n+".defaults")).read_text() for n in
+                ("mjpeg", "net-stable", "net-direct", "cam-core1", "net-iram")]
+        names = ("net-tx-diag", "net-fold-trailer", "net-segment8",
+                 "net-telemetry-stack2", "net-led-stack1536", "net-nodelay")
+        overlays = [(ROOT/"profiles"/(n+".defaults")).read_text() for n in names]
+        # Act
+        enabled = merge("", base + overlays)
+        restored = merge(enabled, base)
+        # Assert - experiments independent and reversible.
+        for setting in ("CONFIG_FC_TX_DIAGNOSTICS=y", "CONFIG_FC_FOLD_TRAILER=y",
+                        "CONFIG_FC_TX_SEGMENT_BYTES=8192", "CONFIG_FC_TELEMETRY_STACK_BYTES=2048",
+                        "CONFIG_FC_LED_STACK_BYTES=1536", "CONFIG_FC_TCP_NODELAY=y"):
+            self.assertIn(setting, enabled)
+            self.assertNotIn(setting, restored)
+        for setting in ("# CONFIG_FC_TX_DIAGNOSTICS is not set", "# CONFIG_FC_FOLD_TRAILER is not set",
+                        "CONFIG_FC_TX_SEGMENT_BYTES=0", "CONFIG_FC_TELEMETRY_STACK_BYTES=3072",
+                        "CONFIG_FC_LED_STACK_BYTES=2048", "# CONFIG_FC_TCP_NODELAY is not set"):
+            self.assertIn(setting, restored)
+        for config in (enabled, restored):
+            self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", config)
+            self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", config)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
