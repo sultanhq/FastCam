@@ -94,6 +94,35 @@ config FC_EARLY_FB_RETURN
     help
         Return the frame after synchronous payload writes, before writing
         the multipart trailer. No JPEG copying or quality change.
+config FC_TX_DIAGNOSTICS
+    bool "Experimental transmission latency histograms"
+    default n
+    help
+        Record exclusive latency buckets for frame writes, JPEG payloads,
+        direct HTTP calls and synthetic benchmark blocks. No dynamic memory.
+config FC_FOLD_TRAILER
+    bool "Experimental combine previous CRLF with next multipart header"
+    depends on FC_DIRECT_MJPEG
+    default n
+    help
+        Defer the two-byte frame separator until the next header or graceful
+        closing boundary. Test client compatibility; no JPEG changes.
+config FC_TX_SEGMENT_BYTES
+    int "Experimental maximum direct payload write size (0=unlimited)"
+    depends on FC_DIRECT_MJPEG
+    range 0 16384
+    default 0
+    help
+        Limit individual write requests without copying the framebuffer.
+        An active internal staging buffer takes precedence.
+config FC_TELEMETRY_STACK_BYTES
+    int "Telemetry task stack size (bytes)"
+    range 2048 3072
+    default 3072
+config FC_LED_STACK_BYTES
+    int "LED watchdog stack size (bytes)"
+    range 1536 2048
+    default 2048
 config FC_TCP_NODELAY
     bool "Disable Nagle on video/benchmark sockets (experimental)"
     default n
