@@ -46,7 +46,9 @@ class NetworkTest(unittest.TestCase):
 
     def test_short_direct_response_is_invalid(self):
         # Arrange - fixed Content-Length transport that closes early.
-        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=io.BytesIO(b"x"*8)) as request, patch.object(b.time, "monotonic", side_effect=[1, 3]):
+        response = io.BytesIO(b"x"*8)
+        response.headers = {"Content-Length": "16"}
+        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=response) as request, patch.object(b.time, "monotonic", side_effect=[1, 3]):
             # Act
             result = b.network("camera", "internal", "private", "direct")
             # Assert - do not report incomplete direct responses as valid.
@@ -54,6 +56,15 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(result["transport"], "direct")
             self.assertEqual(result["status"], "interrupted")
             self.assertFalse(result["valid"])
+
+    def test_direct_rejects_chunked_firmware(self):
+        # Arrange - old firmware silently returns a chunked response.
+        response = io.BytesIO(b"x"*16)
+        response.headers = {"Transfer-Encoding": "chunked"}
+        # Act / Assert - never mislabel it as direct.
+        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=response):
+            with self.assertRaises(ValueError):
+                b.network("camera", "internal", "private", "direct")
 
 
 if __name__ == "__main__":
