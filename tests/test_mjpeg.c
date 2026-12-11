@@ -53,5 +53,22 @@ int main(void){
     assert(!fc_stage_can_allocate(FC_STAGE_RESERVE+4095,4096,4096));
     assert(!fc_stage_can_allocate(FC_STAGE_RESERVE+8192,4095,4096));
     assert(!fc_stage_can_allocate(100000,100000,0));
+    // Arrange - prefixed second header with deferred CRLF.
+    char next[112];
+    // Act
+    int next_n=fc_mjpeg_header_prefix(next,sizeof next,6,true);
+    // Assert - exact wire bytes, including previous frame separator.
+    assert(next_n==(int)strlen(next));
+    assert(!strcmp(next,"\r\n--fastcam\r\nContent-Type: image/jpeg\r\nContent-Length: 6\r\n\r\n"));
+    // Arrange - uneven segment size and partial writes.
+    w=(struct writer){0};
+    // Act
+    assert(fc_write_segmented(partial_write,&w,"abcdefg",7,3));
+    // Assert - no duplicated or missing bytes.
+    assert(w.used==7 && !memcmp(w.out,"abcdefg",7));
+    // Arrange / Act / Assert - immediate failure does not replay data.
+    w.fail=-1;
+    assert(!fc_write_segmented(partial_write,&w,"xyz",3,2));
+    assert(w.used==7);
     return 0;
 }
