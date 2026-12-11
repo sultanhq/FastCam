@@ -44,6 +44,17 @@ class NetworkTest(unittest.TestCase):
             self.assertFalse(result["valid"])
             self.assertEqual(result["bytes"], 6)
 
+    def test_short_direct_response_is_invalid(self):
+        # Arrange - fixed Content-Length transport that closes early.
+        with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=io.BytesIO(b"x"*8)) as request, patch.object(b.time, "monotonic", side_effect=[1, 3]):
+            # Act
+            result = b.network("camera", "internal", "private", "direct")
+            # Assert - do not report incomplete direct responses as valid.
+            self.assertIn("transport=direct", request.call_args.args[0].full_url)
+            self.assertEqual(result["transport"], "direct")
+            self.assertEqual(result["status"], "interrupted")
+            self.assertFalse(result["valid"])
+
 
 if __name__ == "__main__":
     unittest.main()
