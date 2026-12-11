@@ -1,5 +1,8 @@
 name: ESP32 build
 on: [push, workflow_dispatch]
+concurrency:
+  group: fastcam-build-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -18,6 +21,9 @@ jobs:
           /tmp/fastcam-mjpeg-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_frame_pacing.c -o /tmp/fastcam-pacing-test
           /tmp/fastcam-pacing-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_tx_latency.c -o /tmp/fastcam-latency-test
+          /tmp/fastcam-latency-test
+          python tests/test_latency_report.py
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
           python tests/test_network_benchmark.py
@@ -87,9 +93,36 @@ jobs:
           grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=6144' sdkconfig
           grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
           idf.py build
+          python tools/apply_profile.py net-tx-diag
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_TX_DIAGNOSTICS=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-fold-trailer net-nodelay net-segment8 net-early-fb
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_FOLD_TRAILER=y' sdkconfig
+          grep -qx 'CONFIG_FC_TCP_NODELAY=y' sdkconfig
+          grep -qx 'CONFIG_FC_TX_SEGMENT_BYTES=8192' sdkconfig
+          grep -qx 'CONFIG_FC_EARLY_FB_RETURN=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-telemetry-stack2 net-led-stack1536
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_TELEMETRY_STACK_BYTES=2048' sdkconfig
+          grep -qx 'CONFIG_FC_LED_STACK_BYTES=1536' sdkconfig
+          idf.py build
+          python tools/apply_profile.py mjpeg net-stable cam-core1 net-iram net-tx-diag
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_DIRECT_MJPEG is not set' sdkconfig
+          grep -qx 'CONFIG_FC_TX_DIAGNOSTICS=y' sdkconfig
+          idf.py build
           python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
           idf.py reconfigure
           grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=8192' sdkconfig
+          grep -qx '# CONFIG_FC_TX_DIAGNOSTICS is not set' sdkconfig
+          grep -qx '# CONFIG_FC_FOLD_TRAILER is not set' sdkconfig
+          grep -qx 'CONFIG_FC_TX_SEGMENT_BYTES=0' sdkconfig
+          grep -qx 'CONFIG_FC_TELEMETRY_STACK_BYTES=3072' sdkconfig
+          grep -qx 'CONFIG_FC_LED_STACK_BYTES=2048' sdkconfig
           grep -qx '# CONFIG_FC_PRECISE_PACING is not set' sdkconfig
           python tools/dma_ring.py --block-kib 8
           python tools/dma_ring.py --block-kib 8 --check
+          idf.py build
