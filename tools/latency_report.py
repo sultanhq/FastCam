@@ -36,7 +36,7 @@ def histogram(metrics, kind):
                 hi = min(peak, BOUNDS[i]) if i < len(BOUNDS) else peak
                 if hi < lo:
                     raise ValueError("Histogram peak inconsistent with bins")
-                return f"{lo/1000:g}–{hi/1000:g}"
+                return f"{lo/1000:.3f}".rstrip("0").rstrip(".") + "–" + f"{hi/1000:.3f}".rstrip("0").rstrip(".")
         raise ValueError("Missing percentile")
     return {"samples": int(count), "p50_ms": percentile(50),
             "p95_ms": percentile(95), "p99_ms": percentile(99),
