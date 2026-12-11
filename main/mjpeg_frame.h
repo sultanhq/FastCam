@@ -8,8 +8,12 @@
 static inline bool fc_jpeg_framed(const uint8_t *buf,size_t len){
     return buf && len>=4 && buf[0]==0xff && buf[1]==0xd8 && buf[len-2]==0xff && buf[len-1]==0xd9;
 }
+static inline int fc_mjpeg_header_prefix(char *buf,size_t cap,size_t len,bool prefix){
+    return snprintf(buf,cap,"%s--fastcam\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",prefix?"\r\n":"",len);
+}
+
 static inline int fc_mjpeg_header(char *buf,size_t cap,size_t len){
-    return snprintf(buf,cap,"--fastcam\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",len);
+    return fc_mjpeg_header_prefix(buf,cap,len,false);
 }
 
 #define FC_DIRECT_HTTP_HEADER "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=fastcam\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -19,6 +23,17 @@ static inline bool fc_write_all(fc_write_fn fn,void *ctx,const char *buf,size_t 
         int n=fn(ctx,buf,len);
         if(n<=0 || (size_t)n>len)return false;
         buf+=n;len-=(size_t)n;
+    }
+    return true;
+}
+
+// Limit each synchronous write request without allocating or copying.
+static inline bool fc_write_segmented(fc_write_fn fn,void *ctx,const char *buf,size_t len,size_t cap){
+    if(!cap)return fc_write_all(fn,ctx,buf,len);
+    while(len){
+        size_t n=len<cap?len:cap;
+        if(!fc_write_all(fn,ctx,buf,n))return false;
+        buf+=n;len-=n;
     }
     return true;
 }

@@ -101,6 +101,24 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(flags, ["low-boot-heap", "low-stream-heap", "low-video-stack"])
         self.assertIn("/low-boot-heap/low-stream-heap/low-video-stack", summary([row]))
 
+    def test_experimental_stack_guards(self):
+        # Arrange - reduced auxiliary stacks and diagnostic response.
+        row = {"network_after": {"telemetry_stack_config_bytes": 2048,
+                                 "led_stack_config_bytes": 1536,
+                                 "tx_diagnostics": True},
+               "stream": {"metrics_after": {
+                   "fastcam_telemetry_stack_high_water": 900,
+                   "fastcam_led_stack_high_water": 500,
+                   "fastcam_control_stack_high_water": 700}}}
+        # Act / Assert - only low experimental watermarks flag.
+        self.assertEqual(memory_flags(row), ["low-led-stack", "low-control-stack"])
+        # Act / Assert - unknown reduced-stack watermark is not accepted.
+        del row["stream"]["metrics_after"]["fastcam_telemetry_stack_high_water"]
+        self.assertEqual(memory_flags(row), ["low-telemetry-stack", "low-led-stack", "low-control-stack"])
+        # Act / Assert - default settings preserve older behavior.
+        row["network_after"] = {}
+        self.assertEqual(memory_flags(row), [])
+
     def test_memory_flags_legacy_and_stale(self):
         # Arrange - missing metrics and an old sample from a stream that sent no frames.
         row = {"stream": {"counter_delta": {"fastcam_frames_total": 0},

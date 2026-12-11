@@ -82,6 +82,19 @@ def memory_flags(row):
         stack = m.get("fastcam_video_stack_high_water")
         if isinstance(stack, (int, float)) and 0 <= stack < 1536:
             flags.append("low-video-stack")
+    # Only apply additional thresholds to experimental reduced tasks or
+    # the larger diagnostic response. Zero is unverified, not safe.
+    network = row.get("network_after", {})
+    for task, default, threshold in (("telemetry", 3072, 768), ("led", 2048, 768)):
+        configured = network.get(task + "_stack_config_bytes", default)
+        if isinstance(configured, (int, float)) and configured < default:
+            watermark = m.get("fastcam_" + task + "_stack_high_water")
+            if not isinstance(watermark, (int, float)) or watermark < threshold:
+                flags.append("low-" + task + "-stack")
+    if network.get("tx_diagnostics") is True:
+        watermark = m.get("fastcam_control_stack_high_water")
+        if not isinstance(watermark, (int, float)) or watermark < 768:
+            flags.append("low-control-stack")
     return flags
 
 
