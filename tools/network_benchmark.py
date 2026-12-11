@@ -32,6 +32,9 @@ def network(host, memory, token, transport="chunked"):
     status = "complete"
     error = None
     with urllib.request.urlopen(request, timeout=35) as response:
+        if transport == "direct":
+            if response.headers.get("Content-Length") != str(PAYLOAD) or response.headers.get("Transfer-Encoding"):
+                raise ValueError("Server did not return the requested fixed-length direct transport; check firmware")
         try:
             while chunk := response.read(65536):
                 count += len(chunk)
