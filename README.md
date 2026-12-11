@@ -1,4 +1,4 @@
-# FastCam v0.8.17 — native MJPEG
+# FastCam v0.8.18 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -116,3 +116,40 @@ New metrics: fastcam_video_stack_config_bytes, fastcam_control_stack_high_water,
 Benchmark summary now flags low-boot-heap or low-stream-heap below 8192 bytes and low-video-stack below 1536 bytes. These conservative thresholds are test criteria, not proven safe minimums. Optional --stop-on-low-heap stops after saving the affected case, preserving summary and attempting settings restoration; it does not abort the ongoing device stream immediately or guarantee memory safety.
 
 Recommended first hardware test: reflash fresh boot with `mjpeg net-stable net-direct cam-core1 net-iram net-video-stack6` and JPEG200%, driver diagnostics, DMA56-BLOCK8, precise pacing disabled, early return disabled. Stop competing clients; verify settings/network and ring geometry 57344/8192/6, then use stability preset with --repeat 3 --seconds 120 --captures 1 --stop-on-low-heap. Compare live sampled heap, boot floor, stack margins, FPS and warnings. Stop on allocation failures, resets or low memory; lower to DMA40 or restore 8192 stack as appropriate. Exercise both idle network benchmark memory modes, malformed/auth failure paths, snapshot, settings and normal/reconnect/disconnect streaming; recheck stack watermark. If memory margin is good, test same firmware DMA56 with precise pacing, then compare DMA64 with 6KiB stack only if headroom supports it. Reapply base without net-video-stack6 to restore 8192; use --ring-kib 64 --block-kib 8 to restore DMA64. Fresh boot per comparison, identical scene, BSSID and clients. Further stack cuts, HTTP framing changes and DMA copy algorithm experiments deferred until memory and performance are measured. Hardware savings unverified.
+
+
+## v0.8.18 — transmission latency experiments
+
+The December DMA64 run completed 12/12 windows with no decoder warnings, but UXGA Q10 median fell to 13.526 FPS; 59 frame writes exceeded 100 ms in round 3. Boot heap low-water was 8671 bytes vs 30451 for DMA56 precise (different scenes). Idle synthetic median was 20.172 Mbps internal and 17.075 Mbps PSRAM, not concurrent-camera throughput. Use DMA56-BLOCK8 + 6 KiB video stack + precise pacing as the provisional experimental control. Keep defaults unchanged; each experimental overlay is reversible. No measured FPS improvement is claimed.
+
+- `net-tx-diag`: fixed-size atomic exclusive histograms for frame write attempts, attempted JPEG payload writes, direct HTTP send callback calls (including headers and close), and synthetic benchmark block attempts. Samples include failures, so the last disconnect can influence peak. Histogram samples/bins are session-local and may be inconsistent during concurrent reads; read after stream ends. Raw partial/failed calls are HTTPD callback results, not TCP retransmission counts or physical packet timings. Chunked stream does not expose raw callback counts. The extra metrics response is chunked, reusing the existing buffer. No extra task or per-frame allocation. Diagnostics add small CPU and static RAM overhead; keep enabled for both sides of an A/B comparison.
+- `net-fold-trailer`: for direct MJPEG only, combine previous CRLF with next part header, or closing boundary on clean exit. First header has no prefix. Wire bytes are unchanged on graceful completion, but delimiter delivery is deferred; a disconnected client may not receive the final separator. Payload completion is counted before the deferred separator, and per-frame latency shifts its cost to the next header. Validate ffmpeg, VLC and Frigate before adopting.
+- `net-nodelay` and `net-early-fb`: reuse existing independent experiments. NODELAY is configured per socket; failure is logged. Early return happens only after synchronous JPEG writes complete or fail.
+- `net-segment8`: cap direct payload write requests at 8192 bytes without allocating or copying; partial sends advance only accepted bytes, no retry of a whole JPEG. Staging takes precedence while allocated. This does not directly set TCP packet size.
+- `net-telemetry-stack2` and `net-led-stack1536`: independent optional 1024 and 512 byte nominal stack savings; do not combine before hardware validation. Exercise LED PWM, timeout, telemetry and reconnect/error paths. Control/video stacks unchanged. Benchmark flags experimental task watermark <768 bytes (or missing) and diagnostic control watermark <768 bytes; --stop-on-low-heap stops after the case, not instantaneously. These thresholds are not safety guarantees.
+
+First flash diagnostic-only control (inside the IDF container, with existing configured credentials):
+
+```sh
+python3 tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram net-video-stack6 net-precise-pace net-tx-diag
+idf.py reconfigure
+python3 tools/jpeg_buffer.py --percent 200
+python3 tools/camera_diagnostics.py
+python3 tools/dma_ring.py --ring-kib 56 --block-kib 8
+python3 tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+idf.py build
+idf.py -p /dev/ttyUSB0 -b 115200 flash
+```
+
+On host, stop all viewers and keep scene, lighting and BSSID fixed:
+
+```sh
+FASTCAM_TOKEN=1 python3 tools/quality_matrix.py 192.168.4.85 --label V0818-DMA56-TXDIAG --preset stability --repeat 3 --seconds 120 --captures 1 --stop-on-low-heap
+python3 tools/latency_report.py benchmark-results/<saved-matrix-directory>
+python3 tools/network_benchmark.py 192.168.4.85 network --runs 3 --transport both --label V0818-NETWORK --output benchmark-results/V0818-NETWORK.json
+python3 tools/latency_report.py benchmark-results/V0818-NETWORK.json
+```
+
+The new direct synthetic transport uses a fixed 16 MiB Content-Length response and the same raw HTTP write helper as MJPEG, but 16 KiB repeated blocks without camera capture. The existing chunked mode is default; a prematurely closed direct transfer is invalid. Client rejects old firmware silently returning chunked. When diagnostics enabled, valid network runs save separate post-transfer metrics snapshots. Benchmark deadline is checked between blocks; socket timeouts still apply. The percentile tool reports bounded intervals from exclusive bins (not exact percentiles), exact recorded peaks and partial/failed calls, rejecting inconsistent snapshots. Raw metrics are retained in existing quality matrix JSON.
+
+Next test one overlay at a time by repeating the full base profile command with exactly one additional overlay: net-early-fb, net-nodelay, net-fold-trailer, net-segment8, then reduced stacks separately. Reflash/reboot between tests. Compare median/minimum FPS, latency tails, driver counters, decoder warnings, stack watermarks and boot/live heap. Reapply base plus diagnostic-only overlays to roll back each experiment. Compare diagnostics off vs on before final production selection. Hardware validation and low-light sensor/DMA copy algorithm changes remain outstanding.
