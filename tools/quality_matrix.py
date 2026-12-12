@@ -69,6 +69,10 @@ def memory_flags(row):
     stream = row.get("stream", {})
     m = stream.get("metrics_after", {})
     flags = []
+    before = stream.get("metrics_before", {}).get("fastcam_alloc_failures_total")
+    after = m.get("fastcam_alloc_failures_total")
+    if isinstance(before, (int, float)) and isinstance(after, (int, float)) and after > before:
+        flags.append("allocation-failure")
     boot = m.get("fastcam_min_free_internal_heap_bytes")
     if isinstance(boot, (int, float)) and 0 <= boot < 8192:
         flags.append("low-boot-heap")

@@ -5,6 +5,7 @@ import argparse
 import getpass
 import http.client
 import json
+import statistics
 import time
 import urllib.request
 from pathlib import Path
@@ -74,6 +75,27 @@ def active(host, seconds):
     return result
 
 
+def network_summary(rows):
+    lines = []
+    for transport, memory in sorted({(r["transport"], r["memory"]) for r in rows}):
+        group = [r for r in rows if (r["transport"], r["memory"]) == (transport, memory)]
+        complete = [r for r in group if r["valid"] and r["status"] == "complete"]
+        rates = [r["mbps"] for r in complete]
+        diag = [r["metrics_after"] for r in complete if
+                "fastcam_tx_benchmark_block_peak_us" in r.get("metrics_after", {}) and
+                "fastcam_tx_benchmark_block_bucket_overflow" in r.get("metrics_after", {})]
+        line = f"{transport}/{memory}: {len(complete)}/{len(group)} complete"
+        if rates:
+            line += f"; min/median/max {min(rates):.3f}/{statistics.median(rates):.3f}/{max(rates):.3f} Mbps"
+        if diag:
+            peak = max(m["fastcam_tx_benchmark_block_peak_us"] for m in diag)
+            stalls = sum(m["fastcam_tx_benchmark_block_bucket_overflow"] for m in diag)
+            affected = sum(m["fastcam_tx_benchmark_block_bucket_overflow"] > 0 for m in diag)
+            line += f"; >1s transfers {affected}/{len(diag)}, blocks {int(stalls)}, peak {peak/1000:.3f} ms"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
@@ -83,9 +105,10 @@ def main():
     p.add_argument("--transport", choices=("chunked", "direct", "both"), default="chunked")
     p.add_argument("--label", default="unnamed")
     p.add_argument("--output", type=Path)
+    p.add_argument("--verbose-json", action="store_true", help="Print full JSON even when --output is supplied")
     a = p.parse_args()
-    if not 10 <= a.seconds <= 3600 or not 1 <= a.runs <= 5:
-        p.error("seconds 10–3600; runs 1–5")
+    if not 10 <= a.seconds <= 3600 or not 1 <= a.runs <= 20:
+        p.error("seconds 10–3600; runs 1–20")
     result = {"label": a.label, "mode": a.mode,
               "settings": read_json(a.host, "/api/settings"),
               "network_before": read_json(a.host, "/api/network")}
@@ -120,11 +143,15 @@ def main():
     result["network_after"] = read_json(a.host, "/api/network")
     result["settings_after"] = read_json(a.host, "/api/settings")
     payload = json.dumps(result, indent=2) + "\n"
-    print(payload, end="")
+    if not a.output or a.verbose_json:
+        print(payload, end="")
     if a.output:
         a.output.parent.mkdir(parents=True, exist_ok=True)
         with a.output.open("x") as output:
             output.write(payload)
+        print(f"Saved: {a.output}", flush=True)
+    if a.mode == "network":
+        print(network_summary(result["runs"]), flush=True)
 
 
 if __name__ == "__main__":

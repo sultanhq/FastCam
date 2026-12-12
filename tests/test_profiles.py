@@ -168,6 +168,25 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", config)
             self.assertIn("CONFIG_FC_MJPEG_STAGING_BYTES=0", config)
 
+    def test_independent_transport_tuning(self):
+        # Arrange - reference plus unrelated settings.
+        base = [(ROOT/"profiles"/(n+".defaults")).read_text() for n in ("mjpeg", "net-stable", "net-direct", "net-nodelay")]
+        reference = merge("", base)
+        # Act - apply one overlay at a time, then restore.
+        for name, expected in (("net-timer100", "CONFIG_LWIP_TCP_TMR_INTERVAL=100"),
+                               ("net-timer50", "CONFIG_LWIP_TCP_TMR_INTERVAL=50"),
+                               ("net-ba6", "CONFIG_ESP_WIFI_TX_BA_WIN=6"),
+                               ("net-snd23", "CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23360")):
+            with self.subTest(name=name):
+                profile = (ROOT/"profiles"/(name+".defaults")).read_text()
+                result = merge(reference, [profile])
+                # Assert - preserve unrelated experimental settings.
+                self.assertIn(expected, result)
+                self.assertIn("CONFIG_FC_TCP_NODELAY=y", result)
+                self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", result)
+                self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=250", merge(result, base))
+        self.assertIn("# CONFIG_FC_TCP_NODELAY is not set", merge(reference, [(ROOT/"profiles/net-nodelay-off.defaults").read_text()]))
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
