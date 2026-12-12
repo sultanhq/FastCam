@@ -10,6 +10,19 @@ import network_benchmark as b
 
 
 class NetworkTest(unittest.TestCase):
+    def test_compact_summary(self):
+        # Arrange - completed measurements plus an interrupted transfer.
+        base = dict(transport="direct", memory="internal", status="complete", valid=True)
+        rows = [dict(base, mbps=20, metrics_after={"fastcam_tx_benchmark_block_peak_us": 1200000,
+                                                  "fastcam_tx_benchmark_block_bucket_overflow": 2}),
+                dict(base, mbps=10), dict(base, mbps=1, status="interrupted", valid=False)]
+        # Act
+        report = b.network_summary(rows)
+        # Assert - incomplete rates excluded and diagnostics coverage explicit.
+        self.assertIn("2/3 complete", report)
+        self.assertIn("10.000/15.000/20.000 Mbps", report)
+        self.assertIn(">1s transfers 1/1, blocks 2, peak 1200.000 ms", report)
+
     def test_complete(self):
         # Arrange - small mock response, controlled elapsed time.
         with patch.object(b, "PAYLOAD", 16), patch.object(b.urllib.request, "urlopen", return_value=io.BytesIO(b"x"*16)), patch.object(b.time, "monotonic", side_effect=[1, 2]):

@@ -86,6 +86,17 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(delta["fastcam_wifi_disconnects_total"], 2)
         self.assertNotIn("fastcam_wifi_ap_changes_total", delta)
 
+    def test_allocation_failure_guard(self):
+        # Arrange - one new failure during the stream.
+        row = {"stream": {"metrics_before": {"fastcam_alloc_failures_total": 2},
+                          "metrics_after": {"fastcam_alloc_failures_total": 3}}}
+        # Act
+        flags = memory_flags(row)
+        # Assert - fail only on new observed failures, not legacy counters.
+        self.assertIn("allocation-failure", flags)
+        row["stream"]["metrics_before"]["fastcam_alloc_failures_total"] = 3
+        self.assertNotIn("allocation-failure", memory_flags(row))
+
     def test_memory_flags(self):
         # Arrange - boot floor, sampled live heap and stack below test thresholds.
         row = {"label": "UXGA", "errors": [], "stream": {

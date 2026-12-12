@@ -97,6 +97,22 @@ jobs:
           idf.py reconfigure
           grep -qx 'CONFIG_FC_TX_DIAGNOSTICS=y' sdkconfig
           idf.py build
+          for timer in 100 50 250; do
+            python tools/apply_profile.py net-timer$timer
+            idf.py reconfigure
+            grep -qx "CONFIG_LWIP_TCP_TMR_INTERVAL=$timer" sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
+            idf.py build
+          done
+          python tools/apply_profile.py net-ba6 net-snd23
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=6' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23360' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-ba12 net-snd32
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
           python tools/apply_profile.py net-fold-trailer net-nodelay net-segment8 net-early-fb
           idf.py reconfigure
           grep -qx 'CONFIG_FC_FOLD_TRAILER=y' sdkconfig

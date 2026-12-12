@@ -128,6 +128,16 @@ static atomic_bool video_stack_sampled=false;
 // Only the video HTTP task updates session heap samples. Other tasks read atomics.
 static atomic_uint stream_heap_samples=0, stream_heap_min=0, stream_dma_largest_min=0;
 static atomic_uint stream_heap_start=0, stream_heap_after_init=0;
+static atomic_uint stream_heap_before_release=0, stream_heap_after_release=0;
+static atomic_uint alloc_failures=0, alloc_failure_max_bytes=0, alloc_failure_caps_or=0;
+// Allocation hooks may run under allocator locks. No allocation, logging or heap queries.
+static void allocation_failed(size_t bytes,uint32_t caps,const char *function_name){
+    (void)function_name;
+    unsigned old=atomic_load(&alloc_failure_max_bytes);
+    while(bytes>old && !atomic_compare_exchange_weak(&alloc_failure_max_bytes,&old,(unsigned)bytes)){}
+    atomic_fetch_or(&alloc_failure_caps_or,(unsigned)caps);
+    atomic_fetch_add(&alloc_failures,1);
+}
 static atomic_uint control_stack_low_water=0, telemetry_stack_low_water=0, led_stack_low_water=0;
 static void sample_video_stack(void){
     atomic_store(&video_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
@@ -279,29 +289,39 @@ void fc_pace(int64_t start){
     phase_avg(&pace_overshoot_avg,fc_pacing_overshoot_us(deadline,after),count);
     atomic_fetch_add(&pace_samples,1);
 }
-static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int rss=esp_wifi_sta_get_ap_info(&ap)==ESP_OK?ap.rssi:0;
-    snprintf(s,sizeof s,"fastcam_stream_active %d\nfastcam_frames_total %u\nfastcam_failed_frames_total %u\nfastcam_jpeg_kib_total %u\nfastcam_free_heap_bytes %u\nfastcam_free_psram_bytes %u\nfastcam_wifi_rssi_dbm %d\nfastcam_uptime_seconds %" PRId64 "\nfastcam_capture_wait_ewma_us %u\nfastcam_jpeg_parse_ewma_us %u\nfastcam_send_ewma_us %u\nfastcam_jpeg_quality_setting %u\nfastcam_largest_internal_block_bytes %u\n",atomic_load(&streaming),atomic_load(&frames),atomic_load(&failures),atomic_load(&bytes_kib),(unsigned)esp_get_free_heap_size(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),rss,esp_timer_get_time()/1000000,atomic_load(&capture_avg),atomic_load(&parse_avg),atomic_load(&send_avg),atomic_load(&quality_now),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-    size_t used=strlen(s);
-    snprintf(s+used,sizeof s-used,"fastcam_cpu_temperature_valid %d\nfastcam_cpu_usage_valid %d\nfastcam_stream_fps %.3f\nfastcam_jpeg_bitrate_bps %u\nfastcam_cpu_frequency_mhz %d\nfastcam_free_internal_heap_bytes %u\nfastcam_min_free_internal_heap_bytes %u\n",atomic_load(&temperature_valid),atomic_load(&cpu_valid),atomic_load(&stream_mfps)/1000.0,atomic_load(&stream_bps),CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-    used=strlen(s);if(atomic_load(&temperature_valid))snprintf(s+used,sizeof s-used,"fastcam_cpu_temperature_celsius %.1f\n",atomic_load(&temperature_tenths)/10.0);
-    used=strlen(s);if(atomic_load(&cpu_valid))snprintf(s+used,sizeof s-used,"fastcam_cpu0_usage_percent %u\nfastcam_cpu1_usage_percent %u\n",atomic_load(&cpu0),atomic_load(&cpu1));
-    used=strlen(s);
-    snprintf(s+used,sizeof s-used,"fastcam_stream_capture_failures_total %u\nfastcam_stream_write_failures_total %u\nfastcam_driver_diagnostics %d\n",atomic_load(&stream_capture_failures),atomic_load(&stream_write_failures),fastcam_driver_stats!=NULL);
+static esp_err_t status(httpd_req_t *r){char s[1024];
+    esp_err_t e=ESP_OK;
+    httpd_resp_set_type(r,"text/plain; version=0.0.4");
+    // Each complete metric group is independently bounded and sent synchronously.
+#define METRIC_CHUNK(...) do { \
+    int written=snprintf(s,sizeof s,__VA_ARGS__); \
+    if(written<0 || (size_t)written>=sizeof s){e=ESP_FAIL;goto metrics_done;} \
+    e=httpd_resp_send_chunk(r,s,(size_t)written); \
+    if(e!=ESP_OK)goto metrics_done; \
+} while(0)
+    wifi_ap_record_t ap={0};int rss=esp_wifi_sta_get_ap_info(&ap)==ESP_OK?ap.rssi:0;
+    METRIC_CHUNK("fastcam_stream_active %d\nfastcam_frames_total %u\nfastcam_failed_frames_total %u\nfastcam_jpeg_kib_total %u\nfastcam_free_heap_bytes %u\nfastcam_free_psram_bytes %u\nfastcam_wifi_rssi_dbm %d\nfastcam_uptime_seconds %" PRId64 "\nfastcam_capture_wait_ewma_us %u\nfastcam_jpeg_parse_ewma_us %u\nfastcam_send_ewma_us %u\nfastcam_jpeg_quality_setting %u\nfastcam_largest_internal_block_bytes %u\n",atomic_load(&streaming),atomic_load(&frames),atomic_load(&failures),atomic_load(&bytes_kib),(unsigned)esp_get_free_heap_size(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),rss,esp_timer_get_time()/1000000,atomic_load(&capture_avg),atomic_load(&parse_avg),atomic_load(&send_avg),atomic_load(&quality_now),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    
+    METRIC_CHUNK("fastcam_cpu_temperature_valid %d\nfastcam_cpu_usage_valid %d\nfastcam_stream_fps %.3f\nfastcam_jpeg_bitrate_bps %u\nfastcam_cpu_frequency_mhz %d\nfastcam_free_internal_heap_bytes %u\nfastcam_min_free_internal_heap_bytes %u\n",atomic_load(&temperature_valid),atomic_load(&cpu_valid),atomic_load(&stream_mfps)/1000.0,atomic_load(&stream_bps),CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),(unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    if(atomic_load(&temperature_valid))METRIC_CHUNK("fastcam_cpu_temperature_celsius %.1f\n",atomic_load(&temperature_tenths)/10.0);
+    if(atomic_load(&cpu_valid))METRIC_CHUNK("fastcam_cpu0_usage_percent %u\nfastcam_cpu1_usage_percent %u\n",atomic_load(&cpu0),atomic_load(&cpu1));
+    
+    METRIC_CHUNK("fastcam_stream_capture_failures_total %u\nfastcam_stream_write_failures_total %u\nfastcam_driver_diagnostics %d\n",atomic_load(&stream_capture_failures),atomic_load(&stream_write_failures),fastcam_driver_stats!=NULL);
     if(fastcam_driver_stats){
-        uint32_t d[9];fastcam_driver_stats(d);used=strlen(s);
-        snprintf(s+used,sizeof s-used,"fastcam_dma_eof_overflows_total %u\nfastcam_dma_vsync_overflows_total %u\nfastcam_frame_buffer_overflows_total %u\nfastcam_jpeg_bad_soi_total %u\nfastcam_jpeg_missing_eoi_total %u\nfastcam_camera_timeouts_total %u\nfastcam_dma_ring_bytes %u\nfastcam_dma_block_bytes %u\nfastcam_jpeg_buffer_bytes %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],(unsigned)d[8]);
+        uint32_t d[9];fastcam_driver_stats(d);
+        METRIC_CHUNK("fastcam_dma_eof_overflows_total %u\nfastcam_dma_vsync_overflows_total %u\nfastcam_frame_buffer_overflows_total %u\nfastcam_jpeg_bad_soi_total %u\nfastcam_jpeg_missing_eoi_total %u\nfastcam_camera_timeouts_total %u\nfastcam_dma_ring_bytes %u\nfastcam_dma_block_bytes %u\nfastcam_jpeg_buffer_bytes %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],(unsigned)d[8]);
     }
-    used=strlen(s);
-    snprintf(s+used,sizeof s-used,"fastcam_capture_wait_peak_us %u\nfastcam_frame_write_peak_us %u\nfastcam_frame_writes_over_100ms %u\n",atomic_load(&capture_peak),atomic_load(&write_peak),atomic_load(&slow_writes));
+    
+    METRIC_CHUNK("fastcam_capture_wait_peak_us %u\nfastcam_frame_write_peak_us %u\nfastcam_frame_writes_over_100ms %u\n",atomic_load(&capture_peak),atomic_load(&write_peak),atomic_load(&slow_writes));
     if(fastcam_driver_samples){
-        uint32_t d[4];fastcam_driver_samples(d);used=strlen(s);
-        snprintf(s+used,sizeof s-used,"fastcam_dma_event_queue_capacity %u\nfastcam_dma_sampled_pending_peak %u\nfastcam_dma_sampled_processing_peak_us %u\nfastcam_dma_processing_samples %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3]);
+        uint32_t d[4];fastcam_driver_samples(d);
+        METRIC_CHUNK("fastcam_dma_event_queue_capacity %u\nfastcam_dma_sampled_pending_peak %u\nfastcam_dma_sampled_processing_peak_us %u\nfastcam_dma_processing_samples %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3]);
     }
-    used=strlen(s);
+    
     unsigned connections=atomic_load(&wifi_connects);
-    snprintf(s+used,sizeof s-used,"fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
-    used=strlen(s);
-    int extra=snprintf(s+used,sizeof s-used,
+    METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
+    
+    METRIC_CHUNK(
         "fastcam_header_write_ewma_us %u\nfastcam_payload_write_ewma_us %u\nfastcam_trailer_write_ewma_us %u\n"
         "fastcam_fb_return_ewma_us %u\nfastcam_pace_wait_ewma_us %u\nfastcam_pace_overshoot_ewma_us %u\n"
         "fastcam_pace_samples %u\nfastcam_pace_overruns %u\nfastcam_pace_fallbacks %u\n"
@@ -309,9 +329,8 @@ static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int
         atomic_load(&header_avg),atomic_load(&payload_avg),atomic_load(&trailer_avg),atomic_load(&return_avg),
         atomic_load(&pace_wait_avg),atomic_load(&pace_overshoot_avg),atomic_load(&pace_samples),
         atomic_load(&pace_overruns),atomic_load(&pace_fallbacks),(unsigned)atomic_load(&video_stack_sampled),atomic_load(&video_stack_low_water));
-    if(extra<0||(size_t)extra>=sizeof s-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Metrics buffer too small");
-    used=strlen(s);
-    extra=snprintf(s+used,sizeof s-used,
+    
+    METRIC_CHUNK(
         "fastcam_video_stack_config_bytes %u\nfastcam_control_stack_high_water %u\n"
         "fastcam_telemetry_stack_high_water %u\nfastcam_led_stack_high_water %u\n"
         "fastcam_stream_heap_samples %u\nfastcam_stream_heap_start_bytes %u\n"
@@ -321,27 +340,26 @@ static esp_err_t status(httpd_req_t *r){char s[3072];wifi_ap_record_t ap={0};int
         atomic_load(&telemetry_stack_low_water),atomic_load(&led_stack_low_water),
         atomic_load(&stream_heap_samples),atomic_load(&stream_heap_start),
         atomic_load(&stream_heap_after_init),atomic_load(&stream_heap_min),atomic_load(&stream_dma_largest_min));
-    if(extra<0||(size_t)extra>=sizeof s-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Metrics buffer too small");
-    httpd_resp_set_type(r,"text/plain; version=0.0.4");
-    #ifdef CONFIG_FC_TX_DIAGNOSTICS
-    esp_err_t e=httpd_resp_send_chunk(r,s,strlen(s));
+    METRIC_CHUNK("fastcam_alloc_failures_total %u\nfastcam_alloc_failure_max_bytes %u\nfastcam_alloc_failure_caps_or %u\n"
+        "fastcam_stream_heap_before_release_bytes %u\nfastcam_stream_heap_after_release_bytes %u\n",
+        atomic_load(&alloc_failures),atomic_load(&alloc_failure_max_bytes),atomic_load(&alloc_failure_caps_or),
+        atomic_load(&stream_heap_before_release),atomic_load(&stream_heap_after_release));
+#ifdef CONFIG_FC_TX_DIAGNOSTICS
     if(e==ESP_OK)e=emit_latency(r,s,sizeof s,"tx_frame",&frame_latency);
     if(e==ESP_OK)e=emit_latency(r,s,sizeof s,"tx_payload",&payload_latency);
     if(e==ESP_OK)e=emit_latency(r,s,sizeof s,"tx_raw",&raw_latency);
     if(e==ESP_OK)e=emit_latency(r,s,sizeof s,"tx_benchmark_block",&benchmark_latency);
     if(e==ESP_OK){
-        int n=snprintf(s,sizeof s,"fastcam_tx_raw_partial_calls %u\nfastcam_tx_raw_failed_calls %u\n",
+        METRIC_CHUNK("fastcam_tx_raw_partial_calls %u\nfastcam_tx_raw_failed_calls %u\n",
             atomic_load(&raw_partial),atomic_load(&raw_errors));
-        if(n<0||(size_t)n>=sizeof s)e=ESP_FAIL;
-        else e=httpd_resp_send_chunk(r,s,n);
     }
-    if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);
-#else
-    esp_err_t e=httpd_resp_sendstr(r,s);
 #endif
-    // Control-task lifetime watermark, includes earlier handlers and this send.
+    if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);
+metrics_done:
+#undef METRIC_CHUNK
     atomic_store(&control_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
-    return e;}
+    return e;
+}
 static SemaphoreHandle_t led_lock;
 static unsigned led_level;
 static int64_t led_deadline;
@@ -460,7 +478,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.18\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.19\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -547,7 +565,7 @@ static esp_err_t network_info(httpd_req_t *r){
         "\"wifi_disconnects_total\":%u,\"wifi_ap_changes_total\":%u,\"wifi_connect_errors_total\":%u,"
         "\"wifi_last_disconnect_reason\":%u,\"wifi_connection_age_seconds\":%u,"
         "\"precise_pacing_config\":%s,\"precise_pacing_available\":%s,\"early_fb_return\":%s,\"video_stack_config_bytes\":%u,"
-        "\"tx_diagnostics\":%s,\"fold_trailer\":%s,\"tx_segment_bytes\":%u,\"telemetry_stack_config_bytes\":%u,\"led_stack_config_bytes\":%u}",
+        "\"tx_diagnostics\":%s,\"fold_trailer\":%s,\"tx_segment_bytes\":%u,\"telemetry_stack_config_bytes\":%u,\"led_stack_config_bytes\":%u",
         connected?"true":"false",connected?ap.rssi:0,(unsigned)ap.primary,(unsigned)ap.second,
         bw==WIFI_BW_HT40?40:20,(unsigned)protocols,ap.phy_11n?"true":"false",(int)power,
         CONFIG_LWIP_TCP_SND_BUF_DEFAULT,
@@ -629,7 +647,20 @@ static esp_err_t network_info(httpd_req_t *r){
         );
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
-    return httpd_resp_sendstr(r,out);
+    esp_err_t e=httpd_resp_send_chunk(r,out,(size_t)n);
+    if(e!=ESP_OK)return e;
+    wifi_ps_type_t ps;
+    const char *mode="unknown";
+    if(esp_wifi_get_ps(&ps)==ESP_OK){
+        if(ps==WIFI_PS_NONE)mode="none";
+        else if(ps==WIFI_PS_MIN_MODEM)mode="min_modem";
+        else if(ps==WIFI_PS_MAX_MODEM)mode="max_modem";
+    }
+    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\"}",
+        CONFIG_LWIP_TCP_TMR_INTERVAL,CONFIG_LWIP_TCP_RTO_TIME,mode);
+    if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
+    e=httpd_resp_send_chunk(r,out,(size_t)n);
+    return e==ESP_OK?httpd_resp_send_chunk(r,NULL,0):e;
 }
 static int raw_http_write(void *ctx,const char *buf,size_t len){
     return httpd_send((httpd_req_t *)ctx,buf,len);
@@ -746,6 +777,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
     atomic_store(&stream_heap_samples,0);
     atomic_store(&stream_heap_start,before_init);
     atomic_store(&stream_heap_after_init,internal_free());
+    atomic_store(&stream_heap_before_release,0);
+    atomic_store(&stream_heap_after_release,0);
+    sample_stream_heap();
     configure_video_socket(r);
     atomic_store(&streaming,true);
 #ifdef CONFIG_FC_DIRECT_MJPEG
@@ -845,8 +879,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
         fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);fc_pace(start);
     }
     sample_stream_heap(); // camera and any staging allocation are still live
+    atomic_store(&stream_heap_before_release,internal_free());
     stage_drop(&stage);
     atomic_store(&streaming,false);fc_release();
+    atomic_store(&stream_heap_after_release,internal_free());
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){
 #ifdef CONFIG_FC_FOLD_TRAILER
@@ -943,7 +979,7 @@ static esp_err_t camera_open(void){
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){esp_camera_deinit();return ESP_FAIL;}esp_camera_fb_return(fb);}
     return ESP_OK;
 }
-void app_main(void){esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES||n==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());n=nvs_flash_init();}ESP_ERROR_CHECK(n);
+void app_main(void){ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(allocation_failed));esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES||n==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());n=nvs_flash_init();}ESP_ERROR_CHECK(n);
     settings_init();camera_idle();led_init();
     ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());esp_netif_create_default_wifi_sta();wifi_init_config_t w=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&w));ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
     wifi_config_t cfg={0};if(!strlen(CONFIG_FC_SSID)||strlen(CONFIG_FC_SSID)>sizeof cfg.sta.ssid||strlen(CONFIG_FC_PASSWORD)>sizeof cfg.sta.password){ESP_LOGE(TAG,"Set Wi-Fi credentials via menuconfig");return;}

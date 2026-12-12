@@ -1,4 +1,4 @@
-# FastCam v0.8.18 — native MJPEG
+# FastCam v0.8.19 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -153,3 +153,11 @@ python3 tools/latency_report.py benchmark-results/V0818-NETWORK.json
 The new direct synthetic transport uses a fixed 16 MiB Content-Length response and the same raw HTTP write helper as MJPEG, but 16 KiB repeated blocks without camera capture. The existing chunked mode is default; a prematurely closed direct transfer is invalid. Client rejects old firmware silently returning chunked. When diagnostics enabled, valid network runs save separate post-transfer metrics snapshots. Benchmark deadline is checked between blocks; socket timeouts still apply. The percentile tool reports bounded intervals from exclusive bins (not exact percentiles), exact recorded peaks and partial/failed calls, rejecting inconsistent snapshots. Raw metrics are retained in existing quality matrix JSON.
 
 Next test one overlay at a time by repeating the full base profile command with exactly one additional overlay: net-early-fb, net-nodelay, net-fold-trailer, net-segment8, then reduced stacks separately. Reflash/reboot between tests. Compare median/minimum FPS, latency tails, driver counters, decoder warnings, stack watermarks and boot/live heap. Reapply base plus diagnostic-only overlays to roll back each experiment. Compare diagnostics off vs on before final production selection. Hardware validation and low-light sensor/DMA copy algorithm changes remain outstanding.
+
+### v0.8.19: memory safety and TCP experiments
+
+Default TCP timer remains 250 ms. Use `net-timer100` or `net-timer50` independently; `net-timer250` restores the reference. Initial RTO remains 1500 ms. `net-ba6` / `net-ba12`, `net-snd23` / `net-snd32`, and `net-nodelay` / `net-nodelay-off` are independent overlays. Apply after base profiles, reconfigure, verify sdkconfig, rebuild and flash. No change to camera settings or DMA geometry.
+
+`/api/network` reports configured TCP timer, initial RTO and actual Wi-Fi power-save mode (unknown if the driver query fails). The metrics handler emits bounded chunks instead of keeping 3 KiB on the control stack. Allocation-failure count, maximum requested bytes and OR of requested capability masks are boot-lifetime aggregates, not a coherent last-failure record. Heap readings at init, pre-release and post-release are samples; the ESP-IDF lifetime minimum aggregates region low-water marks and is not a simultaneous minimum. The matrix stops on new allocation failures with the existing safety option. Actual TCP retransmission counts are not inferred from write latencies; use receiver-side packet capture until a safe sender-side counter is available.
+
+Network benchmark supports 1–20 rounds; with --output it prints a compact summary and saves full JSON, with --verbose-json also printing full JSON. Compare matched lighting, AP, and settings; the 100 ms timer is promising but not yet streaming validated, and 50 ms is unvalidated. Do not lower memory safeguards.
