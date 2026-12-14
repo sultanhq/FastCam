@@ -25,6 +25,9 @@ jobs:
           /tmp/fastcam-latency-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_quality.c -o /tmp/fastcam-adaptive-test
           /tmp/fastcam-adaptive-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_diagnostics.c -o /tmp/fastcam-adaptive-diag-test
+          /tmp/fastcam-adaptive-diag-test
+          python tests/test_quality_report.py
           python tests/test_latency_report.py
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
@@ -121,6 +124,14 @@ jobs:
           grep -qx 'CONFIG_FC_ADAPTIVE_MAX_QUALITY=25' sdkconfig
           python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
           idf.py build
+          python tools/apply_profile.py cam-adaptive-diag
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-diag-off
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
           python tools/apply_profile.py cam-adaptive-off net-timer250
           idf.py reconfigure
           grep -qx '# CONFIG_FC_ADAPTIVE_QUALITY is not set' sdkconfig

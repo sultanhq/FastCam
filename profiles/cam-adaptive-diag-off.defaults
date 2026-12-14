@@ -1,0 +1,2 @@
+# Disable diagnostics independently of adaptation.
+# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set

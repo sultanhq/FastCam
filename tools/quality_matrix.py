@@ -238,7 +238,7 @@ def run_case(host, token, case, args, folder):
 
 
 def summary(rows):
-    lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent KB  Status"]
+    lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent kB  Status"]
     for row in rows:
         stream = row.get("stream", {})
         cap = row.get("median_capture_fps")
@@ -269,17 +269,24 @@ def summary(rows):
 
 def compare(rows, baseline):
     previous = {}
-    for path in baseline.glob("*fps.json"):
+    for path in sorted(list(baseline.glob("*fps.json")) + list(baseline.glob("round-*/*fps.json"))):
         row = json.loads(path.read_text())
-        previous[row["label"]] = row
+        stream = row.get("stream", {})
+        if stream.get("status") == "completed_window" and isinstance(stream.get("wall_fps"), (int, float)):
+            previous.setdefault(row["label"], []).append(stream)
     lines = ["Matched baseline comparison (wall-clock decode FPS; different scenes may confound)"]
     for row in rows:
-        old = previous.get(row["label"], {}).get("stream", {})
+        matches = previous.get(row["label"], [])
         new = row.get("stream", {})
-        if old.get("wall_fps") is not None and new.get("wall_fps") is not None:
-            lines.append(f"{row['label']}: {old['wall_fps']:.3f} -> {new['wall_fps']:.3f} FPS "
-                         f"({new['wall_fps']-old['wall_fps']:+.3f}); "
-                         f"warnings {old.get('warning_lines','-')} -> {new.get('warning_lines','-')}")
+        if matches and new.get("status") == "completed_window" and isinstance(new.get("wall_fps"), (int, float)):
+            rates = [m["wall_fps"] for m in matches]
+            median = statistics.median(rates)
+            warnings = [m["warning_lines"] for m in matches if isinstance(m.get("warning_lines"), (int, float))]
+            warn = f"{statistics.median(warnings):g}" if len(warnings) == len(matches) else "-"
+            lines.append(f"{row['label']}: {median:.3f} -> {new['wall_fps']:.3f} FPS "
+                         f"({new['wall_fps']-median:+.3f}); baseline n={len(rates)}, "
+                         f"range {min(rates):.3f}–{max(rates):.3f}; "
+                         f"median warnings {warn} -> {new.get('warning_lines','-')}")
     if len(lines) == 1:
         lines.append("No matching results")
     return "\n".join(lines)

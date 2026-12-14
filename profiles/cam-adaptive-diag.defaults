@@ -1,0 +1,2 @@
+# Opt-in diagnostics; requires cam-adaptive (apply both).
+CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y

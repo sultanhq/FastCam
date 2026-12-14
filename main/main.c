@@ -19,6 +19,9 @@
 #include "frame_pacing.h"
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
 #include "adaptive_quality.h"
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+#include "adaptive_diagnostics.h"
+#endif
 #endif
 #ifdef CONFIG_FC_TX_DIAGNOSTICS
 #include "tx_latency.h"
@@ -223,6 +226,14 @@ static atomic_uint capture_avg=0, parse_avg=0, send_avg=0, quality_now=CONFIG_FC
 static atomic_bool adaptive_active=false;
 static atomic_uint adaptive_changes=0, adaptive_errors=0;
 static atomic_uint adaptive_jpeg_samples=0, adaptive_jpeg_mean=0, adaptive_jpeg_peak=0;
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+static fc_adaptive_diag_t adaptive_diag;
+static void adaptive_transition_finish(uint64_t now,bool force){
+    if(!adaptive_diag.transition_open || (!force && now-adaptive_diag.transition_since_us<1000000))return;
+    uint32_t counters[9];fastcam_driver_stats(counters);
+    fc_adaptive_diag_end(&adaptive_diag,counters,now);
+}
+#endif
 #endif
 static void peak_update(atomic_uint *value,uint32_t sample){
     // Single video writer; metrics readers only load the atomic value.
@@ -358,6 +369,30 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&adaptive_jpeg_mean),atomic_load(&adaptive_jpeg_peak));
 #else
     METRIC_CHUNK("fastcam_adaptive_quality_config 0\n");
+#endif
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+    METRIC_CHUNK("fastcam_adaptive_diagnostics_config 1\n"
+        "fastcam_adaptive_size_changes %u\nfastcam_adaptive_size_latency_changes %u\n"
+        "fastcam_adaptive_recovery_changes %u\nfastcam_adaptive_transition_supported %u\n"
+        "fastcam_adaptive_transition_windows %u\nfastcam_adaptive_transition_truncated %u\n"
+        "fastcam_adaptive_transition_ms %u\nfastcam_adaptive_transition_eof %u\n"
+        "fastcam_adaptive_transition_vsync %u\nfastcam_adaptive_transition_soi %u\n"
+        "fastcam_adaptive_transition_eoi %u\n",
+        atomic_load(&adaptive_diag.size_changes),atomic_load(&adaptive_diag.latency_changes),
+        atomic_load(&adaptive_diag.recovery_changes),(unsigned)(fastcam_driver_stats!=NULL),
+        atomic_load(&adaptive_diag.transition_windows),atomic_load(&adaptive_diag.transition_truncated),
+        atomic_load(&adaptive_diag.transition_ms),atomic_load(&adaptive_diag.transition_eof),
+        atomic_load(&adaptive_diag.transition_vsync),atomic_load(&adaptive_diag.transition_soi),
+        atomic_load(&adaptive_diag.transition_eoi));
+    for(unsigned i=0;i<FC_JPEG_BINS-1;i++)
+        METRIC_CHUNK("fastcam_adaptive_jpeg_bucket_%u_bytes %u\n",fc_jpeg_bounds[i],atomic_load(&adaptive_diag.bins[i]));
+    METRIC_CHUNK("fastcam_adaptive_jpeg_bucket_overflow %u\n",atomic_load(&adaptive_diag.bins[FC_JPEG_BINS-1]));
+    for(unsigned i=0;i<FC_QUALITY_LEVELS;i++){
+        unsigned ms=atomic_load(&adaptive_diag.quality_ms[i]);
+        if(ms)METRIC_CHUNK("fastcam_adaptive_quality_q%u_ms %u\n",i,ms);
+    }
+#else
+    METRIC_CHUNK("fastcam_adaptive_diagnostics_config 0\n");
 #endif
     METRIC_CHUNK("fastcam_alloc_failures_total %u\nfastcam_alloc_failure_max_bytes %u\nfastcam_alloc_failure_caps_or %u\n"
         "fastcam_stream_heap_before_release_bytes %u\nfastcam_stream_heap_after_release_bytes %u\n",
@@ -497,7 +532,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.20\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -835,9 +870,15 @@ static esp_err_t mjpeg(httpd_req_t *r){
     atomic_store(&adaptive_changes,0);atomic_store(&adaptive_errors,0);
     atomic_store(&adaptive_jpeg_samples,0);atomic_store(&adaptive_jpeg_mean,0);
     atomic_store(&adaptive_jpeg_peak,0);atomic_store(&adaptive_active,adapt);
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+    fc_adaptive_diag_reset(&adaptive_diag,(uint64_t)esp_timer_get_time());
+#endif
 #endif
     while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+        adaptive_transition_finish((uint64_t)start,false);
+#endif
         if(start>=next_heap_sample){
             sample_stream_heap();
             next_heap_sample=start+1000000;
@@ -922,17 +963,32 @@ static esp_err_t mjpeg(httpd_req_t *r){
         atomic_store(&adaptive_jpeg_mean,(unsigned)(jpeg_total/samples));
         peak_update(&adaptive_jpeg_peak,(unsigned)len);
         atomic_store(&adaptive_jpeg_samples,samples);
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+        fc_adaptive_diag_frame(&adaptive_diag,(unsigned)len);
+#endif
         if(adapt && atomic_load(&settings_generation)==active_generation){
             unsigned proposal=fc_adaptive_observe(&policy,(uint64_t)esp_timer_get_time(),
                 (unsigned)len,write_us);
             if(proposal!=policy.current){
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+                uint64_t before_set=(uint64_t)esp_timer_get_time();
+                adaptive_transition_finish(before_set,true);
+                uint32_t driver_before[9];
+                if(fastcam_driver_stats)fastcam_driver_stats(driver_before);
+#endif
                 if(adaptive_sensor->set_quality(adaptive_sensor,(int)proposal)!=0){
                     atomic_fetch_add(&adaptive_errors,1);
                     ESP_LOGW(TAG,"Adaptive sensor quality write failed; closing stream");
                     e=ESP_FAIL;
                     break;
                 }
-                fc_adaptive_applied(&policy,proposal,(uint64_t)esp_timer_get_time());
+                uint64_t applied_at=(uint64_t)esp_timer_get_time();
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+                fc_adaptive_diag_occupancy(&adaptive_diag,policy.current,applied_at);
+                fc_adaptive_diag_changed(&adaptive_diag,policy.reason);
+                if(fastcam_driver_stats)fc_adaptive_diag_begin(&adaptive_diag,driver_before,before_set);
+#endif
+                fc_adaptive_applied(&policy,proposal,applied_at);
                 atomic_store(&quality_now,proposal);
                 atomic_fetch_add(&adaptive_changes,1);
             }
@@ -941,6 +997,11 @@ static esp_err_t mjpeg(httpd_req_t *r){
         fc_pace(start);
     }
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
+#ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
+    uint64_t diag_end=(uint64_t)esp_timer_get_time();
+    adaptive_transition_finish(diag_end,true);
+    fc_adaptive_diag_occupancy(&adaptive_diag,policy.current,diag_end);
+#endif
     atomic_store(&adaptive_active,false);
 #endif
     sample_stream_heap(); // camera and any staging allocation are still live

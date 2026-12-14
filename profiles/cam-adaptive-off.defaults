@@ -1,2 +1,3 @@
 # Restore fixed quality without changing unrelated settings.
 # CONFIG_FC_ADAPTIVE_QUALITY is not set
+# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set
