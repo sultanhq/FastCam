@@ -54,6 +54,14 @@ config FC_ADAPTIVE_QUALITY
         Adjust OV2640 quality during UXGA MJPEG only. Capture benchmarks,
         snapshots, configured settings and NVS remain unchanged. Requires
         hardware validation of live sensor register writes.
+config FC_ADAPTIVE_DIAGNOSTICS
+    bool "Experimental adaptive JPEG distribution and transition diagnostics"
+    depends on FC_ADAPTIVE_QUALITY
+    default n
+    help
+        Fixed-size counters for JPEG histogram, commanded quality occupancy,
+        adjustment reasons and driver errors near quality updates. No live
+        sensor register reads. Validate memory and timing overhead.
 config FC_ADAPTIVE_MAX_QUALITY
     int "Maximum automatic compression setting"
     depends on FC_ADAPTIVE_QUALITY

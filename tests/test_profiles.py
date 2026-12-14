@@ -206,6 +206,27 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=50", config)
             self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", config)
 
+    def test_adaptive_diagnostics_overlay(self):
+        # Arrange - adaptation enabled, existing transport untouched.
+        base = [(ROOT/"profiles"/(n+".defaults")).read_text() for n in
+                ("mjpeg","net-stable","net-direct","net-timer50","cam-adaptive")]
+        on = (ROOT/"profiles/cam-adaptive-diag.defaults").read_text()
+        off = (ROOT/"profiles/cam-adaptive-diag-off.defaults").read_text()
+        fixed = (ROOT/"profiles/cam-adaptive-off.defaults").read_text()
+        # Act
+        enabled = merge("",base+[on])
+        disabled = merge(enabled,[off])
+        restored = merge(enabled,[fixed])
+        # Assert - independent rollback and fixed path.
+        self.assertIn("CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y",enabled)
+        self.assertIn("CONFIG_FC_ADAPTIVE_QUALITY=y",disabled)
+        self.assertIn("# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set",disabled)
+        self.assertIn("# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set",restored)
+        self.assertIn("# CONFIG_FC_ADAPTIVE_QUALITY is not set",restored)
+        for config in (enabled,disabled,restored):
+            self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=50",config)
+            self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",config)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

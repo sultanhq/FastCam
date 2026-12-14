@@ -4,7 +4,11 @@
 
 // One owner (video task). No allocation, clocks or driver calls in policy.
 // Quality is a compression setting: larger values mean lower fidelity.
+typedef enum {
+    FC_ADAPT_NONE=0, FC_ADAPT_SIZE, FC_ADAPT_SIZE_LATENCY, FC_ADAPT_RECOVERY
+} fc_adaptive_reason_t;
 typedef struct {
+    fc_adaptive_reason_t reason;
     unsigned preferred, limit, current, target, upper, recovery, frame_us;
     unsigned count, late, good_windows;
     uint64_t bytes, start_us;
@@ -23,6 +27,7 @@ static inline void fc_adaptive_init(fc_adaptive_t *s, unsigned preferred,
 // change excludes most queued frames from the next feedback window.
 static inline unsigned fc_adaptive_observe(fc_adaptive_t *s, uint64_t now,
         unsigned bytes, unsigned write_us) {
+    s->reason=FC_ADAPT_NONE;
     if(now<s->start_us)return s->current;
     s->bytes+=bytes;
     s->count++;
@@ -38,11 +43,13 @@ static inline unsigned fc_adaptive_observe(fc_adaptive_t *s, uint64_t now,
     if(pressure){
         s->good_windows=0;
         unsigned next=s->current+2;
-        return next<s->limit?next:s->limit;
+        if(next>s->limit)next=s->limit;
+        if(next!=s->current)s->reason=mean>s->upper?FC_ADAPT_SIZE:FC_ADAPT_SIZE_LATENCY;
+        return next;
     }
     if(!recovery){s->good_windows=0;return s->current;}
     if(s->current==s->preferred){s->good_windows=0;return s->current;}
-    if(++s->good_windows>=10){s->good_windows=0;return s->current-1;}
+    if(++s->good_windows>=10){s->good_windows=0;s->reason=FC_ADAPT_RECOVERY;return s->current-1;}
     return s->current;
 }
 

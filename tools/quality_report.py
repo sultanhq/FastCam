@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Compact report from saved quality matrix or LED comparison JSON. No camera access."""
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+from latency_report import histogram
+
+BOUNDS = (32768,49152,65536,81920,98304,131072,163840,196608,262144)
+
+
+def percentile(m, fraction):
+    counts = [m.get(f"fastcam_adaptive_jpeg_bucket_{b}_bytes") for b in BOUNDS]
+    counts.append(m.get("fastcam_adaptive_jpeg_bucket_overflow"))
+    samples = m.get("fastcam_adaptive_jpeg_samples")
+    if (not all(isinstance(x, (int, float)) and math.isfinite(x) and x >= 0 and int(x)==x for x in counts)
+            or not isinstance(samples, (int, float)) or samples <= 0 or sum(counts) != samples):
+        return "-"
+    rank = math.ceil(samples * fraction)
+    total = 0
+    for i, count in enumerate(counts):
+        total += count
+        if total >= rank:
+            low = BOUNDS[i-1] // 1024 if i else 0
+            return f"{low}–{BOUNDS[i]//1024}" if i < len(BOUNDS) else f">{low}"
+    return "-"
+
+
+def format_case(row, name):
+    s = row.get("stream", {})
+    lines = [name, f"  decode {s.get('wall_fps','-')} FPS; capture {row.get('median_capture_fps','-')} FPS; "
+             f"warnings {s.get('warning_lines','-')}; {s.get('status','failed')}"]
+    if row.get("errors") or s.get("counter_error"):
+        lines.append("  errors: " + "; ".join(row.get("errors", []) + ([s["counter_error"]] if s.get("counter_error") else [])))
+    size = s.get("mean_sent_jpeg_bytes")
+    lines.append(f"  sent mean {size/1024:.1f} KiB" if isinstance(size, (int,float)) else "  sent mean -")
+    delta = s.get("counter_delta", {})
+    if delta and not s.get("counter_error"):
+        lines.append("  camera events: "+", ".join(f"{label}={delta.get('fastcam_'+key,'-')}" for label,key in
+            (("EOF","dma_eof_overflows_total"),("VSYNC","dma_vsync_overflows_total"),
+             ("SOI","jpeg_bad_soi_total"),("EOI","jpeg_missing_eoi_total"),
+             ("capture failures","stream_capture_failures_total"),("write failures","stream_write_failures_total"))))
+    m = s.get("metrics_after", {})
+    fresh = (not s.get("counter_error") and s.get("counter_delta", {}).get("fastcam_frames_total",0)>0
+             and m.get("fastcam_stream_active")==0)
+    def val(k):
+        x = m.get("fastcam_"+k)
+        return f"{x:g}" if isinstance(x,(int,float)) and math.isfinite(x) else "-"
+    def line(label, keys):
+        return "  "+label+": "+", ".join(f"{k}={val(v)}" for k,v in keys)
+    if fresh:
+        lines.append(line("heap bytes", (("lifetime min","min_free_internal_heap_bytes"),
+             ("session min","stream_heap_min_bytes"),("DMA largest min","stream_dma_largest_min_bytes"),
+             ("released","stream_heap_after_release_bytes"),("boot alloc failures","alloc_failures_total"))))
+        lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
+             ("pending DMA","dma_sampled_pending_peak"),("overruns","pace_overruns"),
+             ("writes >100ms","frame_writes_over_100ms"),("peak write us","frame_write_peak_us"),("RSSI","wifi_rssi_dbm"))))
+        try:
+            tx = histogram(m,"tx_frame")
+        except (ValueError, TypeError):
+            lines.append("  frame latency histogram invalid or inconsistent")
+        else:
+            if tx:
+                lines.append(f"  frame write p50/p95/p99 {tx['p50_ms']} / {tx['p95_ms']} / {tx['p99_ms']} ms; peak {tx['peak_ms']:g} ms")
+        if m.get("fastcam_adaptive_quality_config")==1:
+            lines.append(line("adaptive", (("final Q","jpeg_quality_setting"),("changes","adaptive_quality_changes"),
+                 ("errors","adaptive_quality_errors"),("samples","adaptive_jpeg_samples"))))
+        if m.get("fastcam_adaptive_diagnostics_config")==1:
+            lines.append(f"  JPEG p50/p95/p99 KiB: {' / '.join(percentile(m,p) for p in (.5,.95,.99))}")
+            occupancy = [(int(match[1]),v) for k,v in m.items()
+                         if (match:=re.fullmatch(r"fastcam_adaptive_quality_q(\d+)_ms",k))
+                         and isinstance(v,(int,float)) and math.isfinite(v) and v>0]
+            lines.append("  commanded quality time: "+(", ".join(f"Q{q}={ms/1000:.3f}s" for q,ms in sorted(occupancy)) or "-"))
+            lines.append(line("reasons",(("size","adaptive_size_changes"),("size+latency","adaptive_size_latency_changes"),
+                                        ("recovery","adaptive_recovery_changes"))))
+            if m.get("fastcam_adaptive_transition_supported")==1:
+                lines.append(line("near changes", (("windows","adaptive_transition_windows"),
+                    ("truncated","adaptive_transition_truncated"),("ms","adaptive_transition_ms"),
+                    ("EOF","adaptive_transition_eof"),("VSYNC","adaptive_transition_vsync"),
+                    ("SOI","adaptive_transition_soi"),("EOI","adaptive_transition_eoi"))))
+            else:
+                lines.append("  transition driver counters unavailable")
+    else:
+        lines.append("  session diagnostics unavailable or stale")
+    for i,c in enumerate(row.get("captures",[]),1):
+        regs=c.get("registers",{})
+        if regs:
+            lines.append(f"  capture {i} raw registers: "+", ".join(f"{k}={regs.get(k,'-')}" for k in ("aec","reg04","reg45","gain","yavg")))
+    return "\n".join(lines)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("path",type=Path)
+    args=p.parse_args()
+    path=args.path
+    files=[path] if path.is_file() else sorted(path.rglob("*.json"))
+    found=0
+    for f in files:
+        row=json.loads(f.read_text())
+        if not isinstance(row,dict) or "stream" not in row:continue
+        print(format_case(row,str(f.relative_to(path)) if path.is_dir() else f.name))
+        found+=1
+    if not found:p.error("no saved stream results")
+
+
+if __name__=="__main__":
+    main()

@@ -1,14 +1,34 @@
 import sys
+import json
+import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from quality_matrix import parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags, memory_flags
+from quality_matrix import compare, parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags, memory_flags
 from dma_ring import OLD, NEW, BLOCK8, DMA56_BLOCK8, DMA64_BLOCK8, transform
 from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
                                 LEGACY_SAMPLE_REPLACEMENTS, transform as diag_transform)
 
 
 class MatrixTest(unittest.TestCase):
+    def test_compare_repeated_baseline(self):
+        # Arrange - repeated baseline including one failed window.
+        def row(fps, status="completed_window"):
+            return {"label":"UXGA", "stream":{"wall_fps":fps,"status":status,"warning_lines":0}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for i, old in enumerate((row(5),row(9),row(0,"failed_or_short")),1):
+                sub = root / f"round-{i:02d}"
+                sub.mkdir()
+                (sub/"UXGA-15fps.json").write_text(json.dumps(old))
+            # Act
+            result = compare([row(12)],root)
+            # Assert - failed window excluded; median not last file.
+            self.assertIn("7.000 -> 12.000 FPS",result)
+            self.assertIn("baseline n=2",result)
+            self.assertIn("5.000–9.000",result)
+            self.assertIn("No matching results",compare([row(0,"failed_or_short")],root))
+
     def test_progress(self):
         # Arrange
         data = "frame=0\nprogress=continue\nframe=31\nframe=broken\nframe=60\nprogress=end\n"
