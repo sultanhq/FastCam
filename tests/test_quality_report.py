@@ -28,4 +28,12 @@ class ReportTest(unittest.TestCase):
         self.assertIn("changes=8",format_case(row,"test"))
         self.assertNotIn("p50/p95/p99",format_case(row,"test"))
 
+    def test_camera_event_report(self):
+        # Arrange - valid saved stream with driver counter deltas.
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10,
+             "fastcam_dma_eof_overflows_total":3},"metrics_after":{"fastcam_stream_active":0}}}
+        # Act / Assert
+        self.assertIn("EOF=3",format_case(row,"test"))
+        self.assertIn("SOI=-",format_case(row,"test"))
+
 if __name__=="__main__":unittest.main()

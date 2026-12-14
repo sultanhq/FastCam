@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import re
+from latency_report import histogram
 
 BOUNDS = (32768,49152,65536,81920,98304,131072,163840,196608,262144)
 
@@ -34,6 +35,12 @@ def format_case(row, name):
         lines.append("  errors: " + "; ".join(row.get("errors", []) + ([s["counter_error"]] if s.get("counter_error") else [])))
     size = s.get("mean_sent_jpeg_bytes")
     lines.append(f"  sent mean {size/1024:.1f} KiB" if isinstance(size, (int,float)) else "  sent mean -")
+    delta = s.get("counter_delta", {})
+    if delta and not s.get("counter_error"):
+        lines.append("  camera events: "+", ".join(f"{label}={delta.get('fastcam_'+key,'-')}" for label,key in
+            (("EOF","dma_eof_overflows_total"),("VSYNC","dma_vsync_overflows_total"),
+             ("SOI","jpeg_bad_soi_total"),("EOI","jpeg_missing_eoi_total"),
+             ("capture failures","stream_capture_failures_total"),("write failures","stream_write_failures_total"))))
     m = s.get("metrics_after", {})
     fresh = (not s.get("counter_error") and s.get("counter_delta", {}).get("fastcam_frames_total",0)>0
              and m.get("fastcam_stream_active")==0)
@@ -49,6 +56,13 @@ def format_case(row, name):
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
              ("pending DMA","dma_sampled_pending_peak"),("overruns","pace_overruns"),
              ("writes >100ms","frame_writes_over_100ms"),("peak write us","frame_write_peak_us"),("RSSI","wifi_rssi_dbm"))))
+        try:
+            tx = histogram(m,"tx_frame")
+        except (ValueError, TypeError):
+            lines.append("  frame latency histogram invalid or inconsistent")
+        else:
+            if tx:
+                lines.append(f"  frame write p50/p95/p99 {tx['p50_ms']} / {tx['p95_ms']} / {tx['p99_ms']} ms; peak {tx['peak_ms']:g} ms")
         if m.get("fastcam_adaptive_quality_config")==1:
             lines.append(line("adaptive", (("final Q","jpeg_quality_setting"),("changes","adaptive_quality_changes"),
                  ("errors","adaptive_quality_errors"),("samples","adaptive_jpeg_samples"))))
