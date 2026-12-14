@@ -17,6 +17,9 @@
 #include "settings.h"
 #include "mjpeg_frame.h"
 #include "frame_pacing.h"
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+#include "adaptive_quality.h"
+#endif
 #ifdef CONFIG_FC_TX_DIAGNOSTICS
 #include "tx_latency.h"
 #endif
@@ -216,6 +219,11 @@ static void telemetry_task(void *arg){
 }
 
 static atomic_uint capture_avg=0, parse_avg=0, send_avg=0, quality_now=CONFIG_FC_QUALITY;
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+static atomic_bool adaptive_active=false;
+static atomic_uint adaptive_changes=0, adaptive_errors=0;
+static atomic_uint adaptive_jpeg_samples=0, adaptive_jpeg_mean=0, adaptive_jpeg_peak=0;
+#endif
 static void peak_update(atomic_uint *value,uint32_t sample){
     // Single video writer; metrics readers only load the atomic value.
     if(sample>atomic_load(value))atomic_store(value,sample);
@@ -340,6 +348,17 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&telemetry_stack_low_water),atomic_load(&led_stack_low_water),
         atomic_load(&stream_heap_samples),atomic_load(&stream_heap_start),
         atomic_load(&stream_heap_after_init),atomic_load(&stream_heap_min),atomic_load(&stream_dma_largest_min));
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+    METRIC_CHUNK("fastcam_adaptive_quality_config 1\nfastcam_adaptive_quality_active %u\n"
+        "fastcam_adaptive_quality_changes %u\nfastcam_adaptive_quality_errors %u\n"
+        "fastcam_adaptive_jpeg_samples %u\nfastcam_adaptive_jpeg_mean_bytes %u\n"
+        "fastcam_adaptive_jpeg_peak_bytes %u\n",
+        (unsigned)atomic_load(&adaptive_active),atomic_load(&adaptive_changes),
+        atomic_load(&adaptive_errors),atomic_load(&adaptive_jpeg_samples),
+        atomic_load(&adaptive_jpeg_mean),atomic_load(&adaptive_jpeg_peak));
+#else
+    METRIC_CHUNK("fastcam_adaptive_quality_config 0\n");
+#endif
     METRIC_CHUNK("fastcam_alloc_failures_total %u\nfastcam_alloc_failure_max_bytes %u\nfastcam_alloc_failure_caps_or %u\n"
         "fastcam_stream_heap_before_release_bytes %u\nfastcam_stream_heap_after_release_bytes %u\n",
         atomic_load(&alloc_failures),atomic_load(&alloc_failure_max_bytes),atomic_load(&alloc_failure_caps_or),
@@ -478,7 +497,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.19\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.20\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -800,6 +819,23 @@ static esp_err_t mjpeg(httpd_req_t *r){
     }
     sample_stream_heap();
     int64_t next_heap_sample=esp_timer_get_time()+1000000;
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+    // Initially limit adaptation to UXGA, where payload pressure was measured.
+    // Camera remains owned by this task until fc_release(). No NVS writes.
+    sensor_t *adaptive_sensor=esp_camera_sensor_get();
+    bool adapt=active.resolution==4 && active.quality<CONFIG_FC_ADAPTIVE_MAX_QUALITY &&
+        adaptive_sensor && adaptive_sensor->set_quality;
+    fc_adaptive_t policy;
+    fc_adaptive_init(&policy,(unsigned)active.quality,CONFIG_FC_ADAPTIVE_MAX_QUALITY,
+        CONFIG_FC_ADAPTIVE_TARGET_KIB*1024u,CONFIG_FC_ADAPTIVE_UPPER_KIB*1024u,
+        CONFIG_FC_ADAPTIVE_RECOVERY_KIB*1024u,
+        (1000000u+(unsigned)active.fps-1)/(unsigned)active.fps,
+        (uint64_t)esp_timer_get_time());
+    uint64_t jpeg_total=0;
+    atomic_store(&adaptive_changes,0);atomic_store(&adaptive_errors,0);
+    atomic_store(&adaptive_jpeg_samples,0);atomic_store(&adaptive_jpeg_mean,0);
+    atomic_store(&adaptive_jpeg_peak,0);atomic_store(&adaptive_active,adapt);
+#endif
     while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
         if(start>=next_heap_sample){
@@ -876,8 +912,37 @@ static esp_err_t mjpeg(httpd_req_t *r){
         }
         if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
         if(stage)atomic_fetch_add(&staged_frames,1);
-        fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);fc_pace(start);
+        fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+        // All framebuffer references have been returned. The sensor setter
+        // writes a register while capture may be ongoing; hardware validation
+        // of transitional JPEGs is required. Never retry a failed write.
+        unsigned samples=atomic_load(&adaptive_jpeg_samples)+1;
+        jpeg_total+=len;
+        atomic_store(&adaptive_jpeg_mean,(unsigned)(jpeg_total/samples));
+        peak_update(&adaptive_jpeg_peak,(unsigned)len);
+        atomic_store(&adaptive_jpeg_samples,samples);
+        if(adapt && atomic_load(&settings_generation)==active_generation){
+            unsigned proposal=fc_adaptive_observe(&policy,(uint64_t)esp_timer_get_time(),
+                (unsigned)len,write_us);
+            if(proposal!=policy.current){
+                if(adaptive_sensor->set_quality(adaptive_sensor,(int)proposal)!=0){
+                    atomic_fetch_add(&adaptive_errors,1);
+                    ESP_LOGW(TAG,"Adaptive sensor quality write failed; closing stream");
+                    e=ESP_FAIL;
+                    break;
+                }
+                fc_adaptive_applied(&policy,proposal,(uint64_t)esp_timer_get_time());
+                atomic_store(&quality_now,proposal);
+                atomic_fetch_add(&adaptive_changes,1);
+            }
+        }
+#endif
+        fc_pace(start);
     }
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+    atomic_store(&adaptive_active,false);
+#endif
     sample_stream_heap(); // camera and any staging allocation are still live
     atomic_store(&stream_heap_before_release,internal_free());
     stage_drop(&stage);

@@ -187,6 +187,25 @@ class ProfileTest(unittest.TestCase):
                 self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=250", merge(result, base))
         self.assertIn("# CONFIG_FC_TCP_NODELAY is not set", merge(reference, [(ROOT/"profiles/net-nodelay-off.defaults").read_text()]))
 
+    def test_adaptive_overlay_and_rollback(self):
+        # Arrange - fixed direct reference and independent adaptive toggles.
+        base = [(ROOT/"profiles"/(n+".defaults")).read_text() for n in
+                ("mjpeg", "net-stable", "net-direct", "net-timer50")]
+        on = (ROOT/"profiles/cam-adaptive.defaults").read_text()
+        off = (ROOT/"profiles/cam-adaptive-off.defaults").read_text()
+        # Act
+        enabled = merge("", base + [on])
+        disabled = merge(enabled, [off])
+        restored = merge(enabled, base)
+        # Assert - default/off restore fixed quality; transport unchanged.
+        self.assertIn("CONFIG_FC_ADAPTIVE_QUALITY=y", enabled)
+        for config in (disabled, restored):
+            self.assertIn("# CONFIG_FC_ADAPTIVE_QUALITY is not set", config)
+            self.assertNotIn("CONFIG_FC_ADAPTIVE_QUALITY=y", config)
+        for config in (enabled, disabled, restored):
+            self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=50", config)
+            self.assertIn("CONFIG_FC_DIRECT_MJPEG=y", config)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
