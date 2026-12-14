@@ -23,6 +23,8 @@ jobs:
           /tmp/fastcam-pacing-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_tx_latency.c -o /tmp/fastcam-latency-test
           /tmp/fastcam-latency-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_quality.c -o /tmp/fastcam-adaptive-test
+          /tmp/fastcam-adaptive-test
           python tests/test_latency_report.py
           python tests/test_profiles.py
           python tests/test_record_benchmark.py
@@ -113,6 +115,16 @@ jobs:
           idf.py reconfigure
           grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
           grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+          python tools/apply_profile.py net-timer50 cam-adaptive
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_MAX_QUALITY=25' sdkconfig
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-off net-timer250
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_ADAPTIVE_QUALITY is not set' sdkconfig
+          idf.py build
           python tools/apply_profile.py net-fold-trailer net-nodelay net-segment8 net-early-fb
           idf.py reconfigure
           grep -qx 'CONFIG_FC_FOLD_TRAILER=y' sdkconfig
