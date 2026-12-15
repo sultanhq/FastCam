@@ -1,0 +1,2 @@
+# Dynamic TX limit only; use with net-preferred. No preallocation implied.
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32

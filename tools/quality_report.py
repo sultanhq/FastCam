@@ -98,8 +98,11 @@ def format_case(row, name):
             lines.append(line("heap trace (serial records)",(("started","heap_trace_started"),("stopped","heap_trace_stopped"),
                 ("errors","heap_trace_errors"),("records","heap_trace_records"),("overflow","heap_trace_overflow"),
                 ("allocations","heap_trace_allocations"),("frees","heap_trace_frees"),("duration us","heap_trace_duration_us"),
-                ("buffer bytes","heap_trace_buffer_bytes"))))
+                ("buffer bytes","heap_trace_buffer_bytes"),("stack depth","heap_trace_stack_depth"),
+                ("frame limit","heap_trace_frame_limit"))))
         net=row.get("network_after",{})
+        if "wifi_dynamic_tx_buffers" in net and "tcp_send_buffer_config" in net:
+            lines.append(f"  configured network limits: dynamic TX={net['wifi_dynamic_tx_buffers']}, TCP send={net['tcp_send_buffer_config']} bytes, BA={net.get('wifi_tx_ba_window','-')}")
         if "tcpip_task_core_config" in net:
             lines.append(f"  TCP/IP affinity: {net['tcpip_task_core_config']} (-1=unpinned); priority {net.get('tcpip_task_priority','-')}")
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),

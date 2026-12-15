@@ -259,6 +259,44 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set",off)
         self.assertIn("CONFIG_HEAP_TRACING_OFF=y",off)
 
+    def test_buffer_limits_independent_and_reversible(self):
+        # Arrange - preferred reference, including credentials.
+        def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()
+        from apply_profile import key
+        def settings(config):return {key(line):line for line in config.splitlines() if key(line)}
+        reference=merge('CONFIG_FC_SSID="private"\n',[profile("mjpeg"),profile("net-preferred")])
+        original=settings(reference)
+        for name,setting,value in (
+            ("net-txbuf24","CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM",24),
+            ("net-txbuf16","CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM",16),
+            ("net-snd28","CONFIG_LWIP_TCP_SND_BUF_DEFAULT",28032),
+            ("net-snd23","CONFIG_LWIP_TCP_SND_BUF_DEFAULT",23360)):
+            with self.subTest(profile=name):
+                # Act - independent overlay and rollback.
+                trial=merge(reference,[profile(name)])
+                restored=merge(trial,[profile("net-preferred")])
+                # Assert - exactly one setting changes; credentials and affinity retained.
+                self.assertEqual(settings(trial),dict(original,**{setting:f"{setting}={value}"}))
+                self.assertEqual(settings(restored),original)
+        reduced=merge(reference,[profile("net-txbuf16")])
+        self.assertEqual(settings(merge(reduced,[profile("net-txbuf32")])),original)
+
+    def test_deep_trace_is_reversible(self):
+        # Arrange - opt-in deep trace.
+        def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()
+        reference=merge("",[profile("mjpeg"),profile("net-preferred")])
+        deep=merge(reference,[profile("net-heap-trace-deep")])
+        # Act - ordinary trace and disabled profile.
+        shallow=merge(deep,[profile("net-heap-trace")])
+        restored=merge(deep,[profile("net-preferred")])
+        # Assert - ordinary trace explicitly resets the single-frame switch.
+        self.assertIn("CONFIG_HEAP_TRACING_STACK_DEPTH=4",deep)
+        self.assertIn("CONFIG_FC_HEAP_TRACE_SINGLE_FRAME=y",deep)
+        self.assertIn("CONFIG_HEAP_TRACING_STACK_DEPTH=2",shallow)
+        self.assertIn("# CONFIG_FC_HEAP_TRACE_SINGLE_FRAME is not set",shallow)
+        self.assertIn("# CONFIG_FC_HEAP_TRACE_SINGLE_FRAME is not set",restored)
+        self.assertIn("CONFIG_HEAP_TRACING_OFF=y",restored)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

@@ -1,0 +1,2 @@
+# Intermediate TCP send buffer between net-snd23 and net-snd32.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=28032

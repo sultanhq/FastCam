@@ -661,6 +661,14 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
     METRIC_CHUNK("fastcam_pressure_config 0\n");
 #endif
 #ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+    METRIC_CHUNK("fastcam_heap_trace_stack_depth %u\nfastcam_heap_trace_frame_limit %u\n",
+        (unsigned)CONFIG_HEAP_TRACING_STACK_DEPTH,
+#ifdef CONFIG_FC_HEAP_TRACE_SINGLE_FRAME
+        1u
+#else
+        4u
+#endif
+        );
     METRIC_CHUNK("fastcam_heap_trace_config 1\nfastcam_heap_trace_buffer_bytes %u\nfastcam_heap_trace_started %u\n"
         "fastcam_heap_trace_stopped %u\nfastcam_heap_trace_errors %u\nfastcam_heap_trace_records %u\n"
         "fastcam_heap_trace_overflow %u\nfastcam_heap_trace_allocations %u\nfastcam_heap_trace_frees %u\n"
@@ -835,7 +843,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.3\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.4\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1209,7 +1217,12 @@ static esp_err_t mjpeg(httpd_req_t *r){
         }
 #endif
 #ifdef CONFIG_FC_HEAP_TRACE_WINDOW
-        if(trace_running && (trace_frames>=4 || start-trace_start_us>=250000))trace_end();
+#ifdef CONFIG_FC_HEAP_TRACE_SINGLE_FRAME
+        const unsigned trace_frame_limit=1;
+#else
+        const unsigned trace_frame_limit=4;
+#endif
+        if(trace_running && (trace_frames>=trace_frame_limit || start-trace_start_us>=250000))trace_end();
         if(!trace_attempted && start>=trace_due){
             trace_attempted=true;
             if(internal_free()>=48u*1024u)trace_begin(start);
