@@ -166,7 +166,10 @@ jobs:
           sed -i 's/^CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y$/# CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER is not set/;s/^# CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK is not set$/CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK=y/' sdkconfig
           idf.py reconfigure
           grep -qx 'CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK=y' sdkconfig
-          ! grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig
+          if grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig; then
+            echo 'Pressure diagnostics unexpectedly enabled with CPU-cycle clock' >&2
+            exit 1
+          fi
           python tools/apply_profile.py net-pressure net-heap-trace
           idf.py reconfigure
           grep -qx 'CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y' sdkconfig
