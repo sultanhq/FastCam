@@ -29,6 +29,8 @@ jobs:
           /tmp/fastcam-adaptive-diag-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_capture_duration.c -o /tmp/fastcam-capture-duration-test
           /tmp/fastcam-capture-duration-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_pressure_diagnostics.c -o /tmp/fastcam-pressure-test
+          /tmp/fastcam-pressure-test
           python -m py_compile tools/capture_only.py
           python tests/test_capture_only.py
           python tests/test_quality_report.py
@@ -149,6 +151,25 @@ jobs:
           python tools/camera_diagnostics.py --no-contention --check
           cmp /tmp/fastcam-cam-hal-before.c managed_components/espressif__esp32-camera/driver/cam_hal.c
           python tools/jpeg_buffer.py --percent 200 --check
+          idf.py build
+          python tools/apply_profile.py mjpeg net-preferred net-pressure
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=6144' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=0' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+          grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_STATS=y' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-heap-trace
+          idf.py reconfigure
+          grep -qx 'CONFIG_HEAP_TRACING_STANDALONE=y' sdkconfig
+          grep -qx 'CONFIG_FC_HEAP_TRACE_WINDOW=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-pressure-off net-heap-trace-off
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
           idf.py build
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure

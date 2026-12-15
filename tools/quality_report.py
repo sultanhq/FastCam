@@ -71,6 +71,29 @@ def format_case(row, name):
             if all(isinstance(x,(int,float)) and math.isfinite(x) and 0<=x<=100*cpu_count for x in (a,b)):
                 lines.append(f"  CPU interval samples: {cpu_count:g}; mean CPU0={a/cpu_count:.1f}% CPU1={b/cpu_count:.1f}%")
                 lines.append(line("CPU interval peaks",(("CPU0 %","stream_cpu0_peak_percent"),("CPU1 %","stream_cpu1_peak_percent"))))
+        if m.get("fastcam_pressure_config")==1:
+            for group in ("normal","slow"):
+                lines.append(line("write/heap "+group, (("samples",f"pressure_{group}_count"),
+                    ("min bytes",f"pressure_{group}_min_bytes"),("below 48KiB",f"pressure_{group}_low_count"))))
+            lines.append(line("peak write heap",(("us","pressure_peak_us"),("before","pressure_peak_before_bytes"),
+                ("after","pressure_peak_after_bytes"))))
+            lines.append(line("task snapshots",(("samples","pressure_task_snapshots"),("skips","pressure_task_skips"))))
+            for task in ("video","cam_task","tiT","wifi"):
+                n=m.get(f"fastcam_pressure_task_{task}_samples",0)
+                total=m.get(f"fastcam_pressure_task_{task}_sum_percent")
+                if isinstance(n,(int,float)) and math.isfinite(n) and n>0 and isinstance(total,(int,float)) and math.isfinite(total) and 0<=total<=100*n:
+                    lines.append(f"  task {task}: {n:g} intervals; mean {total/n:.1f}%; peak {val(f'pressure_task_{task}_peak_percent')}%")
+                else:
+                    lines.append(f"  task {task}: unavailable")
+            if m.get("fastcam_pressure_tcp_stats_config")==1:
+                lines.append(line("TCP cumulative sampled counters",(("samples","pressure_tcp_samples"),("skips","pressure_tcp_skips"),
+                    ("xmit","pressure_tcp_xmit"),("recv","pressure_tcp_recv"),("drop","pressure_tcp_drop"),
+                    ("memerr","pressure_tcp_memerr"),("err","pressure_tcp_err"))))
+        if m.get("fastcam_heap_trace_config")==1:
+            lines.append(line("heap trace (serial records)",(("started","heap_trace_started"),("stopped","heap_trace_stopped"),
+                ("errors","heap_trace_errors"),("records","heap_trace_records"),("overflow","heap_trace_overflow"),
+                ("allocations","heap_trace_allocations"),("frees","heap_trace_frees"),("duration us","heap_trace_duration_us"),
+                ("buffer bytes","heap_trace_buffer_bytes"))))
         net=row.get("network_after",{})
         if "tcpip_task_core_config" in net:
             lines.append(f"  TCP/IP affinity: {net['tcpip_task_core_config']} (-1=unpinned); priority {net.get('tcpip_task_priority','-')}")

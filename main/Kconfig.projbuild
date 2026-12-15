@@ -135,6 +135,23 @@ config FC_TX_DIAGNOSTICS
     help
         Record exclusive latency buckets for frame writes, JPEG payloads,
         direct HTTP calls and synthetic benchmark blocks. No dynamic memory.
+config FC_PRESSURE_DIAGNOSTICS
+    bool "Experimental per-task runtime and frame heap/write correlation"
+    depends on FREERTOS_USE_TRACE_FACILITY && FREERTOS_GENERATE_RUN_TIME_STATS
+    default n
+    help
+        Fixed-size task snapshot every ten seconds and per-frame heap samples.
+        Optional LWIP_STATS provides TCP/IP-thread protocol counters.
+        No Wi-Fi driver private APIs or allocation hooks.
+config FC_HEAP_TRACE_WINDOW
+    bool "Experimental short standalone heap trace (serial dump)"
+    depends on HEAP_TRACING_STANDALONE
+    default n
+    help
+        Trace up to four frame-loop iterations after ten seconds, with a
+        64-record fixed buffer and a 250 ms boundary deadline. A blocked
+        write can exceed that deadline. Dump internal allocation PCs only
+        after streaming and camera release. Use a separate diagnostic build.
 config FC_FOLD_TRAILER
     bool "Experimental combine previous CRLF with next multipart header"
     depends on FC_DIRECT_MJPEG

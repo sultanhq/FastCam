@@ -241,6 +241,24 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_FC_VIDEO_TASK_CORE=-1",config)
         self.assertIn("CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY=y",merge(config,[base]))
 
+    def test_pressure_trace_and_preferred_rollback(self):
+        # Arrange - reproducible reference and independent diagnostics.
+        def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()
+        baseline=merge("",[profile("mjpeg"),profile("net-preferred")])
+        # Act
+        enabled=merge(baseline,[profile("net-pressure"),profile("net-heap-trace")])
+        off=merge(enabled,[profile("net-pressure-off"),profile("net-heap-trace-off")])
+        # Assert - restore without resetting other settings.
+        for setting in ("CONFIG_FC_VIDEO_TASK_CORE=0","CONFIG_FC_VIDEO_STACK_BYTES=6144",
+                        "CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y","CONFIG_FC_ADAPTIVE_QUALITY=y"):
+            self.assertIn(setting,baseline)
+            self.assertIn(setting,enabled)
+            self.assertIn(setting,off)
+        self.assertIn("CONFIG_FC_PRESSURE_DIAGNOSTICS=y",enabled)
+        self.assertIn("CONFIG_FC_HEAP_TRACE_WINDOW=y",enabled)
+        self.assertIn("# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set",off)
+        self.assertIn("CONFIG_HEAP_TRACING_OFF=y",off)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

@@ -12,6 +12,16 @@
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+#include "pressure_diagnostics.h"
+#ifdef CONFIG_LWIP_STATS
+#include "lwip/stats.h"
+#include "lwip/tcpip.h"
+#endif
+#endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+#include "esp_heap_trace.h"
+#endif
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "settings.h"
@@ -167,11 +177,12 @@ static unsigned internal_floor(void){
 static unsigned dma_floor(void){
     return (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA);
 }
-static void sample_fine_heap(void){
+static unsigned sample_fine_heap(void){
     unsigned free_bytes=internal_free();
     unsigned count=atomic_load(&stream_fine_samples);
     if(!count || free_bytes<atomic_load(&stream_fine_min))atomic_store(&stream_fine_min,free_bytes);
     atomic_fetch_add(&stream_fine_samples,1);
+    return free_bytes;
 }
 static void sample_heap_allocated(atomic_uint *bytes,atomic_uint *blocks){
     multi_heap_info_t info;
@@ -187,6 +198,140 @@ static void sample_stream_heap(void){
     if(!count || largest<atomic_load(&stream_dma_largest_min))atomic_store(&stream_dma_largest_min,largest);
     atomic_fetch_add(&stream_heap_samples,1);
 }
+
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+// Video task owns all session updates. No new worker or per-frame allocation.
+static atomic_uint pressure_count[2],pressure_min[2],pressure_low[2];
+static atomic_uint pressure_peak_us,pressure_peak_before,pressure_peak_after;
+static atomic_uint pressure_cpu_count[4],pressure_cpu_sum[4],pressure_cpu_peak[4];
+static atomic_uint pressure_task_snapshots,pressure_task_skips;
+static const char *const pressure_task_names[4]={"video","cam_task","tiT","wifi"};
+// Bounded snapshot; if task count exceeds capacity the SDK returns zero.
+static TaskStatus_t pressure_tasks[32];
+static uint64_t pressure_previous[4];
+static UBaseType_t pressure_identity[4];
+static bool pressure_previous_valid[4];
+static int64_t pressure_previous_us;
+#if defined(CONFIG_LWIP_STATS) && TCP_STATS
+// A nonblocking callback reads TCP counters on the TCP/IP thread. These are
+// global cumulative snapshots, not per-connection or instantaneous queue sizes.
+static atomic_bool pressure_tcp_pending;
+static atomic_uint pressure_tcp_samples,pressure_tcp_skips;
+static atomic_uint pressure_tcp_xmit,pressure_tcp_recv,pressure_tcp_drop,pressure_tcp_memerr,pressure_tcp_err;
+static void pressure_tcp_snapshot(void *arg){
+    (void)arg;
+    atomic_store(&pressure_tcp_xmit,(unsigned)lwip_stats.tcp.xmit);
+    atomic_store(&pressure_tcp_recv,(unsigned)lwip_stats.tcp.recv);
+    atomic_store(&pressure_tcp_drop,(unsigned)lwip_stats.tcp.drop);
+    atomic_store(&pressure_tcp_memerr,(unsigned)lwip_stats.tcp.memerr);
+    atomic_store(&pressure_tcp_err,(unsigned)lwip_stats.tcp.err);
+    atomic_fetch_add(&pressure_tcp_samples,1);
+    atomic_store(&pressure_tcp_pending,false);
+}
+static void pressure_tcp_request(void){
+    bool expected=false;
+    if(!atomic_compare_exchange_strong(&pressure_tcp_pending,&expected,true)){
+        atomic_fetch_add(&pressure_tcp_skips,1);return;
+    }
+    if(tcpip_try_callback(pressure_tcp_snapshot,NULL)!=ERR_OK){
+        atomic_store(&pressure_tcp_pending,false);atomic_fetch_add(&pressure_tcp_skips,1);
+    }
+}
+#endif
+static void pressure_reset(void){
+    for(unsigned i=0;i<2;i++){
+        atomic_store(&pressure_count[i],0);atomic_store(&pressure_min[i],0);atomic_store(&pressure_low[i],0);
+    }
+    atomic_store(&pressure_peak_us,0);atomic_store(&pressure_peak_before,0);atomic_store(&pressure_peak_after,0);
+    for(unsigned i=0;i<4;i++){
+        pressure_previous_valid[i]=false;
+        atomic_store(&pressure_cpu_count[i],0);atomic_store(&pressure_cpu_sum[i],0);atomic_store(&pressure_cpu_peak[i],0);
+    }
+    pressure_previous_us=0;
+    atomic_store(&pressure_task_snapshots,0);atomic_store(&pressure_task_skips,0);
+}
+static void pressure_write(unsigned before,unsigned after,unsigned us){
+    unsigned group=fc_pressure_group(us),low=before<after?before:after;
+    unsigned count=atomic_load(&pressure_count[group]);
+    if(!count || low<atomic_load(&pressure_min[group]))atomic_store(&pressure_min[group],low);
+    if(low<48u*1024u)atomic_fetch_add(&pressure_low[group],1);
+    atomic_fetch_add(&pressure_count[group],1);
+    if(us>atomic_load(&pressure_peak_us)){
+        atomic_store(&pressure_peak_before,before);atomic_store(&pressure_peak_after,after);
+        atomic_store(&pressure_peak_us,us);
+    }
+}
+static void pressure_task_sample(void){
+    // Only use the returned snapshot's numeric fields. Do not dereference task
+    // names or handles after snapshot; the camera owner remains live here.
+    TaskHandle_t wanted[4]={xTaskGetCurrentTaskHandle(),xTaskGetHandle("cam_task"),
+        xTaskGetHandle("tiT"),xTaskGetHandle("wifi")};
+    UBaseType_t count=uxTaskGetSystemState(pressure_tasks,32,NULL);
+    int64_t now=esp_timer_get_time();
+    uint64_t elapsed=pressure_previous_us && now>pressure_previous_us?(uint64_t)(now-pressure_previous_us):0;
+    pressure_previous_us=now;
+    if(!count){
+        for(unsigned i=0;i<4;i++)pressure_previous_valid[i]=false;
+        atomic_fetch_add(&pressure_task_skips,1);return;
+    }
+    atomic_fetch_add(&pressure_task_snapshots,1);
+    for(unsigned i=0;i<4;i++){
+        bool found=false;
+        for(UBaseType_t j=0;wanted[i] && j<count;j++){
+            const TaskStatus_t *t=&pressure_tasks[j];
+            if(t->xHandle!=wanted[i])continue;
+            unsigned percent;
+            uint64_t current=t->ulRunTimeCounter;
+            if(pressure_previous_valid[i] && pressure_identity[i]==t->xTaskNumber &&
+                    fc_runtime_percent(pressure_previous[i],current,elapsed,&percent)){
+                atomic_fetch_add(&pressure_cpu_sum[i],percent);
+                if(percent>atomic_load(&pressure_cpu_peak[i]))atomic_store(&pressure_cpu_peak[i],percent);
+                atomic_fetch_add(&pressure_cpu_count[i],1);
+            }
+            pressure_previous[i]=current;pressure_identity[i]=t->xTaskNumber;found=true;break;
+        }
+        pressure_previous_valid[i]=found;
+    }
+#if defined(CONFIG_LWIP_STATS) && TCP_STATS
+    pressure_tcp_request();
+#endif
+}
+#endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+// Standalone SDK tracer is intentionally a separate experimental build.
+// Fixed internal buffer; no heap allocation to start the trace.
+static heap_trace_record_t trace_records[64];
+static atomic_uint trace_started,trace_stopped,trace_errors,trace_count,trace_overflow;
+static atomic_uint trace_allocs,trace_frees,trace_duration_us;
+static bool trace_running;
+static int64_t trace_start_us;
+static void trace_reset(void){
+    trace_running=false;
+    atomic_store(&trace_started,0);atomic_store(&trace_stopped,0);atomic_store(&trace_errors,0);
+    atomic_store(&trace_count,0);atomic_store(&trace_overflow,0);
+    atomic_store(&trace_allocs,0);atomic_store(&trace_frees,0);atomic_store(&trace_duration_us,0);
+}
+static void trace_begin(int64_t now){
+    if(heap_trace_init_standalone(trace_records,sizeof trace_records/sizeof trace_records[0])!=ESP_OK ||
+            heap_trace_start(HEAP_TRACE_ALL)!=ESP_OK){
+        atomic_fetch_add(&trace_errors,1);return;
+    }
+    trace_running=true;trace_start_us=now;atomic_store(&trace_started,1);
+}
+static void trace_end(void){
+    if(!trace_running)return;
+    trace_running=false;
+    if(heap_trace_stop()!=ESP_OK){atomic_fetch_add(&trace_errors,1);return;}
+    heap_trace_summary_t summary;
+    if(heap_trace_summary(&summary)!=ESP_OK){atomic_fetch_add(&trace_errors,1);return;}
+    atomic_store(&trace_count,(unsigned)summary.count);
+    atomic_store(&trace_overflow,(unsigned)summary.has_overflowed);
+    atomic_store(&trace_allocs,(unsigned)summary.total_allocations);
+    atomic_store(&trace_frees,(unsigned)summary.total_frees);
+    atomic_store(&trace_duration_us,(unsigned)(esp_timer_get_time()-trace_start_us));
+    atomic_store(&trace_stopped,1);
+}
+#endif
 #ifdef CONFIG_FC_PRECISE_PACING
 static SemaphoreHandle_t pace_ready;
 static esp_timer_handle_t pace_timer;
@@ -468,6 +613,44 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&stream_blocks_after_init),atomic_load(&stream_blocks_before_release),
         atomic_load(&stream_cpu_samples),atomic_load(&stream_cpu0_sum),atomic_load(&stream_cpu1_sum),
         atomic_load(&stream_cpu0_peak),atomic_load(&stream_cpu1_peak));
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+    METRIC_CHUNK("fastcam_pressure_config 1\nfastcam_pressure_normal_count %u\nfastcam_pressure_normal_min_bytes %u\n"
+        "fastcam_pressure_normal_low_count %u\nfastcam_pressure_slow_count %u\nfastcam_pressure_slow_min_bytes %u\n"
+        "fastcam_pressure_slow_low_count %u\nfastcam_pressure_peak_us %u\n"
+        "fastcam_pressure_peak_before_bytes %u\nfastcam_pressure_peak_after_bytes %u\n",
+        atomic_load(&pressure_count[0]),atomic_load(&pressure_min[0]),atomic_load(&pressure_low[0]),
+        atomic_load(&pressure_count[1]),atomic_load(&pressure_min[1]),atomic_load(&pressure_low[1]),
+        atomic_load(&pressure_peak_us),atomic_load(&pressure_peak_before),atomic_load(&pressure_peak_after));
+    METRIC_CHUNK("fastcam_pressure_task_snapshots %u\nfastcam_pressure_task_skips %u\n",
+        atomic_load(&pressure_task_snapshots),atomic_load(&pressure_task_skips));
+    for(unsigned i=0;i<4;i++)
+        METRIC_CHUNK("fastcam_pressure_task_%s_samples %u\nfastcam_pressure_task_%s_sum_percent %u\nfastcam_pressure_task_%s_peak_percent %u\n",
+            pressure_task_names[i],atomic_load(&pressure_cpu_count[i]),pressure_task_names[i],atomic_load(&pressure_cpu_sum[i]),
+            pressure_task_names[i],atomic_load(&pressure_cpu_peak[i]));
+#if defined(CONFIG_LWIP_STATS) && TCP_STATS
+    METRIC_CHUNK("fastcam_pressure_tcp_stats_config 1\nfastcam_pressure_tcp_samples %u\nfastcam_pressure_tcp_skips %u\n"
+        "fastcam_pressure_tcp_xmit %u\nfastcam_pressure_tcp_recv %u\nfastcam_pressure_tcp_drop %u\n"
+        "fastcam_pressure_tcp_memerr %u\nfastcam_pressure_tcp_err %u\n",
+        atomic_load(&pressure_tcp_samples),atomic_load(&pressure_tcp_skips),
+        atomic_load(&pressure_tcp_xmit),atomic_load(&pressure_tcp_recv),atomic_load(&pressure_tcp_drop),
+        atomic_load(&pressure_tcp_memerr),atomic_load(&pressure_tcp_err));
+#else
+    METRIC_CHUNK("fastcam_pressure_tcp_stats_config 0\n");
+#endif
+#else
+    METRIC_CHUNK("fastcam_pressure_config 0\n");
+#endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+    METRIC_CHUNK("fastcam_heap_trace_config 1\nfastcam_heap_trace_buffer_bytes %u\nfastcam_heap_trace_started %u\n"
+        "fastcam_heap_trace_stopped %u\nfastcam_heap_trace_errors %u\nfastcam_heap_trace_records %u\n"
+        "fastcam_heap_trace_overflow %u\nfastcam_heap_trace_allocations %u\nfastcam_heap_trace_frees %u\n"
+        "fastcam_heap_trace_duration_us %u\n",
+        (unsigned)sizeof trace_records,atomic_load(&trace_started),atomic_load(&trace_stopped),atomic_load(&trace_errors),
+        atomic_load(&trace_count),atomic_load(&trace_overflow),atomic_load(&trace_allocs),atomic_load(&trace_frees),
+        atomic_load(&trace_duration_us));
+#else
+    METRIC_CHUNK("fastcam_heap_trace_config 0\n");
+#endif
     METRIC_CHUNK("fastcam_alloc_failures_total %u\nfastcam_alloc_failure_max_bytes %u\nfastcam_alloc_failure_caps_or %u\n"
         "fastcam_stream_heap_before_release_bytes %u\nfastcam_stream_heap_after_release_bytes %u\n",
         atomic_load(&alloc_failures),atomic_load(&alloc_failure_max_bytes),atomic_load(&alloc_failure_caps_or),
@@ -632,7 +815,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.2\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.3\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -985,8 +1168,31 @@ static esp_err_t mjpeg(httpd_req_t *r){
     fc_adaptive_diag_reset(&adaptive_diag,(uint64_t)esp_timer_get_time());
 #endif
 #endif
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+    pressure_reset();
+    int64_t next_task_sample=esp_timer_get_time();
+#endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+    trace_reset();
+    int64_t trace_due=esp_timer_get_time()+10000000;
+    unsigned trace_frames=0;bool trace_attempted=false;
+#endif
     while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+        if(start>=next_task_sample){
+            pressure_task_sample();next_task_sample=start+10000000;
+        }
+#endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+        if(trace_running && (trace_frames>=4 || start-trace_start_us>=250000))trace_end();
+        if(!trace_attempted && start>=trace_due){
+            trace_attempted=true;
+            if(internal_free()>=48u*1024u)trace_begin(start);
+            else atomic_fetch_add(&trace_errors,1);
+        }
+        if(trace_running)trace_frames++;
+#endif
         sample_fine_heap();sample_stream_cpu(&cpu_seen,&cpu_skip);
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
         adaptive_transition_finish((uint64_t)start,false);
@@ -1014,6 +1220,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
         int n=fc_mjpeg_header_prefix(hdr,sizeof hdr,len,direct && pending_trailer);
 #else
         int n=fc_mjpeg_header(hdr,sizeof hdr,len);
+#endif
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+        unsigned pressure_before=internal_free();
 #endif
         int64_t writing=esp_timer_get_time(), header_done, payload_done, finished;
         uint32_t return_us=0;
@@ -1063,7 +1272,11 @@ static esp_err_t mjpeg(httpd_req_t *r){
             phase_avg(&trailer_avg,(uint32_t)(finished-trailer_start),count);
             phase_avg(&return_avg,return_us,count);
         }
+#ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
+        pressure_write(pressure_before,sample_fine_heap(),write_us);
+#else
         sample_fine_heap();
+#endif
         if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
         if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);
@@ -1117,6 +1330,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #endif
     atomic_store(&adaptive_active,false);
 #endif
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+    trace_end(); // also on early disconnect, camera or write failure
+#endif
     sample_stream_heap();sample_fine_heap(); // camera and staging are still live
     atomic_store(&stream_heap_floor_before_release,internal_floor());
     sample_heap_allocated(&stream_allocated_before_release,&stream_blocks_before_release);
@@ -1133,6 +1349,11 @@ static esp_err_t mjpeg(httpd_req_t *r){
         e=video_write(r,direct,"--fastcam--\r\n",sizeof "--fastcam--\r\n"-1);
         if(e==ESP_OK && !direct)e=httpd_resp_send_chunk(r,NULL,0);
     }
+#ifdef CONFIG_FC_HEAP_TRACE_WINDOW
+    // Print allocation PCs only to the local serial console, after tracing and
+    // camera release. Never expose allocation addresses on the unauthenticated API.
+    if(atomic_load(&trace_stopped))heap_trace_dump_caps(MALLOC_CAP_INTERNAL);
+#endif
     atomic_store(&stream_heap_handler_exit,internal_free());
     atomic_store(&stream_heap_floor_handler_exit,internal_floor());
     atomic_store(&stream_dma_floor_handler_exit,dma_floor());
