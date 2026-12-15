@@ -86,9 +86,14 @@ def format_case(row, name):
                 else:
                     lines.append(f"  task {task}: unavailable")
             if m.get("fastcam_pressure_tcp_stats_config")==1:
-                lines.append(line("TCP cumulative sampled counters",(("samples","pressure_tcp_samples"),("skips","pressure_tcp_skips"),
-                    ("xmit","pressure_tcp_xmit"),("recv","pressure_tcp_recv"),("drop","pressure_tcp_drop"),
-                    ("memerr","pressure_tcp_memerr"),("err","pressure_tcp_err"))))
+                n=m.get("fastcam_pressure_tcp_samples")
+                if isinstance(n,(int,float)) and math.isfinite(n) and n>0:
+                    lines.append(line("TCP cumulative sampled counters",(("samples","pressure_tcp_samples"),("skips","pressure_tcp_skips"),
+                        ("pending","pressure_tcp_pending"),("xmit","pressure_tcp_xmit"),("recv","pressure_tcp_recv"),
+                        ("drop","pressure_tcp_drop"),("memerr","pressure_tcp_memerr"),("err","pressure_tcp_err"))))
+                else:
+                    lines.append(line("TCP counters unavailable (no session sample)",(("samples","pressure_tcp_samples"),
+                        ("skips","pressure_tcp_skips"),("pending","pressure_tcp_pending"))))
         if m.get("fastcam_heap_trace_config")==1:
             lines.append(line("heap trace (serial records)",(("started","heap_trace_started"),("stopped","heap_trace_stopped"),
                 ("errors","heap_trace_errors"),("records","heap_trace_records"),("overflow","heap_trace_overflow"),

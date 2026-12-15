@@ -215,27 +215,46 @@ static int64_t pressure_previous_us;
 #if defined(CONFIG_LWIP_STATS) && TCP_STATS
 // A nonblocking callback reads TCP counters on the TCP/IP thread. These are
 // global cumulative snapshots, not per-connection or instantaneous queue sizes.
-static atomic_bool pressure_tcp_pending;
-static atomic_uint pressure_tcp_samples,pressure_tcp_skips;
-static atomic_uint pressure_tcp_xmit,pressure_tcp_recv,pressure_tcp_drop,pressure_tcp_memerr,pressure_tcp_err;
+// Lock only short state copies/updates; never hold it while calling lwIP,
+// posting a callback, formatting metrics, or sending a response.
+static portMUX_TYPE pressure_tcp_lock=portMUX_INITIALIZER_UNLOCKED;
+static fc_tcp_session_t pressure_tcp;
 static void pressure_tcp_snapshot(void *arg){
     (void)arg;
-    atomic_store(&pressure_tcp_xmit,(unsigned)lwip_stats.tcp.xmit);
-    atomic_store(&pressure_tcp_recv,(unsigned)lwip_stats.tcp.recv);
-    atomic_store(&pressure_tcp_drop,(unsigned)lwip_stats.tcp.drop);
-    atomic_store(&pressure_tcp_memerr,(unsigned)lwip_stats.tcp.memerr);
-    atomic_store(&pressure_tcp_err,(unsigned)lwip_stats.tcp.err);
-    atomic_fetch_add(&pressure_tcp_samples,1);
-    atomic_store(&pressure_tcp_pending,false);
+    const fc_tcp_counters_t counters={
+        .xmit=(unsigned)lwip_stats.tcp.xmit,.recv=(unsigned)lwip_stats.tcp.recv,
+        .drop=(unsigned)lwip_stats.tcp.drop,.memerr=(unsigned)lwip_stats.tcp.memerr,
+        .err=(unsigned)lwip_stats.tcp.err
+    };
+    portENTER_CRITICAL(&pressure_tcp_lock);
+    fc_tcp_complete(&pressure_tcp,counters);
+    portEXIT_CRITICAL(&pressure_tcp_lock);
 }
 static void pressure_tcp_request(void){
-    bool expected=false;
-    if(!atomic_compare_exchange_strong(&pressure_tcp_pending,&expected,true)){
-        atomic_fetch_add(&pressure_tcp_skips,1);return;
+    portENTER_CRITICAL(&pressure_tcp_lock);
+    bool post=fc_tcp_request(&pressure_tcp);
+    portEXIT_CRITICAL(&pressure_tcp_lock);
+    if(post && tcpip_try_callback(pressure_tcp_snapshot,NULL)!=ERR_OK){
+        portENTER_CRITICAL(&pressure_tcp_lock);
+        fc_tcp_post_failed(&pressure_tcp);
+        portEXIT_CRITICAL(&pressure_tcp_lock);
     }
-    if(tcpip_try_callback(pressure_tcp_snapshot,NULL)!=ERR_OK){
-        atomic_store(&pressure_tcp_pending,false);atomic_fetch_add(&pressure_tcp_skips,1);
-    }
+}
+static void pressure_tcp_reset(void){
+    portENTER_CRITICAL(&pressure_tcp_lock);
+    fc_tcp_start(&pressure_tcp);
+    portEXIT_CRITICAL(&pressure_tcp_lock);
+}
+static void pressure_tcp_finish(void){
+    portENTER_CRITICAL(&pressure_tcp_lock);
+    fc_tcp_finish(&pressure_tcp);
+    portEXIT_CRITICAL(&pressure_tcp_lock);
+}
+static fc_tcp_session_t pressure_tcp_read(void){
+    portENTER_CRITICAL(&pressure_tcp_lock);
+    fc_tcp_session_t snapshot=pressure_tcp;
+    portEXIT_CRITICAL(&pressure_tcp_lock);
+    return snapshot;
 }
 #endif
 static void pressure_reset(void){
@@ -249,6 +268,9 @@ static void pressure_reset(void){
     }
     pressure_previous_us=0;
     atomic_store(&pressure_task_snapshots,0);atomic_store(&pressure_task_skips,0);
+#if defined(CONFIG_LWIP_STATS) && TCP_STATS
+    pressure_tcp_reset();
+#endif
 }
 static void pressure_write(unsigned before,unsigned after,unsigned us){
     unsigned group=fc_pressure_group(us),low=before<after?before:after;
@@ -292,9 +314,6 @@ static void pressure_task_sample(void){
         }
         pressure_previous_valid[i]=found;
     }
-#if defined(CONFIG_LWIP_STATS) && TCP_STATS
-    pressure_tcp_request();
-#endif
 }
 #endif
 #ifdef CONFIG_FC_HEAP_TRACE_WINDOW
@@ -375,7 +394,7 @@ static void telemetry_task(void *arg){
     (void)arg;
     uint32_t old_frames=atomic_load(&frames),old_kib=atomic_load(&bytes_kib);
     int64_t old_time=esp_timer_get_time();
-#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
     uint64_t previous[2]={0};bool have_previous=false;
 #endif
     for(;;){
@@ -393,7 +412,7 @@ static void telemetry_task(void *arg){
         // Original ESP32 ROM reading is uncalibrated; 128 is a known invalid constant.
         atomic_store(&temperature_tenths,temp);
         atomic_store(&temperature_valid,raw!=128 && raw!=0 && raw!=255 && temp>=-400 && temp<=1250);
-#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS && CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
         TaskStatus_t info[2];bool valid=have_previous&&elapsed>0;
         for(unsigned core=0;core<2;core++){
             vTaskGetInfo(xTaskGetIdleTaskHandleForCore(core),&info[core],pdFALSE,eInvalid);
@@ -628,12 +647,13 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
             pressure_task_names[i],atomic_load(&pressure_cpu_count[i]),pressure_task_names[i],atomic_load(&pressure_cpu_sum[i]),
             pressure_task_names[i],atomic_load(&pressure_cpu_peak[i]));
 #if defined(CONFIG_LWIP_STATS) && TCP_STATS
+    const fc_tcp_session_t tcp=pressure_tcp_read();
     METRIC_CHUNK("fastcam_pressure_tcp_stats_config 1\nfastcam_pressure_tcp_samples %u\nfastcam_pressure_tcp_skips %u\n"
-        "fastcam_pressure_tcp_xmit %u\nfastcam_pressure_tcp_recv %u\nfastcam_pressure_tcp_drop %u\n"
-        "fastcam_pressure_tcp_memerr %u\nfastcam_pressure_tcp_err %u\n",
-        atomic_load(&pressure_tcp_samples),atomic_load(&pressure_tcp_skips),
-        atomic_load(&pressure_tcp_xmit),atomic_load(&pressure_tcp_recv),atomic_load(&pressure_tcp_drop),
-        atomic_load(&pressure_tcp_memerr),atomic_load(&pressure_tcp_err));
+        "fastcam_pressure_tcp_pending %u\n",tcp.samples,tcp.skips,(unsigned)tcp.pending);
+    if(tcp.samples)
+        METRIC_CHUNK("fastcam_pressure_tcp_xmit %u\nfastcam_pressure_tcp_recv %u\nfastcam_pressure_tcp_drop %u\n"
+            "fastcam_pressure_tcp_memerr %u\nfastcam_pressure_tcp_err %u\n",
+            tcp.counters.xmit,tcp.counters.recv,tcp.counters.drop,tcp.counters.memerr,tcp.counters.err);
 #else
     METRIC_CHUNK("fastcam_pressure_tcp_stats_config 0\n");
 #endif
@@ -1181,6 +1201,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
         int64_t start=esp_timer_get_time();
 #ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
         if(start>=next_task_sample){
+            // TCP diagnostics are independent of the bounded task array.
+#if defined(CONFIG_LWIP_STATS) && TCP_STATS
+            pressure_tcp_request();
+#endif
             pressure_task_sample();next_task_sample=start+10000000;
         }
 #endif
@@ -1329,6 +1353,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
     fc_adaptive_diag_occupancy(&adaptive_diag,policy.current,diag_end);
 #endif
     atomic_store(&adaptive_active,false);
+#endif
+#if defined(CONFIG_FC_PRESSURE_DIAGNOSTICS) && defined(CONFIG_LWIP_STATS) && TCP_STATS
+    pressure_tcp_finish(); // no late callback may mutate a completed session
 #endif
 #ifdef CONFIG_FC_HEAP_TRACE_WINDOW
     trace_end(); // also on early disconnect, camera or write failure
