@@ -152,6 +152,14 @@ config FC_HEAP_TRACE_WINDOW
         64-record fixed buffer and a 250 ms boundary deadline. A blocked
         write can exceed that deadline. Dump internal allocation PCs only
         after streaming and camera release. Use a separate diagnostic build.
+config FC_HEAP_TRACE_SINGLE_FRAME
+    bool "Trace a single frame-loop iteration instead of up to four"
+    depends on FC_HEAP_TRACE_WINDOW
+    default n
+    help
+        Reduce allocation history pressure for deeper backtraces. The window
+        still starts at a frame boundary after ten seconds and stops at the
+        next boundary or handler cleanup. A blocked write can extend it.
 config FC_FOLD_TRAILER
     bool "Experimental combine previous CRLF with next multipart header"
     depends on FC_DIRECT_MJPEG

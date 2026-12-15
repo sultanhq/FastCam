@@ -177,11 +177,36 @@ jobs:
           grep -qx 'CONFIG_HEAP_TRACING_STANDALONE=y' sdkconfig
           grep -qx 'CONFIG_FC_HEAP_TRACE_WINDOW=y' sdkconfig
           idf.py build
-          python tools/apply_profile.py net-pressure-off net-heap-trace-off
+          python tools/apply_profile.py net-pressure-off net-heap-trace-deep
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_STACK_DEPTH=4' sdkconfig
+          grep -qx 'CONFIG_FC_HEAP_TRACE_SINGLE_FRAME=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-preferred
           idf.py reconfigure
           grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
           grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
           idf.py build
+          # Independent TX count trials, retaining TCP/BA and all affinities.
+          for count in 24 16 32; do
+            python tools/apply_profile.py net-txbuf$count
+            idf.py reconfigure
+            grep -qx "CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=$count" sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+            idf.py build
+          done
+          python tools/apply_profile.py net-snd28
+          idf.py reconfigure
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=28032' sdkconfig
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-snd32
+          idf.py reconfigure
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure
           grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig

@@ -88,4 +88,14 @@ class ReportTest(unittest.TestCase):
         self.assertIn("TCP cumulative sampled counters",report)
         self.assertIn("xmit=23",report)
 
+    def test_network_buffer_report(self):
+        # Arrange - completed stream and saved network settings.
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10},
+             "metrics_after":{"fastcam_stream_active":0}},
+             "network_after":{"wifi_dynamic_tx_buffers":24,"tcp_send_buffer_config":32120,"wifi_tx_ba_window":12}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - identify the experimental configuration from the device.
+        self.assertIn("dynamic TX=24, TCP send=32120 bytes, BA=12",report)
+
 if __name__=="__main__":unittest.main()
