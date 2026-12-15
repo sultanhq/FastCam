@@ -36,6 +36,16 @@ class CaptureOnlyTests(unittest.TestCase):
         self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
         self.assertNotIn("token", json.dumps(row))
 
+    def test_supported_patch_versions(self):
+        # Arrange - both newer compatible firmware releases.
+        for version in ("0.8.21.2", "0.8.21.3"):
+            # Act
+            ok, row, calls = self.run_case([dict(INITIAL, firmware=version),
+                REQUESTED, {}, {"completed": True}, {}, ORIGINAL], [{}, {}])
+            # Assert
+            self.assertTrue(ok)
+            self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
+
     def test_request_timeout_still_restores(self):
         # Arrange - settings may have changed despite the POST timing out.
         responses = [INITIAL, TimeoutError("settings timed out"), ORIGINAL]
@@ -64,7 +74,7 @@ class CaptureOnlyTests(unittest.TestCase):
         # Assert - no settings mutation.
         self.assertFalse(ok)
         self.assertEqual(len(calls), 1)
-        self.assertIn("Expected v0.8.21.1 firmware", row["errors"])
+        self.assertIn("Expected extended capture firmware v0.8.21.1–0.8.21.3", row["errors"])
 
     def test_failed_restoration_is_visible(self):
         # Arrange - otherwise successful capture, but original settings not restored.

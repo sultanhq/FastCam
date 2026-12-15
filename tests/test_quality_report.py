@@ -54,4 +54,38 @@ class ReportTest(unittest.TestCase):
         row["stream"]["metrics_after"]["fastcam_stream_cpu_samples"]=0
         self.assertNotIn("mean CPU0",format_case(row,"test"))
 
+    def test_pressure_and_trace_report(self):
+        # Arrange - completed session, one valid task and overflowed trace.
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10},"metrics_after":{
+            "fastcam_stream_active":0,"fastcam_pressure_config":1,"fastcam_pressure_slow_count":2,
+            "fastcam_pressure_task_video_samples":2,"fastcam_pressure_task_video_sum_percent":91,
+            "fastcam_heap_trace_config":1,"fastcam_heap_trace_overflow":1}}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - show known task, missing task, trace incompleteness; reject stale.
+        self.assertIn("mean 45.5%",report)
+        self.assertIn("task wifi: unavailable",report)
+        self.assertIn("overflow=1",report)
+        row["stream"]["counter_delta"]["fastcam_frames_total"]=0
+        self.assertNotIn("heap trace (serial records)",format_case(row,"test"))
+
+    def test_tcp_no_session_sample(self):
+        # Arrange - missing TCP snapshot and stale counter payload from earlier code.
+        m={"fastcam_stream_active":0,"fastcam_pressure_config":1,
+           "fastcam_pressure_tcp_stats_config":1,"fastcam_pressure_tcp_samples":0,
+           "fastcam_pressure_tcp_skips":1,"fastcam_pressure_tcp_pending":1,
+           "fastcam_pressure_tcp_xmit":999}
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10},"metrics_after":m}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - no stale values are presented as a sample.
+        self.assertIn("TCP counters unavailable (no session sample)",report)
+        self.assertNotIn("xmit=999",report)
+        # Arrange / Act / Assert - a real sample can exist even if task snapshots failed.
+        m.update(fastcam_pressure_tcp_samples=1,fastcam_pressure_tcp_xmit=23,
+                 fastcam_pressure_task_snapshots=0,fastcam_pressure_task_skips=1)
+        report=format_case(row,"test")
+        self.assertIn("TCP cumulative sampled counters",report)
+        self.assertIn("xmit=23",report)
+
 if __name__=="__main__":unittest.main()
