@@ -1,4 +1,4 @@
-# Experimental v0.8.21.2 preferred build, not production validation.
+# v0.8.21.5 preferred development build: TX16 validated in darkness; not production validation.
 # Apply after mjpeg; does not change credentials or NVS.
 CONFIG_FC_VIDEO_TASK_CORE=0
 CONFIG_FC_VIDEO_STACK_BYTES=6144
@@ -13,7 +13,7 @@ CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
 # CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_1 is not set
 # CONFIG_ESP_WIFI_STATIC_TX_BUFFER is not set
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=y
 CONFIG_ESP_WIFI_TX_BA_WIN=12
 CONFIG_FC_WIFI_STRONGEST_AP=y

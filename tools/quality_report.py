@@ -100,6 +100,10 @@ def format_case(row, name):
                 ("allocations","heap_trace_allocations"),("frees","heap_trace_frees"),("duration us","heap_trace_duration_us"),
                 ("buffer bytes","heap_trace_buffer_bytes"),("stack depth","heap_trace_stack_depth"),
                 ("frame limit","heap_trace_frame_limit"))))
+        if "fastcam_successful_frame_write_peak_us" in m:
+            lines.append(line("frame write outcome",(("successful peak us","successful_frame_write_peak_us"),
+                ("successful >100ms","successful_frame_writes_over_100ms"),
+                ("failed peak us","failed_frame_write_peak_us"))))
         net=row.get("network_after",{})
         if "wifi_dynamic_tx_buffers" in net and "tcp_send_buffer_config" in net:
             lines.append(f"  configured network limits: dynamic TX={net['wifi_dynamic_tx_buffers']}, TCP send={net['tcp_send_buffer_config']} bytes, BA={net.get('wifi_tx_ba_window','-')}")

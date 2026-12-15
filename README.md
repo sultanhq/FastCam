@@ -1,4 +1,4 @@
-# FastCam v0.8.21.4 — native MJPEG
+# FastCam v0.8.21.5 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -273,3 +273,17 @@ The v0.8.21.3 dark trace recorded 1288 allocations and 1284 frees in 267.3ms, 64
 - quality_report prints actual saved network limits and trace configuration. Capture-only accepts v0.8.21.4.
 
 Test protocol: build `mjpeg net-preferred` (diagnostics off; 6KiB video stack); verify actual network settings, JPEG200%, DMA56/block8 and base camera diagnostics with contention off. Use the same dark scene, LED0, Frigate disabled, UXGA Q10/24MHz/15fps, three 120-second windows, existing hard guard. Collect a fresh reference, then apply only net-txbuf24 and repeat. If memory worsens, decoder warnings increase or repeatable FPS declines, restore net-txbuf32; prefer at least 16KiB lifetime/48KiB sampled/40KiB DMA largest and zero allocation failures with video/control stack margins >=2048/1536 bytes. Fine/DMA goals were not consistently met by earlier reference. Compare JPEG bytes and adaptive quality; repeat with closely matched payloads if confounded. Test net-snd28 independently only after restoring TX32. No change to default firmware behavior or adaptive policy; no unsupported private driver APIs, no claim of zero-copy or exact queue occupancy. JPEG entropy/driver integrity remains a separate investigation.
+
+### v0.8.21.5: TX16 preferred and scheduling experiments
+
+TX16 is now the preferred *development* overlay, not a claim of daylight or production validation. Restore the historical TX32 limit with net-txbuf32. Other preferred settings remain unchanged (SND32120, BA12, video0, Wi-Fi0, camera1, TCP/IP1 priority18, video stack6144). No change to generic stock defaults, camera driver, adaptive policy, LED or hard guards. Historical v0.8.21.4 buffer test instructions above require explicit net-txbuf32 to reproduce TX32 after the new net-preferred overlay.
+
+Dark tests, December 15 2026:
+- TX16 3x120s UXGA: median decode 14.670 FPS, median JPEG 73.6 KiB; worst lifetime heap 29743 B, fine heap 57283 B, DMA largest 47104 B. TX32 14.539 FPS, 85.2 KiB, 20119/48267/34816 B; payload differences confound FPS.
+- TX16 direct PSRAM synthetic median 28.297 Mbps versus previous TX32 28.159 Mbps; 12/12 complete. Camera inactive.
+- TX16 600s UXGA: 14.654 decoded, 14.997 captured FPS, no warnings, lifetime/fine/DMA 25127/57247/47104 B; 19 SOI, one EOF, one VSYNC. Peak attempted write 610801 us includes possible failed final write.
+- TX16 additional modes 9/9 windows completed, zero decoder warnings/capture failures/alloc failures; median decode SVGA30 29.409, XGA15 14.760, UXGA12 11.751. Worst fine 46271 B (SVGA), DMA 45056 B, inherited lifetime 25127 B. Fine 48KiB target not met in every window. Long-tail attempted write spikes remain.
+
+New outcome-specific frame latency metrics distinguish peak successful frame write, successful writes >100ms and peak failed frame write. Existing all-attempt metrics/histograms stay unchanged; failed final writes can inflate those peaks. Counters reset at camera claim and refer to synchronous application writes (success does not mean acknowledged or decoded). Folded trailer follows existing accounting. No socket-level RTT or retransmission attribution. Report shows the new values only for a fresh completed stream, and accepts older saved files.
+
+Independent scheduling overlays net-tcpip-prio20 and net-tcpip-prio16, rollback net-tcpip-prio18. Supported IDF 5.4.2 Kconfig range 1–24; experiment stays below the pinned camera driver priority configMAX_PRIORITIES-2 on the usual ESP32 25-priority configuration. First measure priority18 with new outcome metrics; then 20, then 16 only if necessary. Keep camera and TCP/IP on core1 and Wi-Fi/video on core0, TX16/SND32/BA12 unchanged, diagnostics off. Measure matched dark payloads with three 120s windows and the existing hard guard; compare successful write stalls, decode FPS and memory. Priority may shift work rather than reduce CPU cost. Do not promote a scheduling change without hardware results.

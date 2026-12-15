@@ -98,4 +98,19 @@ class ReportTest(unittest.TestCase):
         # Assert - identify the experimental configuration from the device.
         self.assertIn("dynamic TX=24, TCP send=32120 bytes, BA=12",report)
 
+    def test_frame_write_outcome_report(self):
+        # Arrange - completed stream with a slow failed write.
+        m={"fastcam_stream_active":0,"fastcam_successful_frame_write_peak_us":120000,
+           "fastcam_successful_frame_writes_over_100ms":2,"fastcam_failed_frame_write_peak_us":610801}
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10},"metrics_after":m}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - distinguish actual successful writes from failed writes.
+        self.assertIn("successful peak us=120000, successful >100ms=2, failed peak us=610801",report)
+        row["stream"]["counter_delta"]["fastcam_frames_total"]=0
+        self.assertNotIn("frame write outcome",format_case(row,"test"))
+        row["stream"]["counter_delta"]["fastcam_frames_total"]=10
+        m.pop("fastcam_successful_frame_write_peak_us")
+        self.assertNotIn("frame write outcome",format_case(row,"test"))
+
 if __name__=="__main__":unittest.main()

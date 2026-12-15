@@ -278,8 +278,24 @@ class ProfileTest(unittest.TestCase):
                 # Assert - exactly one setting changes; credentials and affinity retained.
                 self.assertEqual(settings(trial),dict(original,**{setting:f"{setting}={value}"}))
                 self.assertEqual(settings(restored),original)
-        reduced=merge(reference,[profile("net-txbuf16")])
-        self.assertEqual(settings(merge(reduced,[profile("net-txbuf32")])),original)
+        self.assertEqual(original["CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM"],"CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16")
+        legacy=merge(reference,[profile("net-txbuf32")])
+        self.assertIn("CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32",legacy)
+        self.assertEqual(settings(merge(legacy,[profile("net-txbuf16")])),original)
+
+    def test_tcpip_priority_independent_and_reversible(self):
+        # Arrange - TX16 preferred with priority 18.
+        def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()
+        from apply_profile import key
+        def settings(config):return {key(line):line for line in config.splitlines() if key(line)}
+        baseline=merge("",[profile("mjpeg"),profile("net-preferred")])
+        for priority in (16,20):
+            # Act - change only TCP/IP priority.
+            trial=merge(baseline,[profile(f"net-tcpip-prio{priority}")])
+            # Assert - all other settings unchanged and reversible.
+            self.assertEqual(settings(trial),dict(settings(baseline),CONFIG_LWIP_TCPIP_TASK_PRIO=f"CONFIG_LWIP_TCPIP_TASK_PRIO={priority}"))
+            self.assertEqual(settings(merge(trial,[profile("net-tcpip-prio18")])),settings(baseline))
+            self.assertEqual(settings(merge(trial,[profile("net-preferred")])),settings(baseline))
 
     def test_deep_trace_is_reversible(self):
         # Arrange - opt-in deep trace.

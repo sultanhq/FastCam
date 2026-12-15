@@ -188,6 +188,7 @@ jobs:
           grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
           grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
           idf.py build
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
           # Independent TX count trials, retaining TCP/BA and all affinities.
           for count in 24 16 32; do
             python tools/apply_profile.py net-txbuf$count
@@ -207,6 +208,18 @@ jobs:
           python tools/apply_profile.py net-snd32
           idf.py reconfigure
           grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+          python tools/apply_profile.py net-preferred
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+          for priority in 20 16 18; do
+            python tools/apply_profile.py net-tcpip-prio$priority
+            idf.py reconfigure
+            grep -qx "CONFIG_LWIP_TCPIP_TASK_PRIO=$priority" sdkconfig
+            grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+            idf.py build
+          done
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure
           grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig
