@@ -53,6 +53,27 @@ def format_case(row, name):
         lines.append(line("heap bytes", (("lifetime min","min_free_internal_heap_bytes"),
              ("session min","stream_heap_min_bytes"),("DMA largest min","stream_dma_largest_min_bytes"),
              ("released","stream_heap_after_release_bytes"),("boot alloc failures","alloc_failures_total"))))
+        if m.get("fastcam_stream_fine_heap_samples",0)>0:
+            lines.append(line("fine heap",(("samples","stream_fine_heap_samples"),("sampled min","stream_fine_heap_min_bytes"),
+                ("start","stream_heap_start_bytes"),("after init","stream_heap_after_init_bytes"),
+                ("before release","stream_heap_before_release_bytes"),("after release","stream_heap_after_release_bytes"),
+                ("handler exit","stream_heap_handler_exit_bytes"))))
+            lines.append(line("lifetime region floors",(("after init","stream_heap_floor_after_init_bytes"),
+                ("before release","stream_heap_floor_before_release_bytes"),("handler exit","stream_heap_floor_handler_exit_bytes"),
+                ("post stream","min_free_internal_heap_bytes"),("DMA after init","stream_dma_floor_after_init_bytes"),
+                ("DMA handler exit","stream_dma_floor_handler_exit_bytes"))))
+            lines.append(line("internal allocation snapshots",(("bytes after init","stream_allocated_after_init_bytes"),
+                ("bytes before release","stream_allocated_before_release_bytes"),("blocks after init","stream_allocated_blocks_after_init"),
+                ("blocks before release","stream_allocated_blocks_before_release"))))
+        cpu_count=m.get("fastcam_stream_cpu_samples",0)
+        if isinstance(cpu_count,(int,float)) and cpu_count>0:
+            a,b=(m.get(f"fastcam_stream_cpu{i}_sum_percent") for i in (0,1))
+            if all(isinstance(x,(int,float)) and math.isfinite(x) and 0<=x<=100*cpu_count for x in (a,b)):
+                lines.append(f"  CPU interval samples: {cpu_count:g}; mean CPU0={a/cpu_count:.1f}% CPU1={b/cpu_count:.1f}%")
+                lines.append(line("CPU interval peaks",(("CPU0 %","stream_cpu0_peak_percent"),("CPU1 %","stream_cpu1_peak_percent"))))
+        net=row.get("network_after",{})
+        if "tcpip_task_core_config" in net:
+            lines.append(f"  TCP/IP affinity: {net['tcpip_task_core_config']} (-1=unpinned); priority {net.get('tcpip_task_priority','-')}")
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
              ("pending DMA","dma_sampled_pending_peak"),("overruns","pace_overruns"),
              ("writes >100ms","frame_writes_over_100ms"),("peak write us","frame_write_peak_us"),("RSSI","wifi_rssi_dbm"))))

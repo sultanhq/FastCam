@@ -227,6 +227,20 @@ class ProfileTest(unittest.TestCase):
             self.assertIn("CONFIG_LWIP_TCP_TMR_INTERVAL=50",config)
             self.assertIn("CONFIG_FC_DIRECT_MJPEG=y",config)
 
+    def test_tcpip_affinity_overlays(self):
+        # Arrange - stock profile and all three mutually exclusive choices.
+        base=(ROOT/"profiles/mjpeg.defaults").read_text()
+        config=merge("",[base])
+        # Act / Assert - independent overlays, reversible and mutually exclusive.
+        for name,selected in (("net-tcpip-core0","CPU0"),("net-tcpip-core1","CPU1"),
+                              ("net-tcpip-unpinned","NO_AFFINITY")):
+            config=merge(config,[(ROOT/"profiles"/(name+".defaults")).read_text()])
+            for choice in ("CPU0","CPU1","NO_AFFINITY"):
+                key="CONFIG_LWIP_TCPIP_TASK_AFFINITY_"+choice
+                self.assertIn(key+"=y" if choice==selected else "# "+key+" is not set",config)
+            self.assertIn("CONFIG_FC_VIDEO_TASK_CORE=-1",config)
+        self.assertIn("CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY=y",merge(config,[base]))
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])

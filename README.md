@@ -1,4 +1,4 @@
-# FastCam v0.8.21.1 — native MJPEG
+# FastCam v0.8.21.2 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -238,3 +238,15 @@ allocation site tracing are follow-up investigations. The existing boot
 watermark and new capture-local sampled heap do not identify allocation sites.
 CPU affinity experiments use the existing `net-video-core0` and
 `net-video-core1` profiles, independently of these diagnostics.
+
+### v0.8.21.2: session memory and CPU affinity diagnostics
+
+Independent overlays: `net-tcpip-core0`, `net-tcpip-core1`, `net-tcpip-unpinned`; the base mjpeg profile restores unpinned. No priority change. /api/network exposes tcpip_task_core_config (-1/0/1) and tcpip_task_priority. Start with video core0 / TCP-IP core1, video stack 8192, adaptive quality enabled, contention instrumentation off, DMA56/block8, and identical dark scene. Keep the existing low-heap guard; do not retry unsafe core0 network isolation until memory is understood.
+
+The new fine heap minimum is a per-session sampled sum of internal free bytes at frame-loop entry and after synchronous frame writes, plus setup and pre-release. It may miss troughs within blocked writes and is not an atomic snapshot across heap regions. Existing one-second samples and DMA largest-block metrics retain their original meaning. Lifetime region floors (internal 8-bit and internal DMA capability sets overlap) are captured after camera init, before release, and/or at handler exit. Post-stream host metrics may include HTTPD socket cleanup and control requests. Handler exit is not a socket-close event. Allocation byte/block snapshots after init and before release identify net outstanding pressure, not allocation sites, peaks or leaks. No heap allocation hook, tracing buffer, global minimum reset, or custom HTTPD socket-close callback. The IDF 5.4.2 local minimum monitor allocates a snapshot array and can assert on failure; it also changes the global watermark, so it is deliberately not used. The boot guard is unchanged.
+
+CPU averages and peaks are over distinct valid 10-second idle-counter intervals observed during the stream, skipping the first interval (may include idle before the stream). No CPU report when no valid interval is observed; blocked writes may skip intervals. These are not instantaneous scheduler utilisation measurements.
+
+Capture-only JSON is emitted as bounded synchronous HTTP chunks after camera release rather than a 1600-byte stack response. JSON fields, auth, timing, duration limits and single-camera ownership are retained. Transport now uses chunked HTTP; standard HTTP clients reconstruct the JSON. Retain the 8 KiB stack for first hardware tests, then independently validate 6 KiB including extended capture, legacy capture, network benchmark, errors and streaming. No claimed stack savings until measured.
+
+No changes to adaptive policy, frame payload, LED, NVS, or camera driver geometry. Exact successful allocation-site tracing and per-region allocator inspection remain follow-up work; capability-level snapshots are not an allocation trace.
