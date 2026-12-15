@@ -30,6 +30,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/test_capture_duration.c -o /tmp/fastcam-capture-duration-test
           /tmp/fastcam-capture-duration-test
           python -m py_compile tools/capture_only.py
+          python tests/test_capture_only.py
           python tests/test_quality_report.py
           python tests/test_latency_report.py
           python tests/test_profiles.py
@@ -127,6 +128,7 @@ jobs:
           grep -qx 'CONFIG_FC_ADAPTIVE_MAX_QUALITY=25' sdkconfig
           python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
           idf.py build
+          cp managed_components/espressif__esp32-camera/driver/cam_hal.c /tmp/fastcam-cam-hal-before.c
           python tools/camera_diagnostics.py --contention
           python tools/camera_diagnostics.py --contention --check
           python tools/camera_diagnostics.py --check
@@ -135,6 +137,7 @@ jobs:
           idf.py build
           python tools/camera_diagnostics.py --no-contention
           python tools/camera_diagnostics.py --no-contention --check
+          cmp /tmp/fastcam-cam-hal-before.c managed_components/espressif__esp32-camera/driver/cam_hal.c
           python tools/jpeg_buffer.py --percent 200 --check
           idf.py build
           python tools/apply_profile.py cam-adaptive-diag

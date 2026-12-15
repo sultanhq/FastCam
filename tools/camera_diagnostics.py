@@ -139,7 +139,10 @@ void fastcam_driver_contention(uint32_t *out)
     if (xQueueSendFromISR(cam->event_queue, &queued, HPTaskAwoken) != pdTRUE) {""", 1),
     ("xQueueCreate(queue_size, sizeof(cam_event_t))",
      "xQueueCreate(queue_size, sizeof(fc_timed_event_t))", 1),
-    ("static void cam_task(void *arg)", """static size_t fc_timed_copy(cam_obj_t *cam, uint8_t *out, const uint8_t *in,
+    ("static void cam_task(void *arg)", """#if !CONFIG_IDF_TARGET_ESP32
+#error "FastCam contention instrumentation requires original ESP32"
+#endif
+static inline size_t fc_timed_copy(cam_obj_t *cam, uint8_t *out, const uint8_t *in,
                             size_t len, bool sampled, bool final)
 {
     if (!sampled) return ll_cam_memcpy(cam, out, in, len);
@@ -261,7 +264,10 @@ def main():
     contention.add_argument("--contention", dest="contention", action="store_true", default=None)
     contention.add_argument("--no-contention", dest="contention", action="store_false")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
+    contention.set_defaults(contention=None)
     a = p.parse_args()
+    if a.undo and a.contention is not None:
+        p.error("--undo removes all diagnostics; do not combine it with a contention option")
     source = a.driver.read_bytes().decode()
     stock = jpeg_transform(strip_diagnostics(source), undo=True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:

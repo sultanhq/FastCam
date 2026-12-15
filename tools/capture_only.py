@@ -18,9 +18,12 @@ def run(host, token, seconds, quality, xclk, fps, path):
     requested = dict(zip(FIELDS, (4, quality, xclk, fps)))
     row = {"kind": "capture_only", "requested": requested, "requested_seconds": seconds,
            "initial": initial, "errors": []}
+    restore = False
     try:
         if initial.get("firmware") != "0.8.21.1":
             raise RuntimeError("Expected v0.8.21.1 firmware")
+        # A timed-out settings POST may have taken effect on the camera.
+        restore = True
         row["settings"] = request(host, "/api/settings", token, requested)
         if any(row["settings"].get(k)!=v for k,v in requested.items()):
             raise RuntimeError("Settings did not match request")
@@ -39,10 +42,13 @@ def run(host, token, seconds, quality, xclk, fps, path):
     finally:
         # Changing settings ends an active extended capture. If original and
         # requested were identical, it still expires at its bounded deadline.
-        try:
-            request(host,"/api/settings",token,original)
-        except Exception as exc:
-            row["errors"].append("Settings restoration failed: "+str(exc))
+        if restore:
+            try:
+                restored = request(host,"/api/settings",token,original)
+                if any(restored.get(k) != v for k,v in original.items()):
+                    raise RuntimeError("Settings did not match original")
+            except Exception as exc:
+                row["errors"].append("Settings restoration failed: "+str(exc))
         path.write_text(json.dumps(row,indent=2)+"\n")
         print(json.dumps({k:v for k,v in row.items() if k not in ("metrics_before","metrics_after")},indent=2))
         m=row.get("metrics_after",{})
