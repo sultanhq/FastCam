@@ -117,7 +117,115 @@ SAMPLE_REPLACEMENTS = [
 ]
 
 
+# Optional original ESP32 / IDF 5.4.2 timing instrumentation. Timestamp every
+# event immediately before enqueue; sample one in 32 dequeues and copies.
+# Queue item grows from enum to enum + uint32_t; no change to queue capacity.
+# The monotonic low 32 bits of esp_timer_get_time are safe for intervals
+# shorter than its ~71 minute wrap period. No additional ISR critical section.
+CONTENTION_MARKER = "/* FastCam optional DMA contention instrumentation. */"
+CONTENTION_REPLACEMENTS = [
+    ("static uint32_t fc_sample[4];", """static uint32_t fc_sample[4];
+/* FastCam optional DMA contention instrumentation. */
+typedef struct { cam_event_t event; uint32_t enqueued_us; } fc_timed_event_t;
+static uint32_t fc_contention[12];
+void fastcam_driver_contention(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_contention, sizeof(fc_contention));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}""", 1),
+    ("    if (xQueueSendFromISR(cam->event_queue, (void *)&cam_event, HPTaskAwoken) != pdTRUE) {",
+     """    fc_timed_event_t queued = {cam_event, (uint32_t)esp_timer_get_time()};
+    if (xQueueSendFromISR(cam->event_queue, &queued, HPTaskAwoken) != pdTRUE) {""", 1),
+    ("xQueueCreate(queue_size, sizeof(cam_event_t))",
+     "xQueueCreate(queue_size, sizeof(fc_timed_event_t))", 1),
+    ("static void cam_task(void *arg)", """#if !CONFIG_IDF_TARGET_ESP32
+#error "FastCam contention instrumentation requires original ESP32"
+#endif
+static inline size_t fc_timed_copy(cam_obj_t *cam, uint8_t *out, const uint8_t *in,
+                            size_t len, bool sampled, bool final)
+{
+    if (!sampled) return ll_cam_memcpy(cam, out, in, len);
+    int64_t start = esp_timer_get_time();
+    size_t copied = ll_cam_memcpy(cam, out, in, len);
+    uint32_t us = (uint32_t)(esp_timer_get_time() - start);
+    unsigned i = final ? 6 : 4;
+    portENTER_CRITICAL(&fc_diag_mux);
+    ++fc_contention[i];
+    if (us > fc_contention[i+1]) fc_contention[i+1] = us;
+    portEXIT_CRITICAL(&fc_diag_mux);
+    return copied;
+}
+static void cam_task(void *arg)""", 1),
+    ("    memset(fc_sample, 0, sizeof(fc_sample));",
+     "    memset(fc_sample, 0, sizeof(fc_sample));\n    memset(fc_contention, 0, sizeof(fc_contention));", 1),
+    ("""        xQueueReceive(cam_obj->event_queue, (void *)&cam_event, portMAX_DELAY);
+        if ((++fc_sample_seq & 31U) == 0) {
+            fc_sample_pending = uxQueueMessagesWaiting(cam_obj->event_queue);
+            fc_sample_start = esp_timer_get_time();
+        }""",
+     """        fc_timed_event_t queued;
+        if (xQueueReceive(cam_obj->event_queue, &queued, portMAX_DELAY) != pdTRUE) continue;
+        cam_event = queued.event;
+        if ((++fc_sample_seq & 31U) == 0) {
+            uint32_t wait_us = (uint32_t)esp_timer_get_time() - queued.enqueued_us;
+            portENTER_CRITICAL(&fc_diag_mux);
+            ++fc_contention[0];
+            if (wait_us > fc_contention[1]) fc_contention[1] = wait_us;
+            if (wait_us > 1000) ++fc_contention[2];
+            if (wait_us > 5000) ++fc_contention[3];
+            portEXIT_CRITICAL(&fc_diag_mux);
+            fc_sample_pending = uxQueueMessagesWaiting(cam_obj->event_queue);
+            fc_sample_start = esp_timer_get_time();
+        }""", 1),
+    ("""frame_buffer_event->len += ll_cam_memcpy(cam_obj,
+                            &frame_buffer_event->buf[frame_buffer_event->len],
+                            &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                            cam_obj->dma_half_buffer_size);""",
+     """frame_buffer_event->len += fc_timed_copy(cam_obj,
+                            &frame_buffer_event->buf[frame_buffer_event->len],
+                            &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                            cam_obj->dma_half_buffer_size, fc_sample_start != 0, false);""", 1),
+    ("""frame_buffer_event->len += ll_cam_memcpy(cam_obj,
+                                        &frame_buffer_event->buf[frame_buffer_event->len],
+                                        &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                                        cam_obj->dma_half_buffer_size);""",
+     """frame_buffer_event->len += fc_timed_copy(cam_obj,
+                                        &frame_buffer_event->buf[frame_buffer_event->len],
+                                        &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                                        cam_obj->dma_half_buffer_size, fc_sample_start != 0, true);""", 1),
+    ("""            if (offset_e >= 0) {
+                dma_buffer->len = offset_e + JPEG_EOI_MARKER_LEN;""",
+     """            if (offset_e >= 0) {
+                /* Only one camera consumer. Sample successful EOI trimming,
+                 * before the original length assignment; no extra scan. */
+                static unsigned fc_trim_seq;
+                if ((++fc_trim_seq & 31U) == 0) {
+                    uint32_t trim = (uint32_t)(dma_buffer->len - (size_t)offset_e - JPEG_EOI_MARKER_LEN);
+                    portENTER_CRITICAL(&fc_diag_mux);
+                    if (!fc_contention[8] || trim < fc_contention[9]) fc_contention[9] = trim;
+                    if (trim > fc_contention[10]) fc_contention[10] = trim;
+                    ++fc_contention[8];
+                    if (!trim) ++fc_contention[11];
+                    portEXIT_CRITICAL(&fc_diag_mux);
+                }
+                dma_buffer->len = offset_e + JPEG_EOI_MARKER_LEN;""", 1),
+]
+
+
+def contention_transform(source, undo=False):
+    patches = reversed(CONTENTION_REPLACEMENTS) if undo else CONTENTION_REPLACEMENTS
+    for old, new, count in patches:
+        old, new = (new, old) if undo else (old, new)
+        if source.count(old) != count:
+            raise ValueError("Unexpected contention diagnostic site; no changes made")
+        source = source.replace(old, new)
+    return source
+
+
 def strip_diagnostics(source):
+    if CONTENTION_MARKER in source:
+        source = contention_transform(source, undo=True)
     if "/* FastCam boot-lifetime driver diagnostics" not in source:
         return source
     if "uint32_t fc_sample_pending = 0;" in source:
@@ -133,7 +241,9 @@ def strip_diagnostics(source):
     return source
 
 
-def transform(source, undo=False):
+def transform(source, undo=False, contention=None):
+    if contention is None:
+        contention = CONTENTION_MARKER in source
     stock = strip_diagnostics(source)
     if undo:
         return stock
@@ -141,7 +251,7 @@ def transform(source, undo=False):
         if stock.count(old) != count:
             raise ValueError("Unexpected camera diagnostic site; no changes made")
         stock = stock.replace(old, new)
-    return stock
+    return contention_transform(stock) if contention else stock
 
 
 def main():
@@ -150,19 +260,26 @@ def main():
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--undo", action="store_true")
+    contention = p.add_mutually_exclusive_group()
+    contention.add_argument("--contention", dest="contention", action="store_true", default=None)
+    contention.add_argument("--no-contention", dest="contention", action="store_false")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
+    contention.set_defaults(contention=None)
     a = p.parse_args()
+    if a.undo and a.contention is not None:
+        p.error("--undo removes all diagnostics; do not combine it with a contention option")
     source = a.driver.read_bytes().decode()
     stock = jpeg_transform(strip_diagnostics(source), undo=True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 cam_hal.c; no changes made")
-    updated = transform(source, a.undo)
+    updated = transform(source, a.undo, a.contention)
     if a.check:
         if source != updated:
             raise SystemExit("Driver diagnostics not applied")
     elif source != updated:
         a.driver.write_bytes(updated.encode())
-    print("Driver diagnostics removed" if a.undo else "Driver diagnostics verified")
+    print("Driver diagnostics removed" if a.undo else
+          "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off"))
 
 
 if __name__ == "__main__":

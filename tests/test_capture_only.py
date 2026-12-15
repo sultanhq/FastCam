@@ -1,0 +1,80 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import capture_only
+
+INITIAL = {"firmware": "0.8.21.1", "resolution": 2, "quality": 10, "xclk": 20, "fps": 15}
+ORIGINAL = {k: INITIAL[k] for k in capture_only.FIELDS}
+REQUESTED = dict(zip(capture_only.FIELDS, (4, 14, 24, 15)))
+
+
+class CaptureOnlyTests(unittest.TestCase):
+    def run_case(self, responses, before_after=()):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "capture.json"
+            with patch.object(capture_only, "idle"), patch.object(capture_only, "request", side_effect=responses) as req, patch.object(capture_only, "metrics", side_effect=before_after), patch.object(capture_only, "counter_delta", return_value={}), contextlib.redirect_stdout(io.StringIO()):
+                ok = capture_only.run("camera", "token", 600, 14, 24, 15, path)
+                return ok, json.loads(path.read_text()), req.call_args_list
+
+    def test_success_and_restore(self):
+        # Arrange - camera accepts requested settings and completes the window.
+        responses = [INITIAL, REQUESTED, {}, {"completed": True}, {}, ORIGINAL]
+        # Act
+        ok, row, calls = self.run_case(responses, [{}, {}])
+        # Assert - dedicated server, sufficient timeout, restored settings and saved result.
+        self.assertTrue(ok)
+        self.assertEqual(row["capture"], {"completed": True})
+        self.assertEqual(calls[3].args, ("camera:81", "/api/capture-benchmark?seconds=600", "token"))
+        self.assertEqual(calls[3].kwargs["timeout"], 660)
+        self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
+        self.assertNotIn("token", json.dumps(row))
+
+    def test_request_timeout_still_restores(self):
+        # Arrange - settings may have changed despite the POST timing out.
+        responses = [INITIAL, TimeoutError("settings timed out"), ORIGINAL]
+        # Act
+        ok, row, calls = self.run_case(responses)
+        # Assert - failure saved and original settings restored.
+        self.assertFalse(ok)
+        self.assertIn("settings timed out", row["errors"])
+        self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
+
+    def test_incomplete_capture(self):
+        # Arrange - firmware reports cancellation or capture failure.
+        responses = [INITIAL, REQUESTED, {}, {"completed": False}, {}, ORIGINAL]
+        # Act
+        ok, row, calls = self.run_case(responses, [{}, {}])
+        # Assert - a partial result is retained but not marked as success.
+        self.assertFalse(ok)
+        self.assertFalse(row["capture"]["completed"])
+        self.assertIn("Capture window incomplete", row["errors"])
+        self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
+
+    def test_wrong_firmware_does_not_write(self):
+        # Arrange - legacy firmware without the extended endpoint.
+        # Act
+        ok, row, calls = self.run_case([dict(INITIAL, firmware="0.8.21")])
+        # Assert - no settings mutation.
+        self.assertFalse(ok)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Expected v0.8.21.1 firmware", row["errors"])
+
+    def test_failed_restoration_is_visible(self):
+        # Arrange - otherwise successful capture, but original settings not restored.
+        responses = [INITIAL, REQUESTED, {}, {"completed": True}, {}, REQUESTED]
+        # Act
+        ok, row, _ = self.run_case(responses, [{}, {}])
+        # Assert - failure is not hidden.
+        self.assertFalse(ok)
+        self.assertTrue(any("restoration failed" in s for s in row["errors"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,6 +17,7 @@
 #include "settings.h"
 #include "mjpeg_frame.h"
 #include "frame_pacing.h"
+#include "capture_duration.h"
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
 #include "adaptive_quality.h"
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
@@ -100,6 +101,7 @@ static atomic_uint frames=0, failures=0;
 static atomic_uint stream_capture_failures=0, stream_write_failures=0;
 extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 #ifdef CONFIG_FC_TX_DIAGNOSTICS
 static fc_latency_t frame_latency, payload_latency, raw_latency, benchmark_latency;
@@ -337,6 +339,19 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         METRIC_CHUNK("fastcam_dma_event_queue_capacity %u\nfastcam_dma_sampled_pending_peak %u\nfastcam_dma_sampled_processing_peak_us %u\nfastcam_dma_processing_samples %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3]);
     }
     
+    METRIC_CHUNK("fastcam_dma_contention_config %u\n",(unsigned)(fastcam_driver_contention!=NULL));
+    if(fastcam_driver_contention){
+        uint32_t d[12];fastcam_driver_contention(d);
+        METRIC_CHUNK("fastcam_dma_queue_wait_samples %u\nfastcam_dma_queue_wait_peak_us %u\n"
+            "fastcam_dma_queue_wait_over_1ms %u\nfastcam_dma_queue_wait_over_5ms %u\n"
+            "fastcam_dma_copy_samples %u\nfastcam_dma_copy_peak_us %u\n"
+            "fastcam_dma_final_copy_samples %u\nfastcam_dma_final_copy_peak_us %u\n"
+            "fastcam_jpeg_trim_samples %u\nfastcam_jpeg_trim_min_bytes %u\n"
+            "fastcam_jpeg_trim_max_bytes %u\nfastcam_jpeg_trim_zero_samples %u\n",
+            (unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],
+            (unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],
+            (unsigned)d[8],(unsigned)d[9],(unsigned)d[10],(unsigned)d[11]);
+    }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
     
@@ -458,18 +473,25 @@ static esp_err_t snapshot(httpd_req_t *r){
 }
 // Capture-only benchmark: no video transport, no JPEG parsing, no payload transmission.
 // Run with all video clients disconnected, under the same scene and settings.
-static esp_err_t capture_benchmark(httpd_req_t *r){
-    char auth[128];size_t len=strlen(CONFIG_FC_LED_TOKEN);
-    if(!len||len>=sizeof auth||httpd_req_get_hdr_value_str(r,"X-FastCam-Token",auth,sizeof auth)!=ESP_OK||strcmp(auth,CONFIG_FC_LED_TOKEN)){
-        httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned seconds){
     esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
-    unsigned count=0,failed=0;size_t bytes=0;
+    unsigned count=0,failed=0;uint64_t bytes=0;
+    unsigned heap_min=0,heap_samples=0;
+    int64_t next_heap_sample=0;
+    uint32_t driver_start[9]={0},driver_end[9]={0};
+    if(extended && fastcam_driver_stats)fastcam_driver_stats(driver_start);
     unsigned width=0,height=0;size_t max_jpeg=0;
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     fc_frame_timing_t timing={0};
 #endif
     int64_t start=esp_timer_get_time();
-    while(count<60 && esp_timer_get_time()-start<5000000){
+    while((extended || count<60) && esp_timer_get_time()-start<(int64_t)seconds*1000000 &&
+            (!extended || atomic_load(&settings_generation)==active_generation)){
+        if(extended && esp_timer_get_time()>=next_heap_sample){
+            unsigned free_now=(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+            if(!heap_samples || free_now<heap_min)heap_min=free_now;
+            heap_samples++;next_heap_sample=esp_timer_get_time()+1000000;
+        }
         camera_fb_t *fb=esp_camera_fb_get();
         if(!fb){failed++;break;}
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
@@ -480,6 +502,9 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
         bytes+=fb->len;count++;esp_camera_fb_return(fb);
     }
     int64_t elapsed=esp_timer_get_time()-start;
+    bool completed=extended && !failed && elapsed>=(int64_t)seconds*1000000 &&
+        atomic_load(&settings_generation)==active_generation;
+    if(extended && fastcam_driver_stats)fastcam_driver_stats(driver_end);
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     // Read only after the timed interval, while the benchmark owns the camera.
     sensor_t *sensor=esp_camera_sensor_get();
@@ -494,9 +519,9 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
     int values[sizeof regs/sizeof regs[0]];
     for(unsigned i=0;i<sizeof regs/sizeof regs[0];i++)
         values[i]=sensor?sensor->get_reg(sensor,regs[i].address,0xff):-1;
-    char out[1200];
+    char out[1600];
 #else
-    char out[256];
+    char out[768];
 #endif
     unsigned actual_xclk=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
@@ -505,6 +530,16 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
     fc_release();
     int n=snprintf(out,sizeof out,"{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u,\"max_jpeg_bytes\":%u,\"width\":%u,\"height\":%u,\"xclk_configured_hz\":%u,\"cpu_mhz\":%d",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0,(unsigned)max_jpeg,width,height,actual_xclk,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     if(n<0||(size_t)n>=sizeof out)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
+    if(extended){
+        size_t used=(size_t)n;
+        int extra=snprintf(out+used,sizeof out-used,",\"requested_seconds\":%u,\"completed\":%s,\"heap_samples\":%u,\"heap_min_bytes\":%u,\"driver_counters_available\":%s,\"driver_eof\":%u,\"driver_vsync\":%u,\"driver_fb\":%u,\"driver_soi\":%u,\"driver_eoi\":%u,\"driver_timeouts\":%u",
+            seconds,completed?"true":"false",heap_samples,heap_min,fastcam_driver_stats?"true":"false",
+            (unsigned)(driver_end[0]-driver_start[0]),(unsigned)(driver_end[1]-driver_start[1]),
+            (unsigned)(driver_end[2]-driver_start[2]),(unsigned)(driver_end[3]-driver_start[3]),
+            (unsigned)(driver_end[4]-driver_start[4]),(unsigned)(driver_end[5]-driver_start[5]));
+        if(extra<0||(size_t)extra>=sizeof out-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
+        n+=extra;
+    }
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     size_t used=(size_t)n;
     n=snprintf(out+used,sizeof out-used,",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",(int)measured.xclk,(int)measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
@@ -523,6 +558,17 @@ static esp_err_t capture_benchmark(httpd_req_t *r){
 #endif
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_sendstr(r,out);
 }
+static esp_err_t capture_benchmark(httpd_req_t *r){
+    if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+    return capture_benchmark_run(r,false,5);
+}
+static esp_err_t capture_extended(httpd_req_t *r){
+    if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
+    char query[24];unsigned seconds=0;
+    if(httpd_req_get_url_query_str(r,query,sizeof query)!=ESP_OK || !fc_capture_duration(query,&seconds))
+        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Expected seconds=10..600");
+    return capture_benchmark_run(r,true,seconds);
+}
 extern const char settings_html_start[] asm("_binary_settings_html_start");
 static esp_err_t home(httpd_req_t *r){
     httpd_resp_set_type(r,"text/html; charset=utf-8");
@@ -532,7 +578,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.1\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1131,6 +1177,6 @@ void app_main(void){ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(all
     httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=CONFIG_FC_VIDEO_STACK_BYTES;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
-    ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
+    ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/capture-benchmark";stream.handler=capture_extended;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",CONFIG_FC_TELEMETRY_STACK_BYTES,NULL,2,NULL)==pdPASS);
 }

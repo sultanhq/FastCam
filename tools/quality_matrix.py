@@ -102,7 +102,7 @@ def memory_flags(row):
     return flags
 
 
-def request(host, path, token=None, settings=None):
+def request(host, path, token=None, settings=None, timeout=30):
     headers = {} if token is None else {"X-FastCam-Token": token}
     data = None
     if settings is not None:
@@ -110,7 +110,7 @@ def request(host, path, token=None, settings=None):
         headers["Content-Type"] = "text/plain"
     req = urllib.request.Request("http://" + host + path, data=data, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         # Keep useful firmware error text, not tokens or request headers.
