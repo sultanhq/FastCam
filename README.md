@@ -1,4 +1,4 @@
-# FastCam v0.8.21 — native MJPEG
+# FastCam v0.8.21.1 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -183,3 +183,29 @@ If driver statistics are available, successful updates open a non-overlapping co
 Capture-only benchmark already records raw OV2640 AEC/REG04/REG45/GAIN/YAVG after the timed interval with timing diagnostics enabled. The compact report surfaces those raw register values (not calibrated exposure time or gain; not measurements from the streaming session). Actual live exposure/gain telemetry remains deferred.
 
 `python3 tools/quality_report.py benchmark-results/<run>` prints a compact per-case report from existing or new saved results without talking to the camera. It includes actual sent JPEG mean in KiB, quality adjustments, histogram percentile intervals and commanded occupancy where available, memory, stack, pacing, latency and raw capture register snapshots. Missing/stale data is not treated as zero. The matrix summary's legacy sent size column is explicitly decimal kB; repeated baseline directories are compared against the median of completed matching windows, with count and range. Different scenes and durations still confound direct comparison.
+
+### v0.8.21.1: extended capture-only contention investigation
+
+The legacy 60-frame capture API is unchanged. The authenticated video-server endpoint
+`GET http://CAMERA:81/api/capture-benchmark?seconds=600` runs fixed-quality unpaced capture
+for 10–600 seconds without JPEG payload transmission or adaptive sensor updates.
+It claims the same camera owner as MJPEG and occupies the video server until completion;
+control/metrics remain available. A changed settings generation stops the capture at the next
+frame boundary. Client disconnect alone is not cancellation; the bounded request can continue
+until its deadline (plus any in-flight camera timeout). Keep Frigate and other viewers disabled.
+The output reports timed-window driver deltas when supported, actual duration, completion,
+mean/peak JPEG bytes (64-bit accumulation), sampled free internal heap, and existing raw
+capture-only sensor register snapshots. Host before/after metrics also include initialization and
+teardown; do not confuse these with the timed-window deltas. No frames are stored.
+
+```sh
+FASTCAM_TOKEN=... python3 tools/capture_only.py CAMERA --seconds 600 --quality 14
+```
+
+Use the same darkness and fixed sensor settings for a matched streaming comparison;
+Q14 is a useful reference, not proof of equal payload distributions. Adaptive streaming
+and fixed-quality capture differ in policy, pacing and framebuffer retention. An interrupted
+or timed-out client may leave a bounded capture running; changing settings can terminate
+it, and the script attempts to restore original settings. Keep the original benchmark
+configuration for comparisons. The additional DMA timing patch described below is opt-in;
+measure its overhead separately.

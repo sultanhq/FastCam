@@ -27,6 +27,9 @@ jobs:
           /tmp/fastcam-adaptive-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_diagnostics.c -o /tmp/fastcam-adaptive-diag-test
           /tmp/fastcam-adaptive-diag-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_capture_duration.c -o /tmp/fastcam-capture-duration-test
+          /tmp/fastcam-capture-duration-test
+          python -m py_compile tools/capture_only.py
           python tests/test_quality_report.py
           python tests/test_latency_report.py
           python tests/test_profiles.py
