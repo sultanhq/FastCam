@@ -127,6 +127,16 @@ jobs:
           grep -qx 'CONFIG_FC_ADAPTIVE_MAX_QUALITY=25' sdkconfig
           python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
           idf.py build
+          python tools/camera_diagnostics.py --contention
+          python tools/camera_diagnostics.py --contention --check
+          python tools/camera_diagnostics.py --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          idf.py build
+          python tools/camera_diagnostics.py --no-contention
+          python tools/camera_diagnostics.py --no-contention --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          idf.py build
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure
           grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig

@@ -209,3 +209,32 @@ or timed-out client may leave a bounded capture running; changing settings can t
 it, and the script attempts to restore original settings. Keep the original benchmark
 configuration for comparisons. The additional DMA timing patch described below is opt-in;
 measure its overhead separately.
+
+#### Optional DMA queue, copy and tail diagnostics
+
+After the normal JPEG and camera driver patches, apply
+`python3 tools/camera_diagnostics.py --contention` and rebuild/flash.
+`--no-contention` restores the ordinary diagnostics; the default invocation
+preserves the selected contention mode and `--check` validates the selected
+patch. The exact pinned upstream blob is checked before any edits.
+CI compiles both states and checks compatibility with JPEG capacity and DMA56.
+
+For original ESP32/IDF 5.4.2 only, this experimental patch extends each event
+queue item by a 32-bit microsecond enqueue timestamp (not its event capacity).
+Every enqueue pays a timestamp cost; one in 32 dequeued events samples
+enqueue-to-dequeue latency including queue send/scheduling time. Peak and
+threshold counts are sampled, not exact maxima; elapsed copy times include
+preemption. Full and final DMA copy peaks have separate sample counts. One in
+32 successful JPEG EOI trims samples the existing padding removed from the
+original length, not an independent integrity check. No JPEG bytes are changed.
+Driver session counters reset with camera initialization and may include
+warmup/teardown; use the timed capture driver error deltas for error-rate
+comparison. There are no extra framebuffers or per-frame logs, but ISR timer,
+queue memory and diagnostic lock overhead require an A/B hardware test.
+The capture endpoint remains useful with contention diagnostics disabled.
+
+Actual JPEG entropy integrity, exact scheduling-vs-PSRAM attribution, and
+allocation site tracing are follow-up investigations. The existing boot
+watermark and new capture-local sampled heap do not identify allocation sites.
+CPU affinity experiments use the existing `net-video-core0` and
+`net-video-core1` profiles, independently of these diagnostics.

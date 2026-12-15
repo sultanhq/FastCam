@@ -56,6 +56,13 @@ def format_case(row, name):
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
              ("pending DMA","dma_sampled_pending_peak"),("overruns","pace_overruns"),
              ("writes >100ms","frame_writes_over_100ms"),("peak write us","frame_write_peak_us"),("RSSI","wifi_rssi_dbm"))))
+        if m.get("fastcam_dma_contention_config")==1:
+            lines.append(line("DMA queue wait",(("samples","dma_queue_wait_samples"),
+                ("peak us","dma_queue_wait_peak_us"),(">1ms","dma_queue_wait_over_1ms"),(">5ms","dma_queue_wait_over_5ms"))))
+            lines.append(line("DMA copy",(("samples","dma_copy_samples"),("peak us","dma_copy_peak_us"),
+                ("final samples","dma_final_copy_samples"),("final peak us","dma_final_copy_peak_us"))))
+            lines.append(line("JPEG trim",(("samples","jpeg_trim_samples"),("min bytes","jpeg_trim_min_bytes"),
+                ("max bytes","jpeg_trim_max_bytes"),("zero samples","jpeg_trim_zero_samples"))))
         try:
             tx = histogram(m,"tx_frame")
         except (ValueError, TypeError):
