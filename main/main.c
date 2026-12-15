@@ -137,6 +137,13 @@ static atomic_bool video_stack_sampled=false;
 static atomic_uint stream_heap_samples=0, stream_heap_min=0, stream_dma_largest_min=0;
 static atomic_uint stream_heap_start=0, stream_heap_after_init=0;
 static atomic_uint stream_heap_before_release=0, stream_heap_after_release=0;
+// Session samples are written by the video task; lifetime region floors stay intact.
+static atomic_uint stream_fine_samples=0, stream_fine_min=0;
+static atomic_uint stream_heap_handler_exit=0, stream_heap_floor_after_init=0;
+static atomic_uint stream_heap_floor_before_release=0, stream_heap_floor_handler_exit=0;
+static atomic_uint stream_dma_floor_after_init=0, stream_dma_floor_handler_exit=0;
+static atomic_uint stream_allocated_after_init=0, stream_allocated_before_release=0;
+static atomic_uint stream_blocks_after_init=0, stream_blocks_before_release=0;
 static atomic_uint alloc_failures=0, alloc_failure_max_bytes=0, alloc_failure_caps_or=0;
 // Allocation hooks may run under allocator locks. No allocation, logging or heap queries.
 static void allocation_failed(size_t bytes,uint32_t caps,const char *function_name){
@@ -153,6 +160,24 @@ static void sample_video_stack(void){
 }
 static unsigned internal_free(void){
     return (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+}
+static unsigned internal_floor(void){
+    return (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+}
+static unsigned dma_floor(void){
+    return (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA);
+}
+static void sample_fine_heap(void){
+    unsigned free_bytes=internal_free();
+    unsigned count=atomic_load(&stream_fine_samples);
+    if(!count || free_bytes<atomic_load(&stream_fine_min))atomic_store(&stream_fine_min,free_bytes);
+    atomic_fetch_add(&stream_fine_samples,1);
+}
+static void sample_heap_allocated(atomic_uint *bytes,atomic_uint *blocks){
+    multi_heap_info_t info;
+    heap_caps_get_info(&info,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    atomic_store(bytes,(unsigned)info.total_allocated_bytes);
+    atomic_store(blocks,(unsigned)info.allocated_blocks);
 }
 static void sample_stream_heap(void){
     unsigned free_bytes=internal_free();
@@ -181,6 +206,23 @@ static atomic_uint bytes_kib=0;
 static size_t byte_remainder=0;
 static atomic_uint stream_mfps=0, stream_bps=0, cpu0=0, cpu1=0;
 static atomic_bool cpu_valid=false;
+// One atomic publication contains sequence, validity, and both core readings.
+static atomic_uint cpu_sample_pair=0;
+static atomic_uint stream_cpu_samples=0, stream_cpu0_sum=0, stream_cpu1_sum=0;
+static atomic_uint stream_cpu0_peak=0, stream_cpu1_peak=0;
+static void sample_stream_cpu(unsigned *seen,bool *skip){
+    unsigned pair=atomic_load(&cpu_sample_pair);
+    unsigned seq=pair>>17;
+    if(seq==*seen)return;
+    *seen=seq;
+    if(*skip){*skip=false;return;} // first interval can include pre-stream idle
+    if(!(pair&0x10000u))return;
+    unsigned a=pair&0xffu,b=(pair>>8)&0xffu;
+    atomic_fetch_add(&stream_cpu0_sum,a);atomic_fetch_add(&stream_cpu1_sum,b);
+    if(a>atomic_load(&stream_cpu0_peak))atomic_store(&stream_cpu0_peak,a);
+    if(b>atomic_load(&stream_cpu1_peak))atomic_store(&stream_cpu1_peak,b);
+    atomic_fetch_add(&stream_cpu_samples,1);
+}
 static atomic_int temperature_tenths=0;
 static atomic_bool temperature_valid=false;
 extern uint8_t temprature_sens_read(void);
@@ -219,6 +261,8 @@ static void telemetry_task(void *arg){
             previous[core]=value;
         }
         have_previous=true;atomic_store(&cpu_valid,valid);
+        unsigned seq=(atomic_load(&cpu_sample_pair)>>17)+1u;
+        atomic_store(&cpu_sample_pair,(seq<<17)|(valid?0x10000u:0u)|atomic_load(&cpu0)|(atomic_load(&cpu1)<<8));
 #endif
     }
 }
@@ -409,6 +453,21 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
 #else
     METRIC_CHUNK("fastcam_adaptive_diagnostics_config 0\n");
 #endif
+    METRIC_CHUNK("fastcam_stream_fine_heap_samples %u\nfastcam_stream_fine_heap_min_bytes %u\n"
+        "fastcam_stream_heap_handler_exit_bytes %u\nfastcam_stream_heap_floor_after_init_bytes %u\n"
+        "fastcam_stream_heap_floor_before_release_bytes %u\nfastcam_stream_heap_floor_handler_exit_bytes %u\n"
+        "fastcam_stream_dma_floor_after_init_bytes %u\nfastcam_stream_dma_floor_handler_exit_bytes %u\n",
+        atomic_load(&stream_fine_samples),atomic_load(&stream_fine_min),atomic_load(&stream_heap_handler_exit),
+        atomic_load(&stream_heap_floor_after_init),atomic_load(&stream_heap_floor_before_release),atomic_load(&stream_heap_floor_handler_exit),
+        atomic_load(&stream_dma_floor_after_init),atomic_load(&stream_dma_floor_handler_exit));
+    METRIC_CHUNK("fastcam_stream_allocated_after_init_bytes %u\nfastcam_stream_allocated_before_release_bytes %u\n"
+        "fastcam_stream_allocated_blocks_after_init %u\nfastcam_stream_allocated_blocks_before_release %u\n"
+        "fastcam_stream_cpu_samples %u\nfastcam_stream_cpu0_sum_percent %u\nfastcam_stream_cpu1_sum_percent %u\n"
+        "fastcam_stream_cpu0_peak_percent %u\nfastcam_stream_cpu1_peak_percent %u\n",
+        atomic_load(&stream_allocated_after_init),atomic_load(&stream_allocated_before_release),
+        atomic_load(&stream_blocks_after_init),atomic_load(&stream_blocks_before_release),
+        atomic_load(&stream_cpu_samples),atomic_load(&stream_cpu0_sum),atomic_load(&stream_cpu1_sum),
+        atomic_load(&stream_cpu0_peak),atomic_load(&stream_cpu1_peak));
     METRIC_CHUNK("fastcam_alloc_failures_total %u\nfastcam_alloc_failure_max_bytes %u\nfastcam_alloc_failure_caps_or %u\n"
         "fastcam_stream_heap_before_release_bytes %u\nfastcam_stream_heap_after_release_bytes %u\n",
         atomic_load(&alloc_failures),atomic_load(&alloc_failure_max_bytes),atomic_load(&alloc_failure_caps_or),
@@ -519,44 +578,39 @@ static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned sec
     int values[sizeof regs/sizeof regs[0]];
     for(unsigned i=0;i<sizeof regs/sizeof regs[0];i++)
         values[i]=sensor?sensor->get_reg(sensor,regs[i].address,0xff):-1;
-    char out[1600];
-#else
-    char out[768];
 #endif
+    char out[512];
     unsigned actual_xclk=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     const fc_settings_t measured=active;
 #endif
     fc_release();
-    int n=snprintf(out,sizeof out,"{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u,\"max_jpeg_bytes\":%u,\"width\":%u,\"height\":%u,\"xclk_configured_hz\":%u,\"cpu_mhz\":%d",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0,(unsigned)max_jpeg,width,height,actual_xclk,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
-    if(n<0||(size_t)n>=sizeof out)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
+    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
+    esp_err_t e=ESP_OK;int n;
+#define CAPTURE_CHUNK(...) do { \
+    n=snprintf(out,sizeof out,__VA_ARGS__); \
+    if(n<0||(size_t)n>=sizeof out)return ESP_FAIL; \
+    e=httpd_resp_send_chunk(r,out,(size_t)n);if(e!=ESP_OK)return e; \
+} while(0)
+    CAPTURE_CHUNK("{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u,\"max_jpeg_bytes\":%u,\"width\":%u,\"height\":%u,\"xclk_configured_hz\":%u,\"cpu_mhz\":%d",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0,(unsigned)max_jpeg,width,height,actual_xclk,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     if(extended){
-        size_t used=(size_t)n;
-        int extra=snprintf(out+used,sizeof out-used,",\"requested_seconds\":%u,\"completed\":%s,\"heap_samples\":%u,\"heap_min_bytes\":%u,\"driver_counters_available\":%s,\"driver_eof\":%u,\"driver_vsync\":%u,\"driver_fb\":%u,\"driver_soi\":%u,\"driver_eoi\":%u,\"driver_timeouts\":%u",
+        CAPTURE_CHUNK(",\"requested_seconds\":%u,\"completed\":%s,\"heap_samples\":%u,\"heap_min_bytes\":%u,\"driver_counters_available\":%s,\"driver_eof\":%u,\"driver_vsync\":%u,\"driver_fb\":%u,\"driver_soi\":%u,\"driver_eoi\":%u,\"driver_timeouts\":%u",
             seconds,completed?"true":"false",heap_samples,heap_min,fastcam_driver_stats?"true":"false",
             (unsigned)(driver_end[0]-driver_start[0]),(unsigned)(driver_end[1]-driver_start[1]),
             (unsigned)(driver_end[2]-driver_start[2]),(unsigned)(driver_end[3]-driver_start[3]),
             (unsigned)(driver_end[4]-driver_start[4]),(unsigned)(driver_end[5]-driver_start[5]));
-        if(extra<0||(size_t)extra>=sizeof out-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
-        n+=extra;
     }
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
-    size_t used=(size_t)n;
-    n=snprintf(out+used,sizeof out-used,",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",(int)measured.xclk,(int)measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
-    if(n<0||(size_t)n>=sizeof out-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
-    used+=(size_t)n;
+    CAPTURE_CHUNK(",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",(int)measured.xclk,(int)measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
     for(unsigned i=0;i<sizeof regs/sizeof regs[0];i++){
-        n=snprintf(out+used,sizeof out-used,"%s\"%s\":%d",i?",":"",regs[i].name,values[i]);
-        if(n<0||(size_t)n>=sizeof out-used)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
-        used+=(size_t)n;
+        CAPTURE_CHUNK("%s\"%s\":%d",i?",":"",regs[i].name,values[i]);
     }
-    if(sizeof out-used<4)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
-    memcpy(out+used,"}}\n",4);
+    CAPTURE_CHUNK("}}\n");
 #else
-    if(sizeof out-(size_t)n<3)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Benchmark output overflow");
-    memcpy(out+n,"}\n",3);
+    CAPTURE_CHUNK("}\n");
 #endif
-    httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");return httpd_resp_sendstr(r,out);
+#undef CAPTURE_CHUNK
+    return httpd_resp_send_chunk(r,NULL,0);
 }
 static esp_err_t capture_benchmark(httpd_req_t *r){
     if(!authorized(r)){httpd_resp_set_status(r,"403 Forbidden");return httpd_resp_sendstr(r,"Invalid token");}
@@ -578,7 +632,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.1\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.2\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -756,8 +810,9 @@ static esp_err_t network_info(httpd_req_t *r){
         else if(ps==WIFI_PS_MIN_MODEM)mode="min_modem";
         else if(ps==WIFI_PS_MAX_MODEM)mode="max_modem";
     }
-    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\"}",
-        CONFIG_LWIP_TCP_TMR_INTERVAL,CONFIG_LWIP_TCP_RTO_TIME,mode);
+    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\",\"tcpip_task_core_config\":%d,\"tcpip_task_priority\":%d}",
+        CONFIG_LWIP_TCP_TMR_INTERVAL,CONFIG_LWIP_TCP_RTO_TIME,mode,
+        (CONFIG_LWIP_TCPIP_TASK_AFFINITY==0?0:CONFIG_LWIP_TCPIP_TASK_AFFINITY==1?1:-1),CONFIG_LWIP_TCPIP_TASK_PRIO);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     e=httpd_resp_send_chunk(r,out,(size_t)n);
     return e==ESP_OK?httpd_resp_send_chunk(r,NULL,0):e;
@@ -875,11 +930,21 @@ static esp_err_t mjpeg(httpd_req_t *r){
     reset_tx_diagnostics();
 #endif
     atomic_store(&stream_heap_samples,0);
+    atomic_store(&stream_fine_samples,0);atomic_store(&stream_fine_min,0);
+    atomic_store(&stream_heap_handler_exit,0);atomic_store(&stream_heap_floor_handler_exit,0);
+    atomic_store(&stream_dma_floor_handler_exit,0);atomic_store(&stream_heap_floor_before_release,0);
+    atomic_store(&stream_allocated_before_release,0);atomic_store(&stream_blocks_before_release,0);
+    atomic_store(&stream_heap_floor_after_init,internal_floor());
+    atomic_store(&stream_dma_floor_after_init,dma_floor());
+    sample_heap_allocated(&stream_allocated_after_init,&stream_blocks_after_init);
+    atomic_store(&stream_cpu_samples,0);atomic_store(&stream_cpu0_sum,0);atomic_store(&stream_cpu1_sum,0);
+    atomic_store(&stream_cpu0_peak,0);atomic_store(&stream_cpu1_peak,0);
+    unsigned cpu_seen=atomic_load(&cpu_sample_pair)>>17;bool cpu_skip=true;
     atomic_store(&stream_heap_start,before_init);
     atomic_store(&stream_heap_after_init,internal_free());
     atomic_store(&stream_heap_before_release,0);
     atomic_store(&stream_heap_after_release,0);
-    sample_stream_heap();
+    sample_stream_heap();sample_fine_heap();
     configure_video_socket(r);
     atomic_store(&streaming,true);
 #ifdef CONFIG_FC_DIRECT_MJPEG
@@ -898,7 +963,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
         httpd_resp_set_hdr(r,"Cache-Control","no-store");
         httpd_resp_set_hdr(r,"Connection","close");
     }
-    sample_stream_heap();
+    sample_stream_heap();sample_fine_heap();
     int64_t next_heap_sample=esp_timer_get_time()+1000000;
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
     // Initially limit adaptation to UXGA, where payload pressure was measured.
@@ -922,6 +987,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #endif
     while(e==ESP_OK && atomic_load(&settings_generation)==active_generation){
         int64_t start=esp_timer_get_time();
+        sample_fine_heap();sample_stream_cpu(&cpu_seen,&cpu_skip);
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
         adaptive_transition_finish((uint64_t)start,false);
 #endif
@@ -997,6 +1063,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
             phase_avg(&trailer_avg,(uint32_t)(finished-trailer_start),count);
             phase_avg(&return_avg,return_us,count);
         }
+        sample_fine_heap();
         if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
         if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);
@@ -1050,7 +1117,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #endif
     atomic_store(&adaptive_active,false);
 #endif
-    sample_stream_heap(); // camera and any staging allocation are still live
+    sample_stream_heap();sample_fine_heap(); // camera and staging are still live
+    atomic_store(&stream_heap_floor_before_release,internal_floor());
+    sample_heap_allocated(&stream_allocated_before_release,&stream_blocks_before_release);
     atomic_store(&stream_heap_before_release,internal_free());
     stage_drop(&stage);
     atomic_store(&streaming,false);fc_release();
@@ -1064,6 +1133,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
         e=video_write(r,direct,"--fastcam--\r\n",sizeof "--fastcam--\r\n"-1);
         if(e==ESP_OK && !direct)e=httpd_resp_send_chunk(r,NULL,0);
     }
+    atomic_store(&stream_heap_handler_exit,internal_free());
+    atomic_store(&stream_heap_floor_handler_exit,internal_floor());
+    atomic_store(&stream_dma_floor_handler_exit,dma_floor());
     sample_video_stack();
     // Return an error to HTTPD after ending the multipart response to close
     // the session even if the peer ignores Connection: close.

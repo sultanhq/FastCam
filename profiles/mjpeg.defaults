@@ -56,3 +56,8 @@ CONFIG_CAMERA_CORE0=y
 # Stock lwIP code placement; reset experimental IRAM overlays.
 # CONFIG_LWIP_IRAM_OPTIMIZATION is not set
 # CONFIG_LWIP_EXTRA_IRAM_OPTIMIZATION is not set
+
+# Independent TCP/IP task affinity; preserve priority and other profiles.
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY=y
+# CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0 is not set
+# CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1 is not set

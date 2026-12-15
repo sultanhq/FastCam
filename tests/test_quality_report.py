@@ -36,4 +36,22 @@ class ReportTest(unittest.TestCase):
         self.assertIn("EOF=3",format_case(row,"test"))
         self.assertIn("SOI=-",format_case(row,"test"))
 
+    def test_session_memory_and_cpu(self):
+        # Arrange - completed session, independent sampled and lifetime minima.
+        row={"stream":{"counter_delta":{"fastcam_frames_total":10},"metrics_after":{
+            "fastcam_stream_active":0,"fastcam_stream_fine_heap_samples":12,
+            "fastcam_stream_fine_heap_min_bytes":50000,"fastcam_stream_heap_floor_handler_exit_bytes":2000,
+            "fastcam_stream_cpu_samples":2,"fastcam_stream_cpu0_sum_percent":130,
+            "fastcam_stream_cpu1_sum_percent":110,"fastcam_stream_cpu0_peak_percent":70}},
+            "network_after":{"tcpip_task_core_config":1,"tcpip_task_priority":18}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - no confusion between sampled and historical floors.
+        self.assertIn("sampled min=50000",report)
+        self.assertIn("handler exit=2000",report)
+        self.assertIn("mean CPU0=65.0% CPU1=55.0%",report)
+        self.assertIn("TCP/IP affinity: 1",report)
+        row["stream"]["metrics_after"]["fastcam_stream_cpu_samples"]=0
+        self.assertNotIn("mean CPU0",format_case(row,"test"))
+
 if __name__=="__main__":unittest.main()

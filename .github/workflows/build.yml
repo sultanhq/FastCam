@@ -122,6 +122,16 @@ jobs:
           idf.py reconfigure
           grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
           grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+          for choice in core0 core1 unpinned; do
+            python tools/apply_profile.py net-tcpip-$choice
+            idf.py reconfigure
+            case "$choice" in
+              core0) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y' sdkconfig ;;
+              core1) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig ;;
+              unpinned) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY=y' sdkconfig ;;
+            esac
+            idf.py build
+          done
           python tools/apply_profile.py net-timer50 cam-adaptive
           idf.py reconfigure
           grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
