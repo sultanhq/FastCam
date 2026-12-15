@@ -1,0 +1,2 @@
+# Independent TCP/IP task priority; use after net-preferred, preserve affinity.
+CONFIG_LWIP_TCPIP_TASK_PRIO=16
