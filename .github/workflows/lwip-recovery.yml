@@ -1,0 +1,35 @@
+name: lwIP recovery trace build
+on:
+  push:
+    paths:
+      - 'tools/lwip_recovery.py'
+      - 'tests/test_lwip_recovery.py'
+      - '.github/workflows/lwip-recovery.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  trace-build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact SDK source and patch round trip
+        run: |
+          python tests/test_lwip_recovery.py
+          python tools/lwip_recovery.py check-stock
+          python tools/lwip_recovery.py trace
+          python tools/lwip_recovery.py check-trace
+          python tools/lwip_recovery.py stock
+          python tools/lwip_recovery.py check-stock
+      - name: Build opt-in trace
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults' set-target esp32
+          python tools/jpeg_buffer.py --percent 200
+          python tools/camera_diagnostics.py --no-contention
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8
+          python tools/lwip_recovery.py trace
+          idf.py build
+          python tools/lwip_recovery.py stock
+          python tools/lwip_recovery.py check-stock
