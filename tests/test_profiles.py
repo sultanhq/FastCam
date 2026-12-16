@@ -283,6 +283,20 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32",legacy)
         self.assertEqual(settings(merge(legacy,[profile("net-txbuf16")])),original)
 
+    def test_stall_diagnostics_independent_and_reversible(self):
+        # Arrange - reference profile and private credentials.
+        def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()
+        from apply_profile import key
+        def settings(config):return {key(line):line for line in config.splitlines() if key(line)}
+        reference=merge('CONFIG_FC_SSID="private"\n',[profile("mjpeg"),profile("net-preferred")])
+        original=settings(reference)
+        # Act
+        trial=merge(reference,[profile("net-stall")])
+        # Assert - only diagnostic setting changed and rollback is exact.
+        self.assertEqual(settings(trial),dict(original,CONFIG_FC_STALL_DIAGNOSTICS="CONFIG_FC_STALL_DIAGNOSTICS=y"))
+        for name in ("net-stall-off","net-preferred"):
+            self.assertEqual(settings(merge(trial,[profile(name)])),original)
+
     def test_tcpip_priority_independent_and_reversible(self):
         # Arrange - TX16 preferred with priority 18.
         def profile(name):return (ROOT/"profiles"/(name+".defaults")).read_text()

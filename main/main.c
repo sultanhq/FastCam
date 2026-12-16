@@ -116,6 +116,27 @@ static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
 static atomic_uint successful_write_peak=0, successful_slow_writes=0, failed_write_peak=0;
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+#include "stall_diagnostics.h"
+// Only the video task writes the log. Control HTTP reads completed sessions.
+// Copy one record under a short lock; never hold the lock during HTTP writes.
+static portMUX_TYPE stall_lock=portMUX_INITIALIZER_UNLOCKED;
+static fc_stall_log_t stall_log;
+static uint32_t stall_generation;
+static bool stall_ready;
+static void stall_begin(void){
+    portENTER_CRITICAL(&stall_lock);
+    stall_ready=false;
+    stall_generation++;
+    fc_stall_reset(&stall_log);
+    portEXIT_CRITICAL(&stall_lock);
+}
+static void stall_finish(void){
+    portENTER_CRITICAL(&stall_lock);
+    stall_ready=true;
+    portEXIT_CRITICAL(&stall_lock);
+}
+#endif
 #ifdef CONFIG_FC_TX_DIAGNOSTICS
 static fc_latency_t frame_latency, payload_latency, raw_latency, benchmark_latency;
 static atomic_uint raw_partial=0, raw_errors=0;
@@ -545,6 +566,39 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
     }
     
     METRIC_CHUNK("fastcam_capture_wait_peak_us %u\nfastcam_frame_write_peak_us %u\nfastcam_frame_writes_over_100ms %u\n",atomic_load(&capture_peak),atomic_load(&write_peak),atomic_load(&slow_writes));
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+    uint32_t stall_gen,stall_count,stall_total;
+    bool stall_complete;
+    portENTER_CRITICAL(&stall_lock);
+    stall_gen=stall_generation;
+    stall_complete=stall_ready;
+    stall_count=stall_complete?stall_log.count:0;
+    stall_total=stall_complete?stall_log.total:0;
+    portEXIT_CRITICAL(&stall_lock);
+    METRIC_CHUNK("fastcam_stall_config 1\nfastcam_stall_ready %u\nfastcam_stall_generation %u\nfastcam_stall_count %u\nfastcam_stall_total %u\n",
+        (unsigned)stall_complete,(unsigned)stall_gen,(unsigned)stall_count,(unsigned)stall_total);
+    for(unsigned i=0;i<stall_count;i++){
+        fc_stall_event_t v;
+        portENTER_CRITICAL(&stall_lock);
+        bool same=stall_ready && stall_generation==stall_gen;
+        if(same)v=stall_log.events[i];
+        portEXIT_CRITICAL(&stall_lock);
+        if(!same){e=ESP_FAIL;goto metrics_done;}
+        // Numeric indexed metrics are retained by the existing JSON recorder.
+        METRIC_CHUNK("fastcam_stall_%u_attempt %u\nfastcam_stall_%u_write_offset_us %" PRIu64 "\n"
+            "fastcam_stall_%u_jpeg_bytes %u\nfastcam_stall_%u_capture_us %u\nfastcam_stall_%u_write_us %u\n"
+            "fastcam_stall_%u_header_us %u\nfastcam_stall_%u_payload_us %u\nfastcam_stall_%u_trailer_us %u\n"
+            "fastcam_stall_%u_return_us %u\nfastcam_stall_%u_heap_before %u\nfastcam_stall_%u_heap_after %u\n"
+            "fastcam_stall_%u_dma_after %u\nfastcam_stall_%u_quality %u\nfastcam_stall_%u_success %u\n",
+            i,(unsigned)v.attempt,i,v.write_offset_us,i,(unsigned)v.jpeg_bytes,
+            i,(unsigned)v.capture_us,i,(unsigned)v.write_us,i,(unsigned)v.header_us,
+            i,(unsigned)v.payload_us,i,(unsigned)v.trailer_us,i,(unsigned)v.return_us,
+            i,(unsigned)v.heap_before,i,(unsigned)v.heap_after,i,(unsigned)v.dma_after,
+            i,(unsigned)v.quality,i,(unsigned)v.success);
+    }
+#else
+    METRIC_CHUNK("fastcam_stall_config 0\n");
+#endif
     METRIC_CHUNK("fastcam_successful_frame_write_peak_us %u\nfastcam_successful_frame_writes_over_100ms %u\nfastcam_failed_frame_write_peak_us %u\n",atomic_load(&successful_write_peak),atomic_load(&successful_slow_writes),atomic_load(&failed_write_peak));
     if(fastcam_driver_samples){
         uint32_t d[4];fastcam_driver_samples(d);
@@ -847,7 +901,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.5\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.6\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1144,6 +1198,11 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #ifdef CONFIG_FC_TX_DIAGNOSTICS
     reset_tx_diagnostics();
 #endif
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+    stall_begin();
+    int64_t stall_anchor=0;
+    uint32_t stall_attempt=0;
+#endif
     atomic_store(&stream_heap_samples,0);
     atomic_store(&stream_fine_samples,0);atomic_store(&stream_fine_min,0);
     atomic_store(&stream_heap_handler_exit,0);atomic_store(&stream_heap_floor_handler_exit,0);
@@ -1265,7 +1324,14 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
         unsigned pressure_before=internal_free();
 #endif
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+        unsigned stall_heap_before=internal_free();
+#endif
         int64_t writing=esp_timer_get_time(), header_done, payload_done, finished;
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+        if(!stall_attempt)stall_anchor=writing;
+        stall_attempt++;
+#endif
         uint32_t return_us=0;
         if(n<0||(size_t)n>=sizeof hdr)e=ESP_FAIL;
         else e=video_write(r,direct,hdr,n);
@@ -1317,8 +1383,27 @@ static esp_err_t mjpeg(httpd_req_t *r){
             phase_avg(&trailer_avg,(uint32_t)(finished-trailer_start),count);
             phase_avg(&return_avg,return_us,count);
         }
+#if defined(CONFIG_FC_PRESSURE_DIAGNOSTICS) || defined(CONFIG_FC_STALL_DIAGNOSTICS)
+        unsigned frame_heap_after=sample_fine_heap();
 #ifdef CONFIG_FC_PRESSURE_DIAGNOSTICS
-        pressure_write(pressure_before,sample_fine_heap(),write_us);
+        pressure_write(pressure_before,frame_heap_after,write_us);
+#endif
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+        if(fc_stall_slow((uint32_t)(captured-start),write_us)){
+            fc_stall_event_t event={
+                .write_offset_us=(uint64_t)(writing-stall_anchor),.attempt=stall_attempt,
+                .jpeg_bytes=(uint32_t)len,.capture_us=(uint32_t)(captured-start),.write_us=write_us,
+                .header_us=(uint32_t)(header_done-writing),.payload_us=(uint32_t)(payload_done-header_done),
+                .trailer_us=(uint32_t)(finished-trailer_start),.return_us=return_us,
+                .heap_before=stall_heap_before,.heap_after=frame_heap_after,
+                .dma_after=(uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_DMA),
+                .quality=atomic_load(&quality_now),.success=e==ESP_OK
+            };
+            portENTER_CRITICAL(&stall_lock);
+            fc_stall_offer(&stall_log,&event);
+            portEXIT_CRITICAL(&stall_lock);
+        }
+#endif
 #else
         sample_fine_heap();
 #endif
@@ -1406,6 +1491,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
     atomic_store(&stream_heap_floor_handler_exit,internal_floor());
     atomic_store(&stream_dma_floor_handler_exit,dma_floor());
     sample_video_stack();
+#ifdef CONFIG_FC_STALL_DIAGNOSTICS
+    stall_finish();
+#endif
     // Return an error to HTTPD after ending the multipart response to close
     // the session even if the peer ignores Connection: close.
     return ESP_FAIL;

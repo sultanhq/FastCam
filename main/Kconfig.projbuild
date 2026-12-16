@@ -135,6 +135,15 @@ config FC_TX_DIAGNOSTICS
     help
         Record exclusive latency buckets for frame writes, JPEG payloads,
         direct HTTP calls and synthetic benchmark blocks. No dynamic memory.
+config FC_STALL_DIAGNOSTICS
+    bool "Experimental bounded slow-frame event diagnostics"
+    default n
+    help
+        Keep the twelve largest capture/write stalls above 100 ms per
+        MJPEG session. Record relative header-write timestamps, phase timings,
+        JPEG size and heap observations. Export only after handler cleanup.
+        No dynamic allocation, packet payloads or per-frame serial logging.
+        Adds a heap sample before each attempted frame; validate overhead.
 config FC_PRESSURE_DIAGNOSTICS
     bool "Experimental per-task runtime and frame heap/write correlation"
     depends on FREERTOS_USE_TRACE_FACILITY && FREERTOS_GENERATE_RUN_TIME_STATS && FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
