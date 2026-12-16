@@ -460,6 +460,10 @@ static atomic_uint capture_avg=0, parse_avg=0, send_avg=0, quality_now=CONFIG_FC
 static atomic_bool adaptive_active=false;
 static atomic_uint adaptive_changes=0, adaptive_errors=0;
 static atomic_uint adaptive_jpeg_samples=0, adaptive_jpeg_mean=0, adaptive_jpeg_peak=0;
+// Same measurements in seed-off and seed-on builds for a matched A/B.
+static atomic_uint startup_requested=0,startup_initial=0,startup_samples=0;
+static atomic_uint startup_jpeg_bytes=0,startup_jpeg_peak=0,startup_slow=0;
+static atomic_uint startup_write_peak=0;
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
 static fc_adaptive_diag_t adaptive_diag;
 static void adaptive_transition_finish(uint64_t now,bool force){
@@ -480,14 +484,23 @@ static void avg_update(atomic_uint *value,uint32_t sample){
 void fc_observe(uint32_t capture_us,uint32_t parse_us,uint32_t send_us){
     avg_update(&capture_avg,capture_us);avg_update(&parse_avg,parse_us);avg_update(&send_avg,send_us);
 }
-static esp_err_t camera_open(void);
+static esp_err_t camera_open(unsigned initial_quality);
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
-esp_err_t fc_claim(void){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);esp_err_t e=camera_open();if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&capture_peak,0);atomic_store(&write_peak,0);atomic_store(&slow_writes,0);atomic_store(&successful_write_peak,0);atomic_store(&successful_slow_writes,0);atomic_store(&failed_write_peak,0);atomic_store(&quality_now,active.quality);
+static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
+    unsigned initial_quality=(unsigned)active.quality;
+#ifdef CONFIG_FC_ADAPTIVE_STARTUP
+    initial_quality=fc_adaptive_start_quality(true,mjpeg,(unsigned)active.resolution,
+        (unsigned)active.fps,initial_quality,CONFIG_FC_ADAPTIVE_MAX_QUALITY);
+#else
+    (void)mjpeg;
+#endif
+    esp_err_t e=camera_open(initial_quality);if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&capture_peak,0);atomic_store(&write_peak,0);atomic_store(&slow_writes,0);atomic_store(&successful_write_peak,0);atomic_store(&successful_slow_writes,0);atomic_store(&failed_write_peak,0);atomic_store(&quality_now,initial_quality);
 atomic_store(&header_avg,0);atomic_store(&payload_avg,0);atomic_store(&trailer_avg,0);atomic_store(&return_avg,0);
 atomic_store(&pace_wait_avg,0);atomic_store(&pace_overshoot_avg,0);atomic_store(&pace_samples,0);
 atomic_store(&pace_overruns,0);atomic_store(&pace_fallbacks,0);
 return ESP_OK;}
+esp_err_t fc_claim(void){return fc_claim_mode(false);}
 void fc_release(void){esp_err_t e=esp_camera_deinit();if(e!=ESP_OK)ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
 static void pace_tick(uint32_t left){
@@ -648,6 +661,18 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         (unsigned)atomic_load(&adaptive_active),atomic_load(&adaptive_changes),
         atomic_load(&adaptive_errors),atomic_load(&adaptive_jpeg_samples),
         atomic_load(&adaptive_jpeg_mean),atomic_load(&adaptive_jpeg_peak));
+#ifdef CONFIG_FC_ADAPTIVE_STARTUP
+    METRIC_CHUNK("fastcam_adaptive_startup_config 1\n");
+#else
+    METRIC_CHUNK("fastcam_adaptive_startup_config 0\n");
+#endif
+    METRIC_CHUNK("fastcam_startup_requested_quality %u\nfastcam_startup_initial_quality %u\n"
+        "fastcam_startup_samples %u\nfastcam_startup_jpeg_bytes %u\n"
+        "fastcam_startup_jpeg_peak_bytes %u\nfastcam_startup_slow_writes %u\n"
+        "fastcam_startup_write_peak_us %u\n",
+        atomic_load(&startup_requested),atomic_load(&startup_initial),atomic_load(&startup_samples),
+        atomic_load(&startup_jpeg_bytes),atomic_load(&startup_jpeg_peak),atomic_load(&startup_slow),
+        atomic_load(&startup_write_peak));
 #else
     METRIC_CHUNK("fastcam_adaptive_quality_config 0\n");
 #endif
@@ -901,7 +926,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.6\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.7\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1189,7 +1214,7 @@ static char *stage_start(void){
 }
 static esp_err_t mjpeg(httpd_req_t *r){
     unsigned before_init=internal_free();
-    esp_err_t claimed=fc_claim();
+    esp_err_t claimed=fc_claim_mode(true);
     if(claimed!=ESP_OK){
         esp_err_t e=claim_error(r,claimed);
         sample_video_stack();
@@ -1251,7 +1276,14 @@ static esp_err_t mjpeg(httpd_req_t *r){
         CONFIG_FC_ADAPTIVE_RECOVERY_KIB*1024u,
         (1000000u+(unsigned)active.fps-1)/(unsigned)active.fps,
         (uint64_t)esp_timer_get_time());
+    fc_adaptive_seed(&policy,atomic_load(&quality_now));
     uint64_t jpeg_total=0;
+    int64_t startup_anchor=-1;
+    atomic_store(&startup_requested,(unsigned)active.quality);
+    atomic_store(&startup_initial,policy.current);
+    atomic_store(&startup_samples,0);atomic_store(&startup_jpeg_bytes,0);
+    atomic_store(&startup_jpeg_peak,0);atomic_store(&startup_slow,0);
+    atomic_store(&startup_write_peak,0);
     atomic_store(&adaptive_changes,0);atomic_store(&adaptive_errors,0);
     atomic_store(&adaptive_jpeg_samples,0);atomic_store(&adaptive_jpeg_mean,0);
     atomic_store(&adaptive_jpeg_peak,0);atomic_store(&adaptive_active,adapt);
@@ -1328,6 +1360,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
         unsigned stall_heap_before=internal_free();
 #endif
         int64_t writing=esp_timer_get_time(), header_done, payload_done, finished;
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+        if(startup_anchor<0)startup_anchor=writing;
+#endif
 #ifdef CONFIG_FC_STALL_DIAGNOSTICS
         if(!stall_attempt)stall_anchor=writing;
         stall_attempt++;
@@ -1414,6 +1449,15 @@ static esp_err_t mjpeg(httpd_req_t *r){
         // All framebuffer references have been returned. The sensor setter
         // writes a register while capture may be ongoing; hardware validation
         // of transitional JPEGs is required. Never retry a failed write.
+        // Successful writes whose start lies in the first two seconds.
+        // A write completing after the window still belongs to this cohort.
+        if(writing-startup_anchor<2000000){
+            atomic_fetch_add(&startup_samples,1);
+            atomic_fetch_add(&startup_jpeg_bytes,(unsigned)len);
+            peak_update(&startup_jpeg_peak,(unsigned)len);
+            peak_update(&startup_write_peak,write_us);
+            if(write_us>100000)atomic_fetch_add(&startup_slow,1);
+        }
         unsigned samples=atomic_load(&adaptive_jpeg_samples)+1;
         jpeg_total+=len;
         atomic_store(&adaptive_jpeg_mean,(unsigned)(jpeg_total/samples));
@@ -1545,8 +1589,8 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
         ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));
     }
 }
-static esp_err_t camera_open(void){
-    camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=active.quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
+static esp_err_t camera_open(unsigned initial_quality){
+    camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=(int)initial_quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
     esp_err_t err=esp_camera_init(&c);if(err!=ESP_OK)return err;
     if(active.xclk>20){

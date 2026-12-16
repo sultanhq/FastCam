@@ -149,6 +149,12 @@ def format_case(row, name):
         if m.get("fastcam_adaptive_quality_config")==1:
             lines.append(line("adaptive", (("final Q","jpeg_quality_setting"),("changes","adaptive_quality_changes"),
                  ("errors","adaptive_quality_errors"),("samples","adaptive_jpeg_samples"))))
+        if "fastcam_startup_samples" in m:
+            lines.append(line("startup (first 2s)",(("seed enabled","adaptive_startup_config"),
+                ("requested Q","startup_requested_quality"),("initial Q","startup_initial_quality"),
+                ("frames","startup_samples"),("JPEG total bytes","startup_jpeg_bytes"),
+                ("JPEG peak bytes","startup_jpeg_peak_bytes"),("writes >100ms","startup_slow_writes"),
+                ("peak write us","startup_write_peak_us"))))
         if m.get("fastcam_adaptive_diagnostics_config")==1:
             lines.append(f"  JPEG p50/p95/p99 KiB: {' / '.join(percentile(m,p) for p in (.5,.95,.99))}")
             occupancy = [(int(match[1]),v) for k,v in m.items()

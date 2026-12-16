@@ -228,9 +228,17 @@ jobs:
           grep -qx 'CONFIG_LWIP_TCPIP_TASK_PRIO=18' sdkconfig
           grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
           idf.py build
-          python tools/apply_profile.py net-stall-off
+          python tools/apply_profile.py cam-adaptive-startup
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
+          grep -qx 'CONFIG_FC_STALL_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_PRIO=18' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-startup-off net-stall-off
           idf.py reconfigure
           grep -qx '# CONFIG_FC_STALL_DIAGNOSTICS is not set' sdkconfig
+          grep -qx '# CONFIG_FC_ADAPTIVE_STARTUP is not set' sdkconfig
           idf.py build
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure
