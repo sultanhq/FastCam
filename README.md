@@ -1,4 +1,4 @@
-# FastCam v0.8.21.5 — native MJPEG
+# FastCam v0.8.21.6 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -287,3 +287,59 @@ Dark tests, December 15 2026:
 New outcome-specific frame latency metrics distinguish peak successful frame write, successful writes >100ms and peak failed frame write. Existing all-attempt metrics/histograms stay unchanged; failed final writes can inflate those peaks. Counters reset at camera claim and refer to synchronous application writes (success does not mean acknowledged or decoded). Folded trailer follows existing accounting. No socket-level RTT or retransmission attribution. Report shows the new values only for a fresh completed stream, and accepts older saved files.
 
 Independent scheduling overlays net-tcpip-prio20 and net-tcpip-prio16, rollback net-tcpip-prio18. Supported IDF 5.4.2 Kconfig range 1–24; experiment stays below the pinned camera driver priority configMAX_PRIORITIES-2 on the usual ESP32 25-priority configuration. First measure priority18 with new outcome metrics; then 20, then 16 only if necessary. Keep camera and TCP/IP on core1 and Wi-Fi/video on core0, TX16/SND32/BA12 unchanged, diagnostics off. Measure matched dark payloads with three 120s windows and the existing hard guard; compare successful write stalls, decode FPS and memory. Priority may shift work rather than reduce CPU cost. Do not promote a scheduling change without hardware results.
+
+### v0.8.21.6 phase 1: slow-frame diagnostics (experimental)
+
+`python tools/apply_profile.py net-preferred net-stall` enables bounded
+per-session event recording. `net-stall-off` or `net-preferred` disables it.
+Generic defaults and preferred TCP settings remain unchanged: TX16,
+SND32120, BA12, TCP/IP CPU1 priority18, timer50, initial RTO1500.
+No changes to camera driver, adaptive quality, LED or HTTP wire format.
+
+Retains the twelve largest qualifying attempted JPEG writes by max(capture
+wait, synchronous write time), strictly above 100ms; total counts every
+qualifying attempt, including failures. The retained set is not a complete
+history. Capture failures or rejected frames before writing are counted by
+existing counters, not this log. Timestamps are microseconds relative to the
+first attempted multipart header write, not SYN time or wall clock. Align
+with the first actual multipart header in the host pcap; transport scheduling
+adds uncertainty. Attempt numbers are one-based and not decoded frame numbers.
+Quality is the commanded setting, not proof of sensor register application.
+Heap before writing and after framebuffer return, and DMA largest block
+after a slow event, are point samples, not the minimum during the stall.
+The log is static, lock-protected and exported as indexed numeric metrics
+after handler cleanup, so existing benchmark JSON retains events without
+serial capture. A new stream resets it. Do not concurrently start another
+stream while collecting the previous result. The extra heap read before each
+attempt and the event snapshot can affect performance; compare diagnostics
+off versus on. The threshold and existing hard guards are unchanged.
+
+Recovery development (separate follow-up; **not implemented in phase 1**):
+the 2026-12-16 three-session trace shows first fast retransmit followed by
+another retransmission 286/294/342ms later. The camera SYN/ACK did not offer
+SACK or window scaling; the pinned ESP-IDF 5.4.2 excerpts show fast-recovery
+exit on a newly advancing ACK. This is consistent with Reno-style recovery,
+not proof of the exact RTO trigger. The source must be audited in full before
+changing congestion control. RFC 6582 (https://www.rfc-editor.org/rfc/rfc6582.html)
+defines partial-ACK recovery; do not merely retain TF_INFR or lower initial RTO.
+
+Follow-up acceptance: pin the exact esp-lwIP commit and inspect ACK processing,
+unacked/unsent queues, fast retransmit, timeout path and PCB lifecycle.
+Implement an independently reversible experimental patch with an explicit
+recovery boundary, wrap-safe sequence comparisons, partial ACK retransmit
+after acknowledged segments are removed, congestion-window deflation,
+first-partial-ACK timer handling, correct full-ACK/timeout exit, and counters.
+Test single loss, two adjacent losses, nonadjacent loss, partial/full ACK,
+duplicate ACK, sequence wrap, timeout and retransmit allocation failure in
+a deterministic packet-loss test setup before hardware use. Use an isolated
+test path, not global traffic shaping on Nimbus. Measure recovery time and
+spurious retransmissions alongside existing memory/FPS guards. Keep stock
+build and rollback available; target <100ms recovery, not guaranteed.
+
+Hardware phase 1: same darkness, LED0, Frigate disabled, UXGA Q10/24MHz/15fps,
+three 600s windows with matching packet capture and the diagnostic profile.
+Confirm retained event timings, no allocation failures, video/control stack
+>=2048/1536 bytes, sampled heap >=48KiB, DMA largest >=40KiB and lifetime
+>=24KiB preferred (existing hard guard unchanged). Compare diagnostics-off
+baseline, JPEG sizes and quality transitions. Do not claim daylight validation.
+

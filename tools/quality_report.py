@@ -104,6 +104,26 @@ def format_case(row, name):
             lines.append(line("frame write outcome",(("successful peak us","successful_frame_write_peak_us"),
                 ("successful >100ms","successful_frame_writes_over_100ms"),
                 ("failed peak us","failed_frame_write_peak_us"))))
+        if m.get("fastcam_stall_config")==1:
+            if m.get("fastcam_stall_ready")==1:
+                lines.append(line("slow frame events",(("retained","stall_count"),("total","stall_total"))))
+                count=m.get("fastcam_stall_count",0)
+                if isinstance(count,(int,float)) and math.isfinite(count) and 0<=count<=12 and int(count)==count:
+                    records=[]
+                    for i in range(int(count)):
+                        p=f"stall_{i}_"
+                        t=m.get("fastcam_"+p+"write_offset_us")
+                        if isinstance(t,(int,float)) and math.isfinite(t):
+                            records.append((t,p))
+                    for t,p in sorted(records):
+                        lines.append(f"  stall at {t/1000000:.6f}s: "+", ".join(
+                            f"{label}={val(p+key)}" for label,key in
+                            (("attempt","attempt"),("JPEG bytes","jpeg_bytes"),("capture us","capture_us"),
+                             ("write us","write_us"),("header us","header_us"),("payload us","payload_us"),
+                             ("trailer us","trailer_us"),("return us","return_us"),("heap before","heap_before"),
+                             ("heap after","heap_after"),("DMA after","dma_after"),("Q","quality"),("success","success"))))
+            else:
+                lines.append("  slow frame events unavailable (handler not complete)")
         net=row.get("network_after",{})
         if "wifi_dynamic_tx_buffers" in net and "tcp_send_buffer_config" in net:
             lines.append(f"  configured network limits: dynamic TX={net['wifi_dynamic_tx_buffers']}, TCP send={net['tcp_send_buffer_config']} bytes, BA={net.get('wifi_tx_ba_window','-')}")

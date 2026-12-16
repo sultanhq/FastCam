@@ -31,6 +31,8 @@ jobs:
           /tmp/fastcam-capture-duration-test
           cc -std=c11 -Wall -Wextra -Werror tests/test_pressure_diagnostics.c -o /tmp/fastcam-pressure-test
           /tmp/fastcam-pressure-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_stall_diagnostics.c -o /tmp/fastcam-stall-test
+          /tmp/fastcam-stall-test
           python -m py_compile tools/capture_only.py
           python tests/test_capture_only.py
           python tests/test_quality_report.py
@@ -220,6 +222,16 @@ jobs:
             grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
             idf.py build
           done
+          python tools/apply_profile.py net-stall
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_STALL_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_PRIO=18' sdkconfig
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-stall-off
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_STALL_DIAGNOSTICS is not set' sdkconfig
+          idf.py build
           python tools/apply_profile.py cam-adaptive-diag
           idf.py reconfigure
           grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig

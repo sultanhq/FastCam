@@ -38,7 +38,7 @@ class CaptureOnlyTests(unittest.TestCase):
 
     def test_supported_patch_versions(self):
         # Arrange - both newer compatible firmware releases.
-        for version in ("0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5"):
+        for version in ("0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6"):
             # Act
             ok, row, calls = self.run_case([dict(INITIAL, firmware=version),
                 REQUESTED, {}, {"completed": True}, {}, ORIGINAL], [{}, {}])
@@ -74,7 +74,7 @@ class CaptureOnlyTests(unittest.TestCase):
         # Assert - no settings mutation.
         self.assertFalse(ok)
         self.assertEqual(len(calls), 1)
-        self.assertIn("Expected extended capture firmware v0.8.21.1–0.8.21.5", row["errors"])
+        self.assertIn("Expected extended capture firmware v0.8.21.1–0.8.21.6", row["errors"])
 
     def test_failed_restoration_is_visible(self):
         # Arrange - otherwise successful capture, but original settings not restored.
