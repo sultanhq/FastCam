@@ -22,6 +22,26 @@ static inline void fc_adaptive_init(fc_adaptive_t *s, unsigned preferred,
         .frame_us=frame_us,.start_us=now};
 }
 
+// Startup seed applies only to the measured workload. Do not lower the
+// requested compression setting or exceed the existing adaptive limit.
+// Use camera initialization, not a live setter on queued JPEG frames.
+static inline unsigned fc_adaptive_start_quality(bool enabled, bool mjpeg,
+        unsigned resolution, unsigned fps, unsigned preferred, unsigned limit) {
+    if(!enabled || !mjpeg || resolution!=4 || fps!=15 || preferred>=limit)
+        return preferred;
+    const unsigned seed=14;
+    unsigned initial=preferred>seed?preferred:seed;
+    return initial>limit?limit:initial;
+}
+
+// Initial sensor configuration has already been applied before the warmup
+// and queue drain. Preserve preferred/limit and begin ordinary feedback
+// immediately, unlike a live setter which requires a settling interval.
+static inline void fc_adaptive_seed(fc_adaptive_t *s, unsigned initial) {
+    s->current=initial<s->preferred?s->preferred:
+        (initial>s->limit?s->limit:initial);
+}
+
 // Observe completed framed JPEGs only. Return a proposal; caller commits
 // only on a successful sensor write. A full second of settling after a
 // change excludes most queued frames from the next feedback window.

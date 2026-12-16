@@ -1,4 +1,4 @@
-# FastCam v0.8.21.6 — native MJPEG
+# FastCam v0.8.21.7 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -342,4 +342,47 @@ Confirm retained event timings, no allocation failures, video/control stack
 >=2048/1536 bytes, sampled heap >=48KiB, DMA largest >=40KiB and lifetime
 >=24KiB preferred (existing hard guard unchanged). Compare diagnostics-off
 baseline, JPEG sizes and quality transitions. Do not claim daylight validation.
+
+### v0.8.21.7: experimental adaptive startup seed
+
+The 2026-12-16 native UART trace benchmark retained all 30 successful writes
+over 100ms; 18 began within the first two seconds, often with 160–203 kB
+JPEGs. Later timeout stalls are distinct (300ms RTO followed by 600ms
+backoff). This experiment addresses startup only.
+
+Apply `net-preferred net-stall cam-adaptive-startup` for a Q14-seeded
+UXGA 15 FPS MJPEG stream. The camera initializer receives
+max(requested Q, 14), bounded by the existing adaptive maximum without
+altering higher requested Q values. The existing warmup and buffer drain
+run at that setting. No additional live sensor setter during startup.
+Other resolutions/FPS, snapshots, capture-only, settings and NVS are
+unchanged. The adaptive policy starts at the initialized quality but its
+preferred quality remains the requested Q; existing pressure thresholds,
+settling after live changes and ten healthy-window recovery rule are
+unchanged. Q14 is a trial based on dark Q14 steady-state observations, not
+a universal optimum or a guarantee of image quality. Starting with more
+compression can lower detail, and the existing recovery policy may keep
+it there if healthy-window thresholds are not met.
+
+Default off; apply `cam-adaptive-startup-off` or `net-preferred` to restore
+old behavior. Both enabled and disabled adaptive builds export requested
+and initialized quality plus first-two-second successful JPEG count, total
+and peak bytes, slow-write count and peak write duration. Window begins at
+first attempted multipart header write; frame membership uses its write
+start time, not completion; failed writes are excluded. These are aggregate
+metrics, not sensor register readback. They remain available until the next
+MJPEG session resets them. No lwIP SDK patch is required: use a fresh
+disposable ESP-IDF 5.4.2 container, verify stock sources if desired, and
+do not apply the recovery trace patch for this comparison.
+
+Validation: use stock lwIP, same camera/scene/LED0, Frigate stopped,
+TX16/SND32120/BA12/prio18, DMA56/block8/JPEG200%, 3x600s UXGA Q10/24MHz/15fps.
+First run seed-off v0.8.21.7 as matched baseline, then seed-on; compare
+startup metrics, decoded FPS, steady JPEG size/fidelity, final Q, total
+slow writes and camera errors. Additional short reconnect trials may
+improve startup sample size. Target fewer startup >100ms writes without
+regressing steady performance or decoder integrity. Existing preferred
+heap/stack targets and hard guards remain unchanged. Hardware and daylight
+validation outstanding. No change to congestion control, RTO, network
+buffers or camera driver.
 

@@ -54,6 +54,15 @@ config FC_ADAPTIVE_QUALITY
         Adjust OV2640 quality during UXGA MJPEG only. Capture benchmarks,
         snapshots, configured settings and NVS remain unchanged. Requires
         hardware validation of live sensor register writes.
+config FC_ADAPTIVE_STARTUP
+    bool "Experimental UXGA 15 FPS startup compression seed"
+    depends on FC_ADAPTIVE_QUALITY
+    default n
+    help
+        Start UXGA 15 FPS MJPEG at Q14 or the requested compression if
+        higher, clamped to the existing adaptive maximum. Set before
+        camera warmup; leave requested quality and recovery target
+        unchanged. Snapshot and capture-only paths are unaffected.
 config FC_ADAPTIVE_DIAGNOSTICS
     bool "Experimental adaptive JPEG distribution and transition diagnostics"
     depends on FC_ADAPTIVE_QUALITY
