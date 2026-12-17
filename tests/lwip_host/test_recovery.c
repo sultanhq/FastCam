@@ -37,6 +37,7 @@ static err_t init_net(struct netif *n) {
    The synthetic peer supplies cumulative ACKs, not a second TCP stack. */
 static struct tcp_pcb *session(u32_t start) {
     struct tcp_pcb *p=tcp_new(); assert(p);
+    assert(p->rto * TCP_SLOW_INTERVAL == LWIP_TCP_RTO_TIME);
     p->state=ESTABLISHED;
     ip_addr_copy_from_ip4(p->local_ip,local);
     ip_addr_copy_from_ip4(p->remote_ip,remote);
@@ -152,6 +153,28 @@ static void test_timeout(int busy,int failed) {
     assert(p->snd_buf==TCP_SND_BUF && p->snd_queuelen==0);
     tcp_abort(p);
 }
+static void test_rto_ticks(void) {
+    // Arrange - historical low-RTT estimator state (sa=7, sv=3).
+    u32_t start=10000;
+    tcp_slowtmr(); // Ensure nonzero timestamp for the RTT sample.
+    struct tcp_pcb *p=send_window(start,81);
+    p->sa=7; p->sv=3; p->rttest=tcp_ticks; p->rtseq=start;
+    // Act - acknowledge first segment within the same slow tick.
+    ack(p,start+M);
+    // Assert - real estimator computes three ticks; no early retry.
+    assert(p->rto==3 && p->rtime==0 && p->rttest==0);
+    for (int i=0;i<2;i++) { tcp_slowtmr(); assert(nsent==6); }
+    tcp_slowtmr();
+    assert(nsent==7 && sent[6]==start+M && p->rto==6 && p->nrtx==1);
+    // Act - lose that retransmission, then advance the actual timer again.
+    for (int i=0;i<5;i++) { tcp_slowtmr(); assert(nsent==7); }
+    tcp_slowtmr();
+    // Assert - exponential backoff remains intact at either interval.
+    assert(nsent==8 && sent[7]==start+M && p->rto==12 && p->nrtx==2);
+    printf("RTO test: slow tick %d ms; 3/6/12 ticks = %d/%d/%d ms\n",
+           TCP_SLOW_INTERVAL,3*TCP_SLOW_INTERVAL,6*TCP_SLOW_INTERVAL,12*TCP_SLOW_INTERVAL);
+    tcp_abort(p);
+}
 int main(int argc,char **argv) {
     int experimental=argc==2 && strcmp(argv[1],"newreno")==0;
 #ifdef FASTCAM_NEWRENO_EXPERIMENT
@@ -164,6 +187,8 @@ int main(int argc,char **argv) {
     IP4_ADDR(&mask,255,255,255,0); IP4_ADDR(&gw,0,0,0,0);
     assert(netif_add(&net,&local,&mask,&gw,NULL,init_net,ip4_input));
     netif_set_default(&net); netif_set_up(&net); netif_set_link_up(&net);
+    assert(TCP_SLOW_INTERVAL == 2*TCP_TMR_INTERVAL);
+    test_rto_ticks();
     test_no_loss(); test_single(81); test_other_port();
     test_recovery(10000,1,experimental); test_recovery(10000,2,experimental);
     test_recovery(0xfffff000,2,experimental);

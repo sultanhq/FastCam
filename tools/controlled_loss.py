@@ -398,10 +398,18 @@ def _run_case(host, token, scenario, mss, warmup, memory, timeout, NetfilterQueu
     return result
 
 
+def matches_recovery_config(state, expected, timer):
+    return (state.get("tcp_newreno_experiment") == expected and
+            state.get("tcp_timer_interval_ms") == timer and
+            state.get("tcp_initial_rto_ms") == 1500)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host",type=ipaddress.IPv4Address)
     p.add_argument("--expect",choices=("stock","newreno"),required=True)
+    p.add_argument("--expect-timer",type=int,choices=(25,50),default=50,
+                   help="Require the configured TCP timer interval in ms (default 50)")
     p.add_argument("--scenario",choices=("all",*PATTERNS),default="all")
     p.add_argument("--repeat",type=int,default=3)
     p.add_argument("--mss",type=int,default=1440)
@@ -421,8 +429,10 @@ def main():
     host = str(a.host)
     expected = int(a.expect=="newreno")
     before = read_json(host,"/api/network")
-    if before.get("tcp_newreno_experiment") != expected or before.get("camera_busy"):
-        p.error("Unexpected recovery firmware or camera busy; stop viewers/Frigate")
+    if not matches_recovery_config(before, expected, a.expect_timer):
+        p.error("Unexpected recovery mode, TCP timer or initial RTO (expected 1500 ms)")
+    if before.get("camera_busy") is not False:
+        p.error("Camera busy or status unavailable; stop viewers/Frigate")
     token = os.getenv("FASTCAM_TOKEN") or getpass.getpass("FastCam control token: ")
     if not token or not token.isascii() or any(ord(c)<33 or ord(c)>126 for c in token):
         p.error("Invalid control token")
@@ -435,15 +445,17 @@ def main():
         for scenario in scenarios:
             for _poll in range(50):
                 state = read_json(host,"/api/network")
-                if state.get("tcp_newreno_experiment") != expected:
-                    raise RuntimeError("Recovery firmware changed")
-                if not state.get("camera_busy"):
+                if not matches_recovery_config(state, expected, a.expect_timer):
+                    raise RuntimeError("Recovery mode, TCP timer or initial RTO changed")
+                if state.get("camera_busy") is False:
                     break
                 time.sleep(0.2)
             else:
                 raise RuntimeError("Camera busy")
             row = run_case(host,token,scenario,a.mss,a.warmup,a.memory,a.timeout,NetfilterQueue)
-            row.update(mode=a.expect,memory=a.memory,mss=a.mss,warmup=a.warmup)
+            row.update(mode=a.expect,memory=a.memory,mss=a.mss,warmup=a.warmup,
+                       timer_interval_ms=state["tcp_timer_interval_ms"],
+                       initial_rto_ms=state["tcp_initial_rto_ms"])
             print(json.dumps(row,separators=(",",":")),flush=True)
             print(f"{scenario}: {'valid' if row['valid'] else 'inconclusive'}; "
                   f"drops={row['dropped']} retries={row['retries']} recovery_ms={row['recovery_ms']}",

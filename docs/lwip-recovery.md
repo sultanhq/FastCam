@@ -179,3 +179,94 @@ under the identical harness and do not equate results to Wi-Fi loss.
 No hardware harness run has been performed. Host CI tests parser, scoped
 rules, loss selection, wraparound, partial ACK evidence and invalid cases;
 actual nft/NFQUEUE compatibility must be verified on Nimbus.
+
+## Controlled hardware comparison — 2026-12-17
+
+v0.8.21.8, 50 ms timer, 1500 ms initial RTO, 16 MiB PSRAM direct endpoint,
+MSS1440, loss armed after 1 MiB, three attempts per scenario.
+Results on Nimbus:
+- `V08218-STOCK-LOSS-20261217T151650Z.jsonl`
+- `V08218-NEWRENO-LOSS-20261217T125931Z.jsonl`
+
+| Scenario | Stock valid | NewReno valid | Stock median ms | NewReno median ms |
+| --- | ---: | ---: | ---: | ---: |
+| None | 3/3 | 3/3 | — | — |
+| Single | 3/3 | 3/3 | 6.309 | 4.769 |
+| Adjacent | 2/3 | 3/3 | 284.174 | 8.852 |
+| Separated | 2/3 | 3/3 | 127.758 | 21.798 |
+| Triple | 2/3 | 3/3 | 301.710 | 10.816 |
+| Lost retransmission | 3/3 | 3/3 | 274.690 | 256.774 |
+
+Three stock trials are inconclusive because targets were split or
+coalesced; do not count them as TCP failures or include in medians.
+Five of six valid stock multi-loss cases exceeded 100 ms, versus none
+of nine NewReno cases (maximum 54.773 ms). NewReno partial ACK-to-next
+retry observations span 1.773–8.627 ms. The stock adjacent cases include
+265.187 and 268.860 ms partial ACK-to-retry delays. Packet-level timing
+strongly supports the intended recovery mechanism, but does not expose
+internal sender state. No-loss median throughput differs (25.791 vs
+27.634 Mbps), so absolute throughput gains cannot be attributed solely
+to NewReno. Small sequential samples, synthetic endpoint, host-injected
+loss, not a Wi-Fi link-layer or daylight validation. Initial natural
+MJPEG tests met preferred memory/stack thresholds in both modes.
+
+Prefer the independently selectable NewReno experiment with Q14 startup
+and the existing 50 ms timer for further experiments. Do not promote
+stock defaults or claim general RFC conformance. Keep stock rollback.
+
+## v0.8.21.9 — finer RTO timer experiment
+
+Rechecked the supplied SDK archive: tcp.c, tcp_in.c, tcp_out.c and tcp.h
+match the four pinned SHA-256 hashes. TCP_SLOW_INTERVAL is twice
+TCP_TMR_INTERVAL; the Kconfig timer integer accepts 25 ms. tcp_alloc
+initializes rto and sv from LWIP_TCP_RTO_TIME / TCP_SLOW_INTERVAL.
+tcp_receive updates the established RTO from (sa >> 3) + sv, with the
+existing tick-based estimator. tcp_slowtmr uses the same estimate shifted
+by the existing backoff table on timeout. Therefore changing only initial
+RTO would not address the established 3-tick timeout.
+
+| Setting | Reference | Trial |
+| --- | ---: | ---: |
+| TCP timer | 50 ms | 25 ms |
+| Slow tick | 100 ms | 50 ms |
+| Initial RTO | 1500 ms (15 ticks) | 1500 ms (30 ticks) |
+| Illustrative 3/6/12-tick RTO | 300/600/1200 ms | 150/300/600 ms |
+
+The example uses a fixed estimator state (sa=7, sv=3) from prior traces;
+real estimator state may change with sampling granularity. Wall-clock
+timeouts also depend on timer phase, scheduler and pbuf ownership.
+The local isolated stock source test verified the three-tick estimator
+and two actual timeout/requeue/backoff transitions at both intervals.
+The real-lwIP CI harness now runs both recovery modes at both intervals,
+including the original loss tests. The firmware workflow builds the
+NewReno configuration at both intervals. No estimator clamp or new
+minimum RTO is introduced, no change to retry limits or backoff,
+and no new SDK source edits. The smaller tick can increase timer load
+and spurious retransmissions and changes timing for all camera TCP
+connections, including delayed ACKs; assess control traffic as well.
+It is an opt-in local-network experiment, not a standards-compliant
+general RTO recommendation.
+
+Hardware protocol (pending):
+1. Build v0.8.21.9 with Q14 startup, NewReno, `net-timer50`; verify
+   /api/network mode=1, timer=50, initial RTO=1500. Repeat the controlled
+   scenarios on this version for a matched reference; use `--expect-timer
+   50`. Preserve the prior v0.8.21.8 results as historical comparison.
+2. Clean build/flash with identical settings and `net-timer25` last,
+   NewReno source patch unchanged. Verify mode=1, timer=25, initial
+   RTO=1500. Run identical scenarios using `--expect-timer 25`. JSON
+   records verified timer and initial RTO; mismatches abort before
+   injection. Use separate timestamped result files.
+3. Compare valid loss distributions, especially lost retransmissions;
+   confirm complete transfers and zero uncontrolled queue drops.
+   Invalid split/coalesced cases remain inconclusive. Compare no-loss
+   throughput, repeat in reverse order if network conditions differ.
+4. Before promoting timer25, run no-loss sustained MJPEG with PCAP and
+   check spurious retransmissions, slow writes, FPS, CPU, heap, DMA,
+   stack, reconnects and control/HTTP behavior. Existing preferred
+   thresholds remain unchanged; revert to timer50 if unstable.
+   Daylight/fidelity and broader protocol validation remain outstanding.
+
+Only if granularity is insufficient should a separate source-pinned
+estimator/floor or retransmission-backoff experiment be considered.
+Do not stack such a change with timer25 in the initial A/B.

@@ -1,0 +1,3 @@
+# Experimental finer TCP timer: 25 ms fast, 50 ms slow. Apply after net-preferred.
+# Global to the camera TCP stack; keep initial RTO and all other settings unchanged.
+CONFIG_LWIP_TCP_TMR_INTERVAL=25

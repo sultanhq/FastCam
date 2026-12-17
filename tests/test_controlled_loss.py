@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from controlled_loss import LossPlan, Packet, parse_packet, rules, MASK, deferred_interrupts, temporary_table
+from controlled_loss import LossPlan, Packet, parse_packet, rules, MASK, deferred_interrupts, temporary_table, matches_recovery_config
 
 M=1440
 BASE=0xfffff000
@@ -28,6 +28,18 @@ def ack(plan,pos,t):
     return plan.receive(pkt(0,0,ack=pos),False,t)
 
 class TestLoss(unittest.TestCase):
+    def test_require_exact_recovery_configuration(self):
+        # Arrange - validated camera configuration.
+        state = dict(tcp_newreno_experiment=1, tcp_timer_interval_ms=25,
+                     tcp_initial_rto_ms=1500)
+        # Act / Assert - reject the wrong mode, timer, initial RTO and missing metadata.
+        self.assertTrue(matches_recovery_config(state, 1, 25))
+        self.assertFalse(matches_recovery_config(state, 0, 25))
+        self.assertFalse(matches_recovery_config(state, 1, 50))
+        self.assertFalse(matches_recovery_config(dict(state, tcp_initial_rto_ms=1000), 1, 25))
+        for key in state:
+            self.assertFalse(matches_recovery_config({k:v for k,v in state.items() if k!=key}, 1, 25))
+
     def test_separated_partial_ack(self):
         # Arrange - wraparound and two losses in one observed flight.
         p=ready("separated")

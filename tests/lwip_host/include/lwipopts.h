@@ -24,7 +24,9 @@
 #define TCP_SND_BUF 32120
 #define TCP_WND 5760
 #define TCP_SND_QUEUELEN 128
+#ifndef TCP_TMR_INTERVAL
 #define TCP_TMR_INTERVAL 50
+#endif
 #define LWIP_TCP_RTO_TIME 1500
 #define LWIP_WND_SCALE 0
 #define TCP_QUEUE_OOSEQ 1

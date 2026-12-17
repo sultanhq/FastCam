@@ -341,6 +341,22 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("# CONFIG_FC_HEAP_TRACE_SINGLE_FRAME is not set",restored)
         self.assertIn("CONFIG_HEAP_TRACING_OFF=y",restored)
 
+    def test_timer25_independent_and_reversible(self):
+        # Arrange - preferred startup and diagnostics with private credentials.
+        from apply_profile import key
+        def profile(name): return (ROOT/"profiles"/(name+".defaults")).read_text()
+        def settings(config): return {key(line):line for line in config.splitlines() if key(line)}
+        baseline = merge('CONFIG_FC_SSID="private"\n', [profile(n) for n in
+            ("mjpeg","net-preferred","net-stall","cam-adaptive-startup")])
+        # Act
+        trial = merge(baseline,[profile("net-timer25")])
+        # Assert - change only timer; preserve RTO, Q14, other settings and rollback.
+        self.assertEqual(settings(trial),dict(settings(baseline),
+            CONFIG_LWIP_TCP_TMR_INTERVAL="CONFIG_LWIP_TCP_TMR_INTERVAL=25"))
+        self.assertEqual(settings(merge(trial,[profile("net-timer50")])),settings(baseline))
+        self.assertIn("CONFIG_LWIP_TCP_RTO_TIME=1500",trial)
+        self.assertIn("CONFIG_FC_ADAPTIVE_STARTUP=y",trial)
+
     def test_reject_credentials(self):
         # Arrange / Act / Assert - disallow profiles replacing a secret.
         with self.assertRaises(ValueError):merge("",['CONFIG_FC_PASSWORD="new"'])
