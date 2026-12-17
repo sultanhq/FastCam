@@ -70,3 +70,51 @@ throughput, recovery time, retransmission count, congestion-window behavior,
 heap and DMA margins; keep stock reference and reversible patch. Do not
 apply global traffic shaping on Nimbus. Hardware acceptance uses matched
 darkness and daylight workloads with 15 FPS target and existing guards.
+
+## v0.8.21.8 experiment
+
+This is an independently selectable, source-pinned NewReno-style prototype,
+not a claim of complete RFC 6582 conformance. Reference:
+https://www.rfc-editor.org/rfc/rfc6582.html (section 3.2).
+
+For established local port 81 connections, save an exclusive recovery
+boundary on fast retransmit, distinguish partial/full ACKs, deflate cwnd
+on partial ACK, requeue the earliest remaining segment after pruning both
+queues, reset the timer on the first partial ACK only, and exit on full
+ACK or committed RTO. Use wrap-safe sequence comparisons. A boundary
+validity bit prevents a stale sequence from suppressing recovery forever.
+The PCB allocation already zeroes all fields. A full ACK uses the
+conservative bounded flight-size exit window. The existing Nagle override
+for TF_INFR allows retransmission. Additional duplicate ACKs while in
+recovery inflate cwnd. Do not inflate on duplicate ACKs blocked by the
+post-recovery boundary. Retain retry accounting and RTO estimation on
+partial ACKs; many partial retransmissions may therefore hit the existing
+retry limit. No changes to timer interval, initial RTO, backoff or SDK
+configuration. Existing busy pbuf handling is used; if a requeued segment
+fails to output, preserve ordering when the timeout moves remaining
+unacked segments back to unsent. Other ports retain stock behavior;
+the PCB layout changes for all connections in a patched build.
+
+Host harness compiles the exact pinned SDK TCP implementation, actual
+pbuf/memp/queue/output code and real tcp_slowtmr. Synthetic cumulative
+ACKs and a fake netif provide repeatable faults without touching Nimbus
+networking. The fixture starts with a real allocated PCB in an established
+state, not a real peer handshake. Exercises no loss, single loss, adjacent
+and separated gaps, wraparound, full ACK, timer preservation, busy pbuf,
+output failure, lost retransmission, duplicate ACK guard after timeout
+and a non-video port. Tests verify source round trip and reject unknown
+files. Host IPv4/no-SYS/no-checksum configuration is not the ESP32 Wi-Fi
+port; on-device build, handshake/teardown, window variation, memory,
+interoperability, sustained performance and actual packet-loss validation
+remain necessary. CI compiles the patched firmware separately, retains
+stock smoke and full regression workflows. The UART trace patch is
+mutually exclusive with this prototype.
+
+Hardware A/B (not performed): use fresh v0.8.21.8 stock and NewReno
+containers/builds with the same Q14 startup profile and bounded stall
+metrics. Confirm recovery mode from /api/network; compare 3 x 600 s
+UXGA Q10/24MHz/15fps dark streams, PCAP with verified nonzero capture
+and no kernel drops, identical scene and guard thresholds. Controlled
+loss should use a dedicated isolated test interface/namespace or access
+point and never host-wide traffic shaping. Do not assume a reduction in
+RTO stalls caused by ACK loss or lack of three duplicate ACKs.

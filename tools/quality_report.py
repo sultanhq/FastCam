@@ -127,6 +127,8 @@ def format_case(row, name):
         net=row.get("network_after",{})
         if "wifi_dynamic_tx_buffers" in net and "tcp_send_buffer_config" in net:
             lines.append(f"  configured network limits: dynamic TX={net['wifi_dynamic_tx_buffers']}, TCP send={net['tcp_send_buffer_config']} bytes, BA={net.get('wifi_tx_ba_window','-')}")
+        if "tcp_newreno_experiment" in net:
+            lines.append(f"  TCP recovery: {'NewReno experimental' if net['tcp_newreno_experiment']==1 else 'stock'}")
         if "tcpip_task_core_config" in net:
             lines.append(f"  TCP/IP affinity: {net['tcpip_task_core_config']} (-1=unpinned); priority {net.get('tcpip_task_priority','-')}")
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
