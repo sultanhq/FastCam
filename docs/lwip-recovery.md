@@ -118,3 +118,59 @@ and no kernel drops, identical scene and guard thresholds. Controlled
 loss should use a dedicated isolated test interface/namespace or access
 point and never host-wide traffic shaping. Do not assume a reduction in
 RTO stalls caused by ACK loss or lack of three duplicate ACKs.
+
+
+## Scoped hardware loss harness (host tooling only)
+
+Natural-loss 2026-12-17 v0.8.21.8 A/B: stock 2,039,046 packets with no
+Wireshark recovery flags; NewReno 1,785,764 packets with two fast retries
+at distinct sequence positions (140,120 bytes apart). No evidence of a
+partial-ACK recovery benefit yet. All preferred heap/stack margins met;
+JPEG sizes differed. Do not promote NewReno based on these runs.
+
+`tools/controlled_loss.py` uses the authenticated 16 MiB synthetic direct
+TCP endpoint rather than MJPEG to remove JPEG variability. Requires
+Linux, nftables, NFQUEUE kernel support and Python NetfilterQueue (check
+the distro package, or use a dedicated venv with libnetfilter-queue-dev).
+No dependencies are installed automatically. Run only on the authorized
+private camera with viewers/Frigate stopped. Reserve a fresh client socket
+for each transfer. A uniquely named temporary IPv4 nft table queues only
+the exact camera/client IP and TCP port tuple, inbound and outbound.
+No routing changes, global tc, flushes, broad packet dropping or permanent
+firewall changes. Queue bypass is fail-open if the listener disappears;
+normal exit, Ctrl+C and SIGTERM delete the table. If killed with SIGKILL
+or cleanup fails, remove the exact printed table with
+`sudo nft delete table ip TABLE_NAME` (do not flush the ruleset).
+A stale table may queue a later reuse of the same tuple, so verify cleanup.
+
+Example on installed NewReno firmware, first one no-loss trial:
+
+    sudo python3 tools/controlled_loss.py 192.168.4.85 --expect newreno --scenario none --repeat 1 --confirm-controlled-loss
+
+Then all scenarios:
+
+    sudo python3 tools/controlled_loss.py 192.168.4.85 --expect newreno --repeat 3 --confirm-controlled-loss | tee benchmark-results/V08218-NEWRENO-LOSS.jsonl
+
+Token is prompted without echo (or FASTCAM_TOKEN from the invoking
+environment); no packet payload or token is written to results. The
+queue sees packet headers only. JSON lines on stdout, progress on stderr.
+Use unique output names to avoid overwriting existing results.
+Repeat with a stock flash and `--expect stock` for the matched reference.
+Firmware mode is checked before testing and between transfers.
+Start after 1 MiB of TCP data at the next new full-sized MSS segment.
+Patterns: no loss, single, adjacent (0/1), separated (0/2), triple (0/2/4),
+first segment plus first retransmission. Retransmits are admitted after
+the requested drop count. Multi-loss cases must show all intended first
+drops before the first retry and within the observed original flight.
+Partial ACK observations include ACK-to-retry timing and duplicate ACK
+counts before the next retry. They are packet-level evidence, not direct
+readouts of sender state. Report total first-drop-to-cumulative-ACK time.
+Linux receive coalescing may prevent exact segment selection; do not
+disable GRO globally. Split/coalesced targets, queue drops, missed
+patterns, incomplete transfers or unexpected firmware are inconclusive.
+The no-loss run measures harness overhead and basic connectivity.
+A queue can introduce latency or alter ACK timing; compare both modes
+under the identical harness and do not equate results to Wi-Fi loss.
+No hardware harness run has been performed. Host CI tests parser, scoped
+rules, loss selection, wraparound, partial ACK evidence and invalid cases;
+actual nft/NFQUEUE compatibility must be verified on Nimbus.
