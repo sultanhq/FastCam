@@ -138,8 +138,13 @@ for each transfer. A uniquely named temporary IPv4 nft table queues only
 the exact camera/client IP and TCP port tuple, inbound and outbound.
 No routing changes, global tc, flushes, broad packet dropping or permanent
 firewall changes. Queue bypass is fail-open if the listener disappears;
-normal exit, Ctrl+C and SIGTERM delete the table. If killed with SIGKILL
-or cleanup fails, remove the exact printed table with
+normal exit, Ctrl+C and SIGTERM attempt verified table deletion. Signals
+are deferred during a case until cleanup can run, with bounded polling
+and nft subprocess timeouts. The table name and emergency cleanup command
+are printed before installation; a failed install is treated as a possible
+commit, and absence is checked through the nft JSON table list. Existing
+tables are not intentionally removed. If killed with SIGKILL or cleanup
+fails, remove the exact printed table with
 `sudo nft delete table ip TABLE_NAME` (do not flush the ruleset).
 A stale table may queue a later reuse of the same tuple, so verify cleanup.
 

@@ -1,10 +1,14 @@
+import json
+import signal
 import struct
+import subprocess
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from controlled_loss import LossPlan, Packet, parse_packet, rules, MASK
+from controlled_loss import LossPlan, Packet, parse_packet, rules, MASK, deferred_interrupts, temporary_table
 
 M=1440
 BASE=0xfffff000
@@ -111,6 +115,92 @@ class TestLoss(unittest.TestCase):
         self.assertIn("ip saddr 192.168.4.29 ip daddr 192.168.4.85 tcp sport 54321 tcp dport 81",s)
         self.assertEqual(s.count("queue num 23456 bypass"),2)
         self.assertNotIn("flush",s)
+
+class TestTableCleanup(unittest.TestCase):
+    def fake_nft(self, *, interrupt=None, fail_install=False, committed=True,
+                 existing=False, fail_delete=False):
+        state = {"present": existing, "deleted": 0, "installs": 0}
+
+        def nft(*args, data=None):
+            if args == ("-j", "list", "tables"):
+                return json.dumps({"nftables": [
+                    {"table": {"family": "ip", "name": "fastcam_loss_test"}}
+                ] if state["present"] else []})
+            if args == ("-f", "-"):
+                state["installs"] += 1
+                state["present"] = committed
+                if interrupt:
+                    signal.raise_signal(interrupt)
+                if fail_install:
+                    raise subprocess.CalledProcessError(1, "nft")
+                return ""
+            if args == ("delete", "table", "ip", "fastcam_loss_test"):
+                state["deleted"] += 1
+                if fail_delete:
+                    raise subprocess.CalledProcessError(1, "nft")
+                state["present"] = False
+                return ""
+            raise AssertionError(args)
+
+        return state, nft
+
+    def test_interrupt_after_commit_before_return(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                # Arrange - nft commits then a signal arrives before return.
+                state, fake = self.fake_nft(interrupt=sig)
+                previous = signal.getsignal(sig)
+                # Act
+                with patch("controlled_loss.nft", side_effect=fake):
+                    with self.assertRaises(KeyboardInterrupt):
+                        with deferred_interrupts() as check:
+                            with temporary_table("fastcam_loss_test", "rules"):
+                                check()
+                                self.fail("Interrupted case must not start transfer")
+                # Assert
+                self.assertFalse(state["present"])
+                self.assertEqual(state["deleted"], 1)
+                self.assertEqual(signal.getsignal(sig), previous)
+
+    def test_failed_install_uncertain_commit(self):
+        for committed in (True, False):
+            with self.subTest(committed=committed):
+                # Arrange
+                state, fake = self.fake_nft(fail_install=True, committed=committed)
+                # Act
+                with patch("controlled_loss.nft", side_effect=fake):
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        with temporary_table("fastcam_loss_test", "rules"):
+                            self.fail("Failed installation must not yield")
+                # Assert
+                self.assertFalse(state["present"])
+                self.assertEqual(state["deleted"], int(committed))
+
+    def test_existing_table_not_deleted(self):
+        # Arrange
+        state, fake = self.fake_nft(existing=True)
+        # Act
+        with patch("controlled_loss.nft", side_effect=fake):
+            with self.assertRaises(RuntimeError):
+                with temporary_table("fastcam_loss_test", "rules"):
+                    self.fail("Existing table must not be used")
+        # Assert
+        self.assertTrue(state["present"])
+        self.assertEqual(state["deleted"], 0)
+        self.assertEqual(state["installs"], 0)
+
+    def test_cleanup_failure_not_silenced(self):
+        # Arrange
+        state, fake = self.fake_nft(fail_delete=True)
+        # Act
+        with patch("controlled_loss.nft", side_effect=fake):
+            with self.assertRaises(subprocess.CalledProcessError):
+                with temporary_table("fastcam_loss_test", "rules"):
+                    pass
+        # Assert
+        self.assertTrue(state["present"])
+        self.assertEqual(state["deleted"], 1)
+
 
 if __name__=="__main__":
     unittest.main()

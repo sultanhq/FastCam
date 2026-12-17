@@ -6,6 +6,7 @@ Run on an idle camera you own, with Frigate/viewers stopped.
 """
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 import getpass
 import http.client
@@ -209,8 +210,71 @@ add rule ip {table} tx ip saddr {local} ip daddr {camera} tcp sport {port} tcp d
 
 
 def nft(*args, data=None):
+    # Terminal Ctrl+C must not interrupt nft independently of Python.
+    # subprocess.run waits for (or kills and reaps) the child before returning.
     return subprocess.run(["nft", *args], input=data, text=True,
-                          check=True, capture_output=True).stdout
+                          check=True, capture_output=True,
+                          start_new_session=True, timeout=15).stdout
+
+
+@contextmanager
+def deferred_interrupts():
+    """Record SIGINT/SIGTERM until the current case's cleanup is finished."""
+    pending = False
+
+    def record(signum, frame):
+        nonlocal pending
+        pending = True
+
+    def check():
+        if pending:
+            raise KeyboardInterrupt
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {s: signal.getsignal(s) for s in signals}
+    try:
+        for s in signals:
+            signal.signal(s, record)
+        yield check
+        check()
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+
+def table_exists(table):
+    entries = json.loads(nft("-j", "list", "tables"))["nftables"]
+    return any(e.get("table", {}).get("family") == "ip" and
+               e["table"].get("name") == table for e in entries)
+
+
+@contextmanager
+def temporary_table(table, data):
+    # Never remove a table that was present before our attempt.
+    if table_exists(table):
+        raise RuntimeError("Generated table already exists; refusing to use it")
+    print(f"Temporary table: {table}; emergency cleanup: sudo nft delete table ip {table}",
+          file=sys.stderr, flush=True)
+    try:
+        # Enter the cleanup scope BEFORE invoking nft: a failed/interrupted
+        # command is not proof that the kernel did not commit the transaction.
+        nft("-f", "-", data=data)
+        yield
+    finally:
+        try:
+            if table_exists(table):
+                try:
+                    nft("delete", "table", "ip", table)
+                except (subprocess.SubprocessError, OSError):
+                    # A failed delete can also have committed; verify below.
+                    if table_exists(table):
+                        raise
+            if table_exists(table):
+                raise RuntimeError("Temporary table still present after cleanup")
+        except Exception:
+            print(f"CLEANUP FAILED: sudo nft delete table ip {table}",
+                  file=sys.stderr, flush=True)
+            raise
 
 
 def queue_stats(number):
@@ -249,6 +313,15 @@ def transfer(sock, host, token, memory, result):
 
 
 def run_case(host, token, scenario, mss, warmup, memory, timeout, NetfilterQueue):
+    # Defer repeated interrupts across installation AND cleanup. Check at
+    # bounded polling points, then unwind resources before raising to caller.
+    with deferred_interrupts() as check_interrupt:
+        return _run_case(host, token, scenario, mss, warmup, memory, timeout,
+                         NetfilterQueue, check_interrupt)
+
+
+def _run_case(host, token, scenario, mss, warmup, memory, timeout, NetfilterQueue,
+              check_interrupt):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
         route.connect((host,81))
         local = route.getsockname()[0]
@@ -256,7 +329,7 @@ def run_case(host, token, scenario, mss, warmup, memory, timeout, NetfilterQueue
     table = "fastcam_loss_" + secrets.token_hex(6)
     number = 20000 + secrets.randbelow(40000)
     result = {}
-    installed = bound = False
+    bound = False
     queue = NetfilterQueue()
     worker = None
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -284,39 +357,35 @@ def run_case(host, token, scenario, mss, warmup, memory, timeout, NetfilterQueue
             queue.bind(number,callback,max_len=4096,range=128,sock_len=4*1024*1024)
             bound = True
             before = queue_stats(number)
-            nft("-f","-",data=rules(table,local,port,host,number))
-            installed = True
-            print(f"{scenario}: dedicated {local}:{port} -> {host}:81; table {table}",
-                  file=sys.stderr,flush=True)
-            worker = threading.Thread(target=transfer,args=(sock,host,token,memory,result),daemon=True)
-            worker.start()
-            deadline = time.monotonic()+timeout
-            while worker.is_alive() and time.monotonic()<deadline:
-                if select.select([queue.get_fd()],[],[],0.05)[0]:
-                    queue.run(False)
-            if worker.is_alive():
-                plan.reject("test deadline exceeded")
-            # Drain trailing ACKs without waiting indefinitely.
-            until = time.monotonic()+0.25
-            while time.monotonic()<until:
-                if select.select([queue.get_fd()],[],[],0.02)[0]:
-                    queue.run(False)
-            after = queue_stats(number)
-            result["queue_drops"] = [b-a for a,b in zip(before,after)]
-            if any(result["queue_drops"]):
-                plan.reject("uncontrolled NFQUEUE drops")
+            check_interrupt()
+            print(f"{scenario}: dedicated {local}:{port} -> {host}:81",
+                  file=sys.stderr, flush=True)
+            with temporary_table(table, rules(table, local, port, host, number)):
+                check_interrupt()
+                worker = threading.Thread(target=transfer,args=(sock,host,token,memory,result),daemon=True)
+                worker.start()
+                deadline = time.monotonic()+timeout
+                while worker.is_alive() and time.monotonic()<deadline:
+                    check_interrupt()
+                    if select.select([queue.get_fd()],[],[],0.05)[0]:
+                        queue.run(False)
+                if worker.is_alive():
+                    plan.reject("test deadline exceeded")
+                # Drain trailing ACKs without waiting indefinitely.
+                until = time.monotonic()+0.25
+                while time.monotonic()<until:
+                    check_interrupt()
+                    if select.select([queue.get_fd()],[],[],0.02)[0]:
+                        queue.run(False)
+                after = queue_stats(number)
+                result["queue_drops"] = [b-a for a,b in zip(before,after)]
+                if any(result["queue_drops"]):
+                    plan.reject("uncontrolled NFQUEUE drops")
         finally:
             try:
-                if installed:
-                    try:
-                        nft("delete","table","ip",table)
-                    except Exception:
-                        print(f"CLEANUP FAILED: sudo nft delete table ip {table}",
-                              file=sys.stderr,flush=True)
-                        raise
-            finally:
                 if bound:
                     queue.unbind()
+            finally:
                 if worker is not None and worker.is_alive():
                     try:
                         sock.shutdown(socket.SHUT_RDWR)
