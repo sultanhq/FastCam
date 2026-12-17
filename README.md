@@ -475,3 +475,15 @@ NewReno workflow. Use `--expect-timer 25` in the controlled-loss harness
 for the trial, `--expect-timer 50` for reference. This is an experiment,
 not a guarantee of a halved observed RTO. See the recovery document for
 the isolated A/B and promotion criteria.
+
+
+### v0.8.21.10: camera lifecycle integrity
+
+Keep Timer50 with NewReno and Q14 startup as preferred experimental
+reference. Timer25 remains available but is not promoted. Add the
+opt-in source-pinned `tools/camera_lifecycle.py lifecycle` experiment
+after the existing component patches, and undo it FIRST before
+reconfiguration. Stage-specific lifecycle counters in /api/network
+help distinguish driver init, frequency, sensor and warmup errors.
+See [camera integrity](docs/camera-integrity.md) for exact scope,
+rollback and hardware validation. No DMA/JPEG data-path changes.

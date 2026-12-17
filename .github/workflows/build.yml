@@ -53,6 +53,7 @@ jobs:
           python tests/test_lwip_recovery.py
           python tests/test_lwip_newreno.py
           python tests/test_controlled_loss.py
+          python tests/test_camera_lifecycle.py
 
   smoke:
     name: Firmware smoke (${{ matrix.variant }})

@@ -270,3 +270,20 @@ Hardware protocol (pending):
 Only if granularity is insufficient should a separate source-pinned
 estimator/floor or retransmission-backoff experiment be considered.
 Do not stack such a change with timer25 in the initial A/B.
+
+
+## Timer25 hardware outcome (2026-12-17)
+
+Matched v0.8.21.9 NewReno synthetic tests: timer50 30/30 valid, timer25
+29/30 (one split/coalesced trial). Median lost-retransmission recovery
+276.238 -> 164.314 ms, subsequent wait 270.343 -> 151.450 ms.
+No-loss throughput 28.125 -> 25.849 Mbps (sequential runs).
+Timer25 dark 3 x 600 s: median 14.854 FPS, 10 slow successful writes,
+CPU1 mean 65.0%, 49 EOF events, one still-capture HTTP 503. Historical
+v0.8.21.8 NewReno timer50 had 14.880 FPS, 31 slow writes, CPU1 42.7%,
+9 EOF events. JPEG sizes and network conditions differed; not a matched
+streaming A/B. Timer25 PCAP 2,002,593 packets includes 15 Wireshark-classified
+spurious retransmissions in one ~8.85 ms burst. No evidence of continuous
+retransmission overhead. Cause and exact sender timer state unconfirmed.
+Keep timer50 as preferred experimental reference; timer25 stays opt-in.
+Move to lifecycle and camera integrity, not further global timer reduction.

@@ -125,6 +125,9 @@ def format_case(row, name):
             else:
                 lines.append("  slow frame events unavailable (handler not complete)")
         net=row.get("network_after",{})
+        if isinstance(net.get("camera_lifecycle"),dict):
+            lines.append("  camera lifecycle (boot totals): "+", ".join(
+                f"{key}={value}" for key,value in net["camera_lifecycle"].items()))
         if "wifi_dynamic_tx_buffers" in net and "tcp_send_buffer_config" in net:
             lines.append(f"  configured network limits: dynamic TX={net['wifi_dynamic_tx_buffers']}, TCP send={net['tcp_send_buffer_config']} bytes, BA={net.get('wifi_tx_ba_window','-')}")
         if "tcp_timer_interval_ms" in net:
