@@ -1,0 +1,297 @@
+name: ESP32 full regression
+on:
+  schedule:
+    - cron: '20 3 * * *'
+  push:
+    tags:
+      - '**'
+  workflow_dispatch:
+concurrency:
+  group: fastcam-full-regression-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  full-regression:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run complete historical regression sequence
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          if command -v ccache >/dev/null 2>&1; then
+            export IDF_CCACHE_ENABLE=1
+            export CCACHE_DIR=/tmp/fastcam-full-ccache
+            export CCACHE_MAXSIZE=1G
+          fi
+          cc -std=c11 -Wall -Wextra -Werror tests/test_timing.c -o /tmp/fastcam-timing-test
+          /tmp/fastcam-timing-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_settings.c -o /tmp/fastcam-settings-test
+          /tmp/fastcam-settings-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_mjpeg.c -o /tmp/fastcam-mjpeg-test
+          /tmp/fastcam-mjpeg-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_frame_pacing.c -o /tmp/fastcam-pacing-test
+          /tmp/fastcam-pacing-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_tx_latency.c -o /tmp/fastcam-latency-test
+          /tmp/fastcam-latency-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_quality.c -o /tmp/fastcam-adaptive-test
+          /tmp/fastcam-adaptive-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_adaptive_diagnostics.c -o /tmp/fastcam-adaptive-diag-test
+          /tmp/fastcam-adaptive-diag-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_capture_duration.c -o /tmp/fastcam-capture-duration-test
+          /tmp/fastcam-capture-duration-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_pressure_diagnostics.c -o /tmp/fastcam-pressure-test
+          /tmp/fastcam-pressure-test
+          cc -std=c11 -Wall -Wextra -Werror tests/test_stall_diagnostics.c -o /tmp/fastcam-stall-test
+          /tmp/fastcam-stall-test
+          python -m py_compile tools/capture_only.py
+          python tests/test_capture_only.py
+          python tests/test_quality_report.py
+          python tests/test_latency_report.py
+          python tests/test_profiles.py
+          python tests/test_record_benchmark.py
+          python tests/test_network_benchmark.py
+          python -m compileall -q custom_components/fastcam
+          python tests/test_dma_patch.py
+          python tests/test_jpeg_buffer.py
+          python tests/test_quality_matrix.py
+          python tests/test_lwip_recovery.py
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-stable.defaults;profiles/net-direct.defaults;profiles/cam-core1.defaults;profiles/net-iram.defaults' set-target esp32
+          grep -qx 'CONFIG_FC_WIFI_STRONGEST_AP=y' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=8192' sdkconfig
+          grep -qx 'CONFIG_CAMERA_CORE1=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_IRAM_OPTIMIZATION=y' sdkconfig
+          python tools/jpeg_buffer.py --percent 200
+          python tools/camera_diagnostics.py
+          python tools/dma_ring.py --block-kib 8
+          idf.py build
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/camera_diagnostics.py --check
+          python tools/dma_ring.py --block-kib 8 --check
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8
+          idf.py build
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/camera_diagnostics.py --check
+          for core in 0 1; do
+            python tools/apply_profile.py net-video-core$core
+            idf.py reconfigure
+            grep -qx "CONFIG_FC_VIDEO_TASK_CORE=$core" sdkconfig
+            python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+            python tools/camera_diagnostics.py --check
+            python tools/jpeg_buffer.py --percent 200 --check
+            idf.py build
+          done
+          python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
+          python tools/apply_profile.py net-precise-pace
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=-1' sdkconfig
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+          idf.py build
+          python tools/apply_profile.py net-early-fb
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_EARLY_FB_RETURN=y' sdkconfig
+          grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
+          idf.py build
+          python tools/camera_diagnostics.py --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRECISE_PACING is not set' sdkconfig
+          grep -qx '# CONFIG_FC_EARLY_FB_RETURN is not set' sdkconfig
+          python tools/apply_profile.py net-video-stack6
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=6144' sdkconfig
+          python tools/dma_ring.py --ring-kib 64 --block-kib 8 --check
+          idf.py build
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8
+          idf.py build
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/camera_diagnostics.py --check
+          python tools/apply_profile.py net-precise-pace
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=6144' sdkconfig
+          grep -qx 'CONFIG_FC_PRECISE_PACING=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-tx-diag
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_TX_DIAGNOSTICS=y' sdkconfig
+          idf.py build
+          for timer in 100 50 250; do
+            python tools/apply_profile.py net-timer$timer
+            idf.py reconfigure
+            grep -qx "CONFIG_LWIP_TCP_TMR_INTERVAL=$timer" sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
+            idf.py build
+          done
+          python tools/apply_profile.py net-ba6 net-snd23
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=6' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=23360' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-ba12 net-snd32
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+          for choice in core0 core1 unpinned; do
+            python tools/apply_profile.py net-tcpip-$choice
+            idf.py reconfigure
+            case "$choice" in
+              core0) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y' sdkconfig ;;
+              core1) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig ;;
+              unpinned) grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_NO_AFFINITY=y' sdkconfig ;;
+            esac
+            idf.py build
+          done
+          python tools/apply_profile.py net-timer50 cam-adaptive
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_MAX_QUALITY=25' sdkconfig
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          idf.py build
+          cp managed_components/espressif__esp32-camera/driver/cam_hal.c /tmp/fastcam-cam-hal-before.c
+          python tools/camera_diagnostics.py --contention
+          python tools/camera_diagnostics.py --contention --check
+          python tools/camera_diagnostics.py --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          idf.py build
+          python tools/camera_diagnostics.py --no-contention
+          python tools/camera_diagnostics.py --no-contention --check
+          cmp /tmp/fastcam-cam-hal-before.c managed_components/espressif__esp32-camera/driver/cam_hal.c
+          python tools/jpeg_buffer.py --percent 200 --check
+          idf.py build
+          python tools/apply_profile.py mjpeg net-preferred net-pressure
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=6144' sdkconfig
+          grep -qx 'CONFIG_FC_VIDEO_TASK_CORE=0' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+          grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_STATS=y' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
+          idf.py build
+          # Negative configuration check: a cycle counter cannot feed us-based diagnostics.
+          sed -i 's/^CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y$/# CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER is not set/;s/^# CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK is not set$/CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK=y/' sdkconfig
+          idf.py reconfigure
+          grep -qx 'CONFIG_FREERTOS_RUN_TIME_STATS_USING_CPU_CLK=y' sdkconfig
+          if grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig; then
+            echo 'Pressure diagnostics unexpectedly enabled with CPU-cycle clock' >&2
+            exit 1
+          fi
+          python tools/apply_profile.py net-pressure net-heap-trace
+          idf.py reconfigure
+          grep -qx 'CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y' sdkconfig
+          grep -qx 'CONFIG_FC_PRESSURE_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_STANDALONE=y' sdkconfig
+          grep -qx 'CONFIG_FC_HEAP_TRACE_WINDOW=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-pressure-off net-heap-trace-deep
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_STACK_DEPTH=4' sdkconfig
+          grep -qx 'CONFIG_FC_HEAP_TRACE_SINGLE_FRAME=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-preferred
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_PRESSURE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_HEAP_TRACING_OFF=y' sdkconfig
+          idf.py build
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+          # Independent TX count trials, retaining TCP/BA and all affinities.
+          for count in 24 16 32; do
+            python tools/apply_profile.py net-txbuf$count
+            idf.py reconfigure
+            grep -qx "CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=$count" sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_TX_BA_WIN=12' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+            idf.py build
+          done
+          python tools/apply_profile.py net-snd28
+          idf.py reconfigure
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=28032' sdkconfig
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-snd32
+          idf.py reconfigure
+          grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+          python tools/apply_profile.py net-preferred
+          idf.py reconfigure
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+          for priority in 20 16 18; do
+            python tools/apply_profile.py net-tcpip-prio$priority
+            idf.py reconfigure
+            grep -qx "CONFIG_LWIP_TCPIP_TASK_PRIO=$priority" sdkconfig
+            grep -qx 'CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU1=y' sdkconfig
+            grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+            grep -qx 'CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32120' sdkconfig
+            idf.py build
+          done
+          python tools/apply_profile.py net-stall
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_STALL_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_PRIO=18' sdkconfig
+          grep -qx 'CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-startup
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
+          grep -qx 'CONFIG_FC_STALL_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCPIP_TASK_PRIO=18' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-startup-off net-stall-off
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_STALL_DIAGNOSTICS is not set' sdkconfig
+          grep -qx '# CONFIG_FC_ADAPTIVE_STARTUP is not set' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-diag
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_ADAPTIVE_DIAGNOSTICS=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py cam-adaptive-diag-off
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_ADAPTIVE_DIAGNOSTICS is not set' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_QUALITY=y' sdkconfig
+          python tools/apply_profile.py cam-adaptive-off net-timer250
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_ADAPTIVE_QUALITY is not set' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-fold-trailer net-nodelay net-segment8 net-early-fb
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_FOLD_TRAILER=y' sdkconfig
+          grep -qx 'CONFIG_FC_TCP_NODELAY=y' sdkconfig
+          grep -qx 'CONFIG_FC_TX_SEGMENT_BYTES=8192' sdkconfig
+          grep -qx 'CONFIG_FC_EARLY_FB_RETURN=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py net-telemetry-stack2 net-led-stack1536
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_TELEMETRY_STACK_BYTES=2048' sdkconfig
+          grep -qx 'CONFIG_FC_LED_STACK_BYTES=1536' sdkconfig
+          idf.py build
+          python tools/apply_profile.py mjpeg net-stable cam-core1 net-iram net-tx-diag
+          idf.py reconfigure
+          grep -qx '# CONFIG_FC_DIRECT_MJPEG is not set' sdkconfig
+          grep -qx 'CONFIG_FC_TX_DIAGNOSTICS=y' sdkconfig
+          idf.py build
+          python tools/apply_profile.py mjpeg net-stable net-direct cam-core1 net-iram
+          idf.py reconfigure
+          grep -qx 'CONFIG_FC_VIDEO_STACK_BYTES=8192' sdkconfig
+          grep -qx '# CONFIG_FC_TX_DIAGNOSTICS is not set' sdkconfig
+          grep -qx '# CONFIG_FC_FOLD_TRAILER is not set' sdkconfig
+          grep -qx 'CONFIG_FC_TX_SEGMENT_BYTES=0' sdkconfig
+          grep -qx 'CONFIG_FC_TELEMETRY_STACK_BYTES=3072' sdkconfig
+          grep -qx 'CONFIG_FC_LED_STACK_BYTES=2048' sdkconfig
+          grep -qx '# CONFIG_FC_PRECISE_PACING is not set' sdkconfig
+          python tools/dma_ring.py --block-kib 8
+          python tools/dma_ring.py --block-kib 8 --check
+          idf.py build
