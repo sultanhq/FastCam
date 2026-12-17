@@ -20,8 +20,8 @@ def run(host, token, seconds, quality, xclk, fps, path):
            "initial": initial, "errors": []}
     restore = False
     try:
-        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7"}:
-            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.7")
+        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8"}:
+            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.8")
         # A timed-out settings POST may have taken effect on the camera.
         restore = True
         row["settings"] = request(host, "/api/settings", token, requested)

@@ -43,6 +43,9 @@
 #include "esp_mac.h"
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
+#ifndef FASTCAM_NEWRENO_EXPERIMENT
+#define FASTCAM_NEWRENO_EXPERIMENT 0
+#endif
 #ifdef CONFIG_FC_DISCOVERY
 #include "mdns.h"
 #endif
@@ -926,7 +929,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.7\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.8\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1104,9 +1107,9 @@ static esp_err_t network_info(httpd_req_t *r){
         else if(ps==WIFI_PS_MIN_MODEM)mode="min_modem";
         else if(ps==WIFI_PS_MAX_MODEM)mode="max_modem";
     }
-    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\",\"tcpip_task_core_config\":%d,\"tcpip_task_priority\":%d}",
+    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\",\"tcpip_task_core_config\":%d,\"tcpip_task_priority\":%d,\"tcp_newreno_experiment\":%d}",
         CONFIG_LWIP_TCP_TMR_INTERVAL,CONFIG_LWIP_TCP_RTO_TIME,mode,
-        (CONFIG_LWIP_TCPIP_TASK_AFFINITY==0?0:CONFIG_LWIP_TCPIP_TASK_AFFINITY==1?1:-1),CONFIG_LWIP_TCPIP_TASK_PRIO);
+        (CONFIG_LWIP_TCPIP_TASK_AFFINITY==0?0:CONFIG_LWIP_TCPIP_TASK_AFFINITY==1?1:-1),CONFIG_LWIP_TCPIP_TASK_PRIO,FASTCAM_NEWRENO_EXPERIMENT);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     e=httpd_resp_send_chunk(r,out,(size_t)n);
     return e==ESP_OK?httpd_resp_send_chunk(r,NULL,0):e;

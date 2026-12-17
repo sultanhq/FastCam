@@ -1,4 +1,4 @@
-# FastCam v0.8.21.7 — native MJPEG
+# FastCam v0.8.21.8 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -439,3 +439,16 @@ Run it manually before merging changes to SDK patches, profile behavior,
 or network recovery; routine checks do not substitute for full coverage.
 The existing separate lwIP recovery trace workflow remains in place.
 No firmware version or behavior changes in the CI optimisation.
+
+### v0.8.21.8: experimental NewReno recovery
+
+See [lwIP recovery investigation](docs/lwip-recovery.md). Stock lwIP remains
+the default. In a fresh disposable ESP-IDF 5.4.2 container, run
+`python tools/lwip_newreno.py newreno` after reconfiguration and before
+a clean build. Use `check-newreno` to verify, or `stock` / `check-stock`
+to restore and verify. Never combine with the UART trace patch. The
+network API and quality report identify the compiled recovery mode.
+Only established local port 81 connections enter the experimental recovery
+path; the patch changes PCB layout, so do not reuse incompatible build
+objects. Retain Q14 startup, TX16, DMA56/block8, JPEG200%, priority 18 and
+existing timers. Hardware and broader protocol validation outstanding.
