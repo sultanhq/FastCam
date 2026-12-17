@@ -32,13 +32,15 @@ def run(root):
         for mode in ("stock", "newreno"):
             nr.apply(work, mode)
             nr.apply(work, "check-" + mode)
-            executable = work / ("test-" + mode)
             sources = [src / "core" / (name + ".c") for name in CORE]
             sources += [src / "core/ipv4" / name for name in ("ip4.c", "ip4_addr.c")]
-            cmd = ["cc", "-std=c11", "-O1", "-g", "-I" + str(fixture / "include"),
-                   "-I" + str(src / "include"), str(fixture / "test_recovery.c")]
-            subprocess.run(cmd + [str(s) for s in sources] + ["-o", str(executable)], check=True)
-            subprocess.run([str(executable), mode], check=True)
+            for timer in (50,25):
+                executable = work / f"test-{mode}-{timer}"
+                cmd = ["cc", "-std=c11", "-O1", "-g", f"-DTCP_TMR_INTERVAL={timer}",
+                       "-I" + str(fixture / "include"), "-I" + str(src / "include"),
+                       str(fixture / "test_recovery.c")]
+                subprocess.run(cmd + [str(s) for s in sources] + ["-o", str(executable)], check=True)
+                subprocess.run([str(executable), mode], check=True)
 
         # Assert - exact source rollback and rejection of an unknown source.
         nr.apply(work, "stock")

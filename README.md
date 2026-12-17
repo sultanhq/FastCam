@@ -1,4 +1,4 @@
-# FastCam v0.8.21.8 — native MJPEG
+# FastCam v0.8.21.9 — native MJPEG
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 
@@ -452,3 +452,26 @@ Only established local port 81 connections enter the experimental recovery
 path; the patch changes PCB layout, so do not reuse incompatible build
 objects. Retain Q14 startup, TX16, DMA56/block8, JPEG200%, priority 18 and
 existing timers. Hardware and broader protocol validation outstanding.
+
+### Preferred experimental recovery (2026-12-17)
+
+Controlled hardware loss tests demonstrate NewReno's multi-loss recovery
+benefit. Retain Q14 startup and NewReno as the preferred **experimental**
+combination, with 50 ms TCP timer (100 ms slow tick), not production
+defaults. Apply `net-preferred net-stall cam-adaptive-startup` after
+`mjpeg` as appropriate, and explicitly apply the NewReno source patch in
+the disposable SDK container. Stock remains the default SDK and rollback
+option. See [results and limitations](docs/lwip-recovery.md).
+
+### v0.8.21.9: independent RTO timer experiment
+
+Apply `net-timer25` last to select a 25 ms TCP timer (50 ms slow tick).
+Rollback with `net-timer50` without resetting Q14 or diagnostics.
+No change to the estimator, initial 1500 ms RTO, exponential backoff,
+NewReno source patch or stock defaults. The timer is global to TCP on
+the camera, unlike the port-81-specific NewReno behavior. Both timer
+variants are checked in the real lwIP host harness and built in the
+NewReno workflow. Use `--expect-timer 25` in the controlled-loss harness
+for the trial, `--expect-timer 50` for reference. This is an experiment,
+not a guarantee of a halved observed RTO. See the recovery document for
+the isolated A/B and promotion criteria.
