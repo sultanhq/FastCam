@@ -487,7 +487,20 @@ static void avg_update(atomic_uint *value,uint32_t sample){
 void fc_observe(uint32_t capture_us,uint32_t parse_us,uint32_t send_us){
     avg_update(&capture_avg,capture_us);avg_update(&parse_avg,parse_us);avg_update(&send_avg,send_us);
 }
+// Boot-lifetime, stage-specific camera lifecycle diagnostics. Only the
+// serialized camera owner writes these; HTTP readers load atomic counters.
+static atomic_uint camera_claims=0,camera_open_ok=0,camera_init_errors=0;
+static atomic_uint camera_xclk_errors=0,camera_sensor_errors=0,camera_config_errors=0;
+static atomic_uint camera_warmup_errors=0,camera_deinit_errors=0,camera_releases=0;
+static atomic_int camera_last_error=0;
 static esp_err_t camera_open(unsigned initial_quality);
+static void camera_close_driver(void){
+    esp_err_t e=esp_camera_deinit();
+    if(e!=ESP_OK){
+        atomic_fetch_add(&camera_deinit_errors,1);
+        ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));
+    }
+}
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
 static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
@@ -498,13 +511,25 @@ static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compar
 #else
     (void)mjpeg;
 #endif
-    esp_err_t e=camera_open(initial_quality);if(e!=ESP_OK){ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;}atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&capture_peak,0);atomic_store(&write_peak,0);atomic_store(&slow_writes,0);atomic_store(&successful_write_peak,0);atomic_store(&successful_slow_writes,0);atomic_store(&failed_write_peak,0);atomic_store(&quality_now,initial_quality);
+    atomic_fetch_add(&camera_claims,1);
+    esp_err_t e=camera_open(initial_quality);
+    if(e!=ESP_OK){
+        atomic_store(&camera_last_error,e);
+        ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));
+        camera_idle();atomic_store(&busy,false);
+        return e==ESP_ERR_INVALID_STATE?ESP_FAIL:e;
+    }
+    atomic_fetch_add(&camera_open_ok,1);
+    atomic_store(&capture_avg,0);atomic_store(&parse_avg,0);atomic_store(&send_avg,0);atomic_store(&capture_peak,0);atomic_store(&write_peak,0);atomic_store(&slow_writes,0);atomic_store(&successful_write_peak,0);atomic_store(&successful_slow_writes,0);atomic_store(&failed_write_peak,0);atomic_store(&quality_now,initial_quality);
 atomic_store(&header_avg,0);atomic_store(&payload_avg,0);atomic_store(&trailer_avg,0);atomic_store(&return_avg,0);
 atomic_store(&pace_wait_avg,0);atomic_store(&pace_overshoot_avg,0);atomic_store(&pace_samples,0);
 atomic_store(&pace_overruns,0);atomic_store(&pace_fallbacks,0);
 return ESP_OK;}
 esp_err_t fc_claim(void){return fc_claim_mode(false);}
-void fc_release(void){esp_err_t e=esp_camera_deinit();if(e!=ESP_OK)ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));camera_idle();atomic_store(&busy,false);}
+void fc_release(void){
+    camera_close_driver();camera_idle();
+    atomic_fetch_add(&camera_releases,1);atomic_store(&busy,false);
+}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
 static void pace_tick(uint32_t left){
     if(left){TickType_t t=pdMS_TO_TICKS((left+999)/1000);vTaskDelay(t?t:1);}
@@ -929,7 +954,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.9\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.10\",\"stream_port\":81",device_id);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1107,9 +1132,21 @@ static esp_err_t network_info(httpd_req_t *r){
         else if(ps==WIFI_PS_MIN_MODEM)mode="min_modem";
         else if(ps==WIFI_PS_MAX_MODEM)mode="max_modem";
     }
-    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\",\"tcpip_task_core_config\":%d,\"tcpip_task_priority\":%d,\"tcp_newreno_experiment\":%d}",
+    n=snprintf(out,sizeof out,",\"tcp_timer_interval_ms\":%d,\"tcp_initial_rto_ms\":%d,\"wifi_power_save\":\"%s\",\"tcpip_task_core_config\":%d,\"tcpip_task_priority\":%d,\"tcp_newreno_experiment\":%d",
         CONFIG_LWIP_TCP_TMR_INTERVAL,CONFIG_LWIP_TCP_RTO_TIME,mode,
         (CONFIG_LWIP_TCPIP_TASK_AFFINITY==0?0:CONFIG_LWIP_TCPIP_TASK_AFFINITY==1?1:-1),CONFIG_LWIP_TCPIP_TASK_PRIO,FASTCAM_NEWRENO_EXPERIMENT);
+    if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
+    e=httpd_resp_send_chunk(r,out,(size_t)n);
+    if(e!=ESP_OK)return e;
+    n=snprintf(out,sizeof out,
+        ",\"camera_lifecycle\":{\"claims\":%u,\"opened\":%u,\"released\":%u,"
+        "\"driver_init_errors\":%u,\"xclk_errors\":%u,\"sensor_errors\":%u,"
+        "\"sensor_config_errors\":%u,\"warmup_errors\":%u,\"deinit_errors\":%u,"
+        "\"last_open_error\":%d}}",
+        atomic_load(&camera_claims),atomic_load(&camera_open_ok),atomic_load(&camera_releases),
+        atomic_load(&camera_init_errors),atomic_load(&camera_xclk_errors),atomic_load(&camera_sensor_errors),
+        atomic_load(&camera_config_errors),atomic_load(&camera_warmup_errors),atomic_load(&camera_deinit_errors),
+        atomic_load(&camera_last_error));
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     e=httpd_resp_send_chunk(r,out,(size_t)n);
     return e==ESP_OK?httpd_resp_send_chunk(r,NULL,0):e;
@@ -1595,15 +1632,16 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
 static esp_err_t camera_open(unsigned initial_quality){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=(int)initial_quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
-    esp_err_t err=esp_camera_init(&c);if(err!=ESP_OK)return err;
+    esp_err_t err=esp_camera_init(&c);
+    if(err!=ESP_OK){atomic_fetch_add(&camera_init_errors,1);return err;}
     if(active.xclk>20){
     // LEDC reports the configured average frequency, not measured pulse widths.
     uint32_t actual=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
-    if(!actual || actual>24000000){ESP_LOGE(TAG,"XCLK outside rated range: %u",(unsigned)actual);esp_camera_deinit();return ESP_ERR_NOT_SUPPORTED;}
+    if(!actual || actual>24000000){ESP_LOGE(TAG,"XCLK outside rated range: %u",(unsigned)actual);atomic_fetch_add(&camera_xclk_errors,1);camera_close_driver();return ESP_ERR_NOT_SUPPORTED;}
     ESP_LOGI(TAG,"Experimental fractional XCLK: %u Hz",(unsigned)actual);
     }
     sensor_t *sensor=esp_camera_sensor_get();
-    if(!sensor || sensor->id.PID!=OV2640_PID){esp_camera_deinit();return ESP_ERR_NOT_SUPPORTED;}
+    if(!sensor || sensor->id.PID!=OV2640_PID){atomic_fetch_add(&camera_sensor_errors,1);camera_close_driver();return ESP_ERR_NOT_SUPPORTED;}
     // Explicitly restore neutral effects and automatic gain/exposure/white balance after each wake.
     int rc=0;
     rc |= sensor->set_special_effect(sensor,0);
@@ -1621,10 +1659,10 @@ static esp_err_t camera_open(unsigned initial_quality){
     rc |= sensor->set_saturation(sensor,active.saturation);
     rc |= sensor->set_hmirror(sensor,active.hmirror);
     rc |= sensor->set_vflip(sensor,active.vflip);
-    if(rc){ESP_LOGE(TAG,"Sensor colour/exposure configuration failed");esp_camera_deinit();return ESP_FAIL;}
+    if(rc){atomic_fetch_add(&camera_config_errors,1);ESP_LOGE(TAG,"Sensor colour/exposure configuration failed");camera_close_driver();return ESP_FAIL;}
     // Allow auto-exposure and white balance to converge and discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));
-    for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){esp_camera_deinit();return ESP_FAIL;}esp_camera_fb_return(fb);}
+    for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
     return ESP_OK;
 }
 void app_main(void){ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(allocation_failed));esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES||n==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());n=nvs_flash_init();}ESP_ERROR_CHECK(n);
