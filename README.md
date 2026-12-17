@@ -386,3 +386,56 @@ heap/stack targets and hard guards remain unchanged. Hardware and daylight
 validation outstanding. No change to congestion control, RTO, network
 buffers or camera driver.
 
+#### Preferred experimental startup configuration (2026-12-17)
+
+Retain Q14 startup as the preferred opt-in experiment for UXGA Q10,
+24 MHz, 15 FPS in darkness. Use `mjpeg net-preferred cam-adaptive-startup`
+(add `net-stall` for bounded stall diagnostics), stock lwIP, DMA56/block8,
+JPEG200%, base camera diagnostics without contention. Apply the startup
+overlay last, since `net-preferred` deliberately resets it to off.
+No stock/default profile promotion yet.
+
+- Matched 10 x 30 s dark sessions: median decoded FPS 13.331 (off) to
+  14.085 (on), minimum 12.839 to 13.633; decoder warnings 2 to 0.
+  Results: `V08217-STARTUP-OFF-DARK-20261217T092620618509Z` and
+  `V08217-STARTUP-ON-DARK-20261217T094808883500Z`.
+- Seed-on 3 x 600 s: min/median/max decoded FPS
+  14.857/14.878/14.885, 19 successful writes >100 ms, peak 156.158 ms,
+  9 startup slow writes, zero decoder warnings or allocation failures.
+  Result: `V08217-STARTUP-ON-LONG-DARK-20261217T100204036888Z`.
+  Lifetime heap minimum 23,587 bytes remains below the preferred 24 KiB.
+- The older trace-enabled v0.8.21.6 long run is a historical comparison,
+  not a controlled A/B. Scene, payload and network conditions may differ.
+  Daylight and visual-fidelity validation are outstanding; no conclusion
+  that TCP timeout recovery is fixed.
+
+## Continuous integration
+
+`ESP32 build` runs on branch pushes (including PR branch updates) and
+manual dispatch: all existing host suites plus the lwIP recovery host
+suite and four independent firmware smoke builds in parallel, each with
+a fresh SDK/component checkout.
+
+| Variant | Purpose |
+| --- | --- |
+| stock | Unpatched defaults, fixed quality/chunked transport |
+| legacy-direct | Historical direct sender, DMA40/block8, JPEG200% |
+| preferred | TX16, prio18, DMA56/block8, adaptive startup off |
+| startup | Preferred experimental startup plus stall diagnostics |
+
+The final `esp32-build` check succeeds only when host tests and every
+matrix build succeed. Existing push-based triggering is retained rather
+than duplicating the same check on both push and pull_request events.
+Compiler cache is optional, isolated by SDK/target/variant; only ccache
+entries are persisted, not sdkconfig, managed components or build output.
+Cache stats are printed for comparison. Cancel obsolete routine runs on
+the same branch.
+
+`ESP32 full regression` preserves the original sequential firmware
+build/check/rollback sequence, including less common diagnostics and
+network/camera overlays. Runs nightly at 03:20 UTC, on tag pushes, or
+manually on a selected branch. It does not cancel active full regressions.
+Run it manually before merging changes to SDK patches, profile behavior,
+or network recovery; routine checks do not substitute for full coverage.
+The existing separate lwIP recovery trace workflow remains in place.
+No firmware version or behavior changes in the CI optimisation.
