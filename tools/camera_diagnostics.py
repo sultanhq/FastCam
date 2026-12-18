@@ -213,6 +213,80 @@ static void cam_task(void *arg)""", 1),
 ]
 
 
+
+# Enhanced, separately selectable integrity diagnostics. Keep the original
+# contention patch recognizable so existing managed component trees can be
+# verified and reverted. The extra work is in task context, not in the ISR.
+INTEGRITY_MARKER = "/* FastCam optional JPEG rejection diagnostics. */"
+INTEGRITY_REPLACEMENTS = [
+    ("static uint32_t fc_contention[12];", """static uint32_t fc_contention[12];
+/* FastCam optional JPEG rejection diagnostics. */
+static uint32_t fc_integrity[11];
+void fastcam_driver_integrity(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_integrity, sizeof(fc_integrity));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}""", 1),
+    ("static inline size_t fc_timed_copy", """static void fc_integrity_inc(unsigned index)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    ++fc_integrity[index];
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static void fc_integrity_soi(cam_obj_t *cam, int offset, uint32_t enqueued_us)
+{
+    /* Age at rejection includes queue wait, copy, marker scan and preemption.
+       Pending is sampled at rejection, not at enqueue or dequeue. */
+    uint32_t age = (uint32_t)esp_timer_get_time() - enqueued_us;
+    uint32_t pending = uxQueueMessagesWaiting(cam->event_queue);
+    portENTER_CRITICAL(&fc_diag_mux);
+    if (offset < 0) {
+        ++fc_integrity[0];
+    } else {
+        ++fc_integrity[1];
+        if ((uint32_t)offset > fc_integrity[2]) fc_integrity[2] = (uint32_t)offset;
+    }
+    if (age > fc_integrity[3]) fc_integrity[3] = age;
+    if (age > 1000) ++fc_integrity[4];
+    if (pending > fc_integrity[5]) fc_integrity[5] = pending;
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static void fc_integrity_eoi(size_t length)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    if (!fc_integrity[6] || length < fc_integrity[7]) fc_integrity[7] = length;
+    if (length > fc_integrity[8]) fc_integrity[8] = length;
+    ++fc_integrity[6];
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static inline size_t fc_timed_copy""", 1),
+    ("    memset(fc_contention, 0, sizeof(fc_contention));",
+     "    memset(fc_contention, 0, sizeof(fc_contention));\n    memset(fc_integrity, 0, sizeof(fc_integrity));", 1),
+    ("if (soi_off != 0) { fc_diag_inc(3);",
+     "if (soi_off != 0) { fc_diag_inc(3);\n                                fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);", 2),
+    ("skip_eoi_check:\n            fc_diag_inc(4);",
+     "skip_eoi_check:\n            fc_diag_inc(4);\n            fc_integrity_eoi(dma_buffer->len);", 1),
+    ("                    if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {",
+     """                    if (!cnt && cam_obj->jpeg_mode && !cam_obj->psram_mode) {
+                        fc_integrity_inc(9); /* VSYNC without a complete EOF block */
+                    }
+                    if (cnt || !cam_obj->jpeg_mode || cam_obj->psram_mode) {""", 1),
+    ("if(xQueueReceive(cam_obj->frame_buffer_queue, &fb2, 0) == pdTRUE) {",
+     "if(xQueueReceive(cam_obj->frame_buffer_queue, &fb2, 0) == pdTRUE) {\n                                fc_integrity_inc(10); /* old queued frame evicted */", 1),
+]
+
+
+def integrity_transform(source, undo=False):
+    patches = reversed(INTEGRITY_REPLACEMENTS) if undo else INTEGRITY_REPLACEMENTS
+    for old, new, count in patches:
+        old, new = (new, old) if undo else (old, new)
+        if source.count(old) != count:
+            raise ValueError("Unexpected JPEG integrity diagnostic site; no changes made")
+        source = source.replace(old, new)
+    return source
+
+
 def contention_transform(source, undo=False):
     patches = reversed(CONTENTION_REPLACEMENTS) if undo else CONTENTION_REPLACEMENTS
     for old, new, count in patches:
@@ -224,6 +298,8 @@ def contention_transform(source, undo=False):
 
 
 def strip_diagnostics(source):
+    if INTEGRITY_MARKER in source:
+        source = integrity_transform(source, undo=True)
     if CONTENTION_MARKER in source:
         source = contention_transform(source, undo=True)
     if "/* FastCam boot-lifetime driver diagnostics" not in source:
@@ -241,9 +317,13 @@ def strip_diagnostics(source):
     return source
 
 
-def transform(source, undo=False, contention=None):
+def transform(source, undo=False, contention=None, integrity=None):
+    if integrity is None:
+        integrity = contention is None and INTEGRITY_MARKER in source
     if contention is None:
-        contention = CONTENTION_MARKER in source
+        contention = integrity or CONTENTION_MARKER in source
+    if integrity and not contention:
+        raise ValueError("Integrity diagnostics require contention timing")
     stock = strip_diagnostics(source)
     if undo:
         return stock
@@ -251,7 +331,9 @@ def transform(source, undo=False, contention=None):
         if stock.count(old) != count:
             raise ValueError("Unexpected camera diagnostic site; no changes made")
         stock = stock.replace(old, new)
-    return contention_transform(stock) if contention else stock
+    if contention:
+        stock = contention_transform(stock)
+    return integrity_transform(stock) if integrity else stock
 
 
 def main():
@@ -263,23 +345,25 @@ def main():
     contention = p.add_mutually_exclusive_group()
     contention.add_argument("--contention", dest="contention", action="store_true", default=None)
     contention.add_argument("--no-contention", dest="contention", action="store_false")
+    contention.add_argument("--integrity", action="store_true", help="Contention timing plus JPEG rejection diagnostics")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
     contention.set_defaults(contention=None)
     a = p.parse_args()
-    if a.undo and a.contention is not None:
-        p.error("--undo removes all diagnostics; do not combine it with a contention option")
+    if a.undo and (a.contention is not None or a.integrity):
+        p.error("--undo removes all diagnostics; do not combine it with a diagnostic mode")
     source = a.driver.read_bytes().decode()
     stock = jpeg_transform(strip_diagnostics(source), undo=True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 cam_hal.c; no changes made")
-    updated = transform(source, a.undo, a.contention)
+    updated = transform(source, a.undo, a.contention, True if a.integrity else None)
     if a.check:
         if source != updated:
             raise SystemExit("Driver diagnostics not applied")
     elif source != updated:
         a.driver.write_bytes(updated.encode())
     print("Driver diagnostics removed" if a.undo else
-          "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off"))
+          "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off") +
+          "; integrity " + ("on" if INTEGRITY_MARKER in updated else "off"))
 
 
 if __name__ == "__main__":

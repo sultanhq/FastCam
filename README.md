@@ -487,3 +487,21 @@ reconfiguration. Stage-specific lifecycle counters in /api/network
 help distinguish driver init, frequency, sensor and warmup errors.
 See [camera integrity](docs/camera-integrity.md) for exact scope,
 rollback and hardware validation. No DMA/JPEG data-path changes.
+
+### v0.8.21.11: experimental JPEG integrity and DMA contention
+
+The v0.8.21.10 lifecycle reconnect and 30-minute dark validation support
+retaining lifecycle + NewReno/Timer50 + Q14 as the preferred experimental
+reference (14.876 median decoded FPS). No generic default promotion.
+`tools/camera_diagnostics.py --integrity` opts into existing sampled DMA
+contention timing plus SOI absent/shifted, age and backlog at rejection,
+EOI rejected buffer lengths, empty VSYNC and queued-frame eviction
+counts. This does not repair or modify JPEG data. The older
+`--contention` and `--no-contention` modes remain independently
+selectable, including rollback of existing patched component trees.
+Undo lifecycle first; reapply it last. Capture-only reporting and
+`--preset integrity` (single UXGA Q10/24MHz/15fps case) support the
+controlled diagnostic OFF/ON measurements. See
+[hardware evidence, build order and test plan](docs/camera-integrity.md).
+No change to DMA geometry, adaptive quality, network or scheduling
+defaults; no new hardware validation yet.

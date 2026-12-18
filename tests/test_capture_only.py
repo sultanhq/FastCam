@@ -16,11 +16,11 @@ REQUESTED = dict(zip(capture_only.FIELDS, (4, 14, 24, 15)))
 
 
 class CaptureOnlyTests(unittest.TestCase):
-    def run_case(self, responses, before_after=()):
+    def run_case(self, responses, before_after=(), stop_on_low_heap=False):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "capture.json"
             with patch.object(capture_only, "idle"), patch.object(capture_only, "request", side_effect=responses) as req, patch.object(capture_only, "metrics", side_effect=before_after), patch.object(capture_only, "counter_delta", return_value={}), contextlib.redirect_stdout(io.StringIO()):
-                ok = capture_only.run("camera", "token", 600, 14, 24, 15, path)
+                ok = capture_only.run("camera", "token", 600, 14, 24, 15, path, stop_on_low_heap)
                 return ok, json.loads(path.read_text()), req.call_args_list
 
     def test_success_and_restore(self):
@@ -38,7 +38,7 @@ class CaptureOnlyTests(unittest.TestCase):
 
     def test_supported_patch_versions(self):
         # Arrange - both newer compatible firmware releases.
-        for version in ("0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10"):
+        for version in ("0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11"):
             # Act
             ok, row, calls = self.run_case([dict(INITIAL, firmware=version),
                 REQUESTED, {}, {"completed": True}, {}, ORIGINAL], [{}, {}])
@@ -74,7 +74,7 @@ class CaptureOnlyTests(unittest.TestCase):
         # Assert - no settings mutation.
         self.assertFalse(ok)
         self.assertEqual(len(calls), 1)
-        self.assertIn("Expected extended capture firmware v0.8.21.1–0.8.21.10", row["errors"])
+        self.assertIn("Expected extended capture firmware v0.8.21.1–0.8.21.11", row["errors"])
 
     def test_failed_restoration_is_visible(self):
         # Arrange - otherwise successful capture, but original settings not restored.
@@ -84,6 +84,25 @@ class CaptureOnlyTests(unittest.TestCase):
         # Assert - failure is not hidden.
         self.assertFalse(ok)
         self.assertTrue(any("restoration failed" in s for s in row["errors"]))
+
+
+    def test_capture_guard_uses_capture_not_stale_stream_minimum(self):
+        # Arrange - healthy capture, stale low streaming heap.
+        responses = [INITIAL, REQUESTED, {}, {"completed":True,"heap_min_bytes":50000}, {}, ORIGINAL]
+        observed = [{"fastcam_alloc_failures_total":0},
+                    {"fastcam_alloc_failures_total":0,"fastcam_stream_heap_min_bytes":1}]
+        # Act / Assert
+        ok, row, calls = self.run_case(responses, observed, stop_on_low_heap=True)
+        self.assertTrue(ok)
+        # Arrange - new allocation failure and low capture heap.
+        responses[3]["heap_min_bytes"]=7000
+        observed[1]["fastcam_alloc_failures_total"]=1
+        # Act
+        ok, row, calls = self.run_case(responses, observed, stop_on_low_heap=True)
+        # Assert - save measurement, stop and restore settings.
+        self.assertFalse(ok)
+        self.assertTrue(any("sampled capture heap, allocation failure" in e for e in row["errors"]))
+        self.assertEqual(calls[-1].args, ("camera", "/api/settings", "token", ORIGINAL))
 
 
 if __name__ == "__main__":

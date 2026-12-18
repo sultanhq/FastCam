@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
-from quality_report import BOUNDS, percentile, format_case
+from quality_report import BOUNDS, percentile, format_case, format_capture
 
 class ReportTest(unittest.TestCase):
     def test_histogram(self):
@@ -112,5 +112,44 @@ class ReportTest(unittest.TestCase):
         row["stream"]["counter_delta"]["fastcam_frames_total"]=10
         m.pop("fastcam_successful_frame_write_peak_us")
         self.assertNotIn("frame write outcome",format_case(row,"test"))
+
+
+    def test_integrity_metrics_are_opt_in_and_session_scoped(self):
+        # Arrange - fresh stream with enhanced diagnostics and one missing SOI.
+        m={"fastcam_stream_active":0,"fastcam_jpeg_integrity_config":1,
+           "fastcam_jpeg_soi_absent":1,"fastcam_jpeg_soi_shifted":0,
+           "fastcam_jpeg_soi_reject_age_peak_us":1200,"fastcam_jpeg_eoi_rejects":2}
+        row={"stream":{"counter_delta":{"fastcam_frames_total":50},"metrics_after":m}}
+        # Act
+        report=format_case(row,"test")
+        # Assert - present values preserved, unavailable metrics are not zero.
+        self.assertIn("absent=1, shifted=0, max shift bytes=-",report)
+        self.assertIn("rejection age peak us=1200",report)
+        self.assertIn("JPEG EOI rejection (camera session): count=2",report)
+        m["fastcam_jpeg_integrity_config"]=0
+        self.assertNotIn("JPEG SOI rejection",format_case(row,"test"))
+        m["fastcam_jpeg_integrity_config"]=1
+        row["stream"]["counter_delta"]["fastcam_frames_total"]=0
+        self.assertNotIn("JPEG SOI rejection",format_case(row,"test"))
+
+    def test_capture_report_separates_timed_events_and_session_diagnostics(self):
+        # Arrange - successful capture-only measurement; the rejected marker
+        # session count includes an initialization/warmup error.
+        row={"kind":"capture_only","requested":{"quality":16},
+             "capture":{"completed":True,"frames":120,"capture_only_fps":15.,
+                        "seconds":8.,"driver_counters_available":True,"driver_soi":2},
+             "metrics_after":{"fastcam_stream_active":0,"fastcam_jpeg_integrity_config":1,
+                              "fastcam_jpeg_soi_absent":3},
+             "counter_delta":{"fastcam_frames_total":0},"network_after":{"camera_busy":False}}
+        # Act
+        report=format_capture(row,"test")
+        # Assert - distinguish counts and skip stale diagnostics on failure.
+        self.assertIn("timed capture driver events:",report)
+        self.assertIn("SOI=2",report)
+        self.assertIn("JPEG SOI rejection (camera session): absent=3",report)
+        row["capture"]["completed"]=False
+        row["errors"]=["capture failed"]
+        self.assertNotIn("JPEG SOI rejection",format_capture(row,"test"))
+        self.assertIn("unavailable or stale",format_capture(row,"test"))
 
 if __name__=="__main__":unittest.main()
