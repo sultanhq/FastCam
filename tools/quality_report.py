@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 from latency_report import histogram
+from quality_matrix import wifi_flags
 
 BOUNDS = (32768,49152,65536,81920,98304,131072,163840,196608,262144)
 
@@ -25,6 +26,75 @@ def percentile(m, fraction):
             low = BOUNDS[i-1] // 1024 if i else 0
             return f"{low}–{BOUNDS[i]//1024}" if i < len(BOUNDS) else f">{low}"
     return "-"
+
+
+def driver_session_lines(m):
+    """Session peaks/counts reset when the camera task starts, not timed deltas."""
+    def val(key):
+        x = m.get("fastcam_"+key)
+        return f"{x:g}" if isinstance(x,(int,float)) and math.isfinite(x) else "-"
+    def line(label, keys):
+        return "  "+label+": "+", ".join(f"{k}={val(v)}" for k,v in keys)
+    lines = []
+    if "fastcam_dma_processing_samples" in m:
+        lines.append(line("DMA backlog", (("capacity","dma_event_queue_capacity"),
+            ("pending peak","dma_sampled_pending_peak"),("samples","dma_processing_samples"),
+            ("processing peak us","dma_sampled_processing_peak_us"))))
+    if m.get("fastcam_dma_contention_config")==1:
+        lines.append(line("DMA queue wait",(("samples","dma_queue_wait_samples"),
+            ("peak us","dma_queue_wait_peak_us"),(">1ms","dma_queue_wait_over_1ms"),(">5ms","dma_queue_wait_over_5ms"))))
+        lines.append(line("DMA copy",(("samples","dma_copy_samples"),("peak us","dma_copy_peak_us"),
+            ("final samples","dma_final_copy_samples"),("final peak us","dma_final_copy_peak_us"))))
+        lines.append(line("JPEG trim",(("samples","jpeg_trim_samples"),("min bytes","jpeg_trim_min_bytes"),
+            ("max bytes","jpeg_trim_max_bytes"),("zero samples","jpeg_trim_zero_samples"))))
+    if m.get("fastcam_jpeg_integrity_config")==1:
+        lines.append(line("JPEG SOI rejection (camera session)", (("absent","jpeg_soi_absent"),
+            ("shifted","jpeg_soi_shifted"),("max shift bytes","jpeg_soi_shift_max_bytes"),
+            ("rejection age peak us","jpeg_soi_reject_age_peak_us"),
+            ("age >1ms","jpeg_soi_reject_age_over_1ms"),("pending at rejection peak","jpeg_soi_reject_pending_peak"))))
+        lines.append(line("JPEG EOI rejection (camera session)", (("count","jpeg_eoi_rejects"),
+            ("raw min bytes","jpeg_eoi_reject_min_bytes"),("raw max bytes","jpeg_eoi_reject_max_bytes"))))
+        lines.append(line("frame flow (camera session)", (("VSYNC without EOF","jpeg_empty_vsync"),
+            ("queued frame evictions","frame_queue_evictions"))))
+    return lines
+
+
+def format_capture(row, name):
+    c = row.get("capture", {})
+    m = row.get("metrics_after", {})
+    requested = row.get("requested", {})
+    lines = [name, f"  capture-only {c.get('capture_only_fps','-')} FPS; "
+        f"frames={c.get('frames','-')}; duration={c.get('seconds','-')} s; "
+        f"requested Q={requested.get('quality','-')}; completed={c.get('completed','-')}"]
+    if row.get("errors"):
+        lines.append("  errors: "+"; ".join(row["errors"]))
+    size = c.get("mean_jpeg_bytes")
+    lines.append(f"  capture mean {size/1024:.1f} KiB" if isinstance(size,(int,float)) else "  capture mean -")
+    if c.get("driver_counters_available") is True:
+        lines.append("  timed capture driver events: "+", ".join(
+            f"{label}={c.get('driver_'+key,'-')}" for label,key in
+            (("EOF","eof"),("VSYNC","vsync"),("FB","fb"),("SOI","soi"),("EOI","eoi"),("Timeout","timeouts"))))
+    lines.append(f"  capture sampled heap min={c.get('heap_min_bytes','-')} bytes; "
+        f"samples={c.get('heap_samples','-')}; lifetime min={m.get('fastcam_min_free_internal_heap_bytes','-')} bytes; "
+        f"boot allocation failures={m.get('fastcam_alloc_failures_total','-')}")
+    before, after = (row.get(k,{}) for k in ("network_before","network_after"))
+    lines.append(f"  network: RSSI {before.get('rssi','-')} -> {after.get('rssi','-')} dBm; "
+        f"BSSID {before.get('bssid','-')} -> {after.get('bssid','-')}")
+    flags = wifi_flags({"network_before":before,"network_after":after,"capture_counters":row.get("counter_delta",{})})
+    if flags:
+        lines.append("  Wi-Fi flags: "+", ".join(flags))
+    fresh = (c.get("completed") is True
+             and isinstance(row.get("counter_delta"),dict)
+             and row["counter_delta"] and m.get("fastcam_stream_active")==0
+             and after.get("camera_busy") is False)
+    if fresh:
+        lines.extend(driver_session_lines(m))
+    else:
+        lines.append("  camera session diagnostics unavailable or stale")
+    if isinstance(after.get("camera_lifecycle"),dict):
+        lines.append("  camera lifecycle (boot totals): "+", ".join(
+            f"{key}={value}" for key,value in after["camera_lifecycle"].items()))
+    return "\n".join(lines)
 
 
 def format_case(row, name):
@@ -140,13 +210,7 @@ def format_case(row, name):
         lines.append(line("stack/pacing", (("video","video_stack_high_water"),("control","control_stack_high_water"),
              ("pending DMA","dma_sampled_pending_peak"),("overruns","pace_overruns"),
              ("writes >100ms","frame_writes_over_100ms"),("peak write us","frame_write_peak_us"),("RSSI","wifi_rssi_dbm"))))
-        if m.get("fastcam_dma_contention_config")==1:
-            lines.append(line("DMA queue wait",(("samples","dma_queue_wait_samples"),
-                ("peak us","dma_queue_wait_peak_us"),(">1ms","dma_queue_wait_over_1ms"),(">5ms","dma_queue_wait_over_5ms"))))
-            lines.append(line("DMA copy",(("samples","dma_copy_samples"),("peak us","dma_copy_peak_us"),
-                ("final samples","dma_final_copy_samples"),("final peak us","dma_final_copy_peak_us"))))
-            lines.append(line("JPEG trim",(("samples","jpeg_trim_samples"),("min bytes","jpeg_trim_min_bytes"),
-                ("max bytes","jpeg_trim_max_bytes"),("zero samples","jpeg_trim_zero_samples"))))
+        lines.extend(driver_session_lines(m))
         try:
             tx = histogram(m,"tx_frame")
         except (ValueError, TypeError):
@@ -196,10 +260,16 @@ def main():
     found=0
     for f in files:
         row=json.loads(f.read_text())
-        if not isinstance(row,dict) or "stream" not in row:continue
-        print(format_case(row,str(f.relative_to(path)) if path.is_dir() else f.name))
+        if not isinstance(row,dict):continue
+        name=str(f.relative_to(path)) if path.is_dir() else f.name
+        if row.get("kind")=="capture_only":
+            print(format_capture(row,name))
+        elif "stream" in row:
+            print(format_case(row,name))
+        else:
+            continue
         found+=1
-    if not found:p.error("no saved stream results")
+    if not found:p.error("no saved capture or stream results")
 
 
 if __name__=="__main__":

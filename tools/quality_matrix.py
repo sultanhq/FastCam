@@ -24,6 +24,7 @@ FIELDS = ("resolution", "quality", "xclk", "fps")
 QUICK = [(4, 10, 20, 12), (4, 8, 20, 12), (4, 6, 20, 12), (4, 10, 24, 15)]
 FULL = QUICK + [(r, q, 24, fps) for r, fps in ((2, 15), (1, 30)) for q in (10, 8, 6)]
 FINE = FULL + [(4,q,20,12) for q in (9,7)] + [(4,q,24,15) for q in (9,8)] + [(2,q,24,15) for q in (9,7)] + [(1,q,24,30) for q in (4,2)]
+INTEGRITY = [(4, 10, 24, 15)]
 STABILITY = [(1, 10, 24, 30), (2, 10, 24, 15), (4, 10, 24, 15), (4, 8, 20, 12)]
 NAMES = {4: "UXGA", 2: "XGA", 1: "SVGA"}
 DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_total",
@@ -309,7 +310,7 @@ def repeat_summary(rounds):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
-    p.add_argument("--preset", choices=("quick", "full", "fine", "stability"), default="quick")
+    p.add_argument("--preset", choices=("quick", "full", "fine", "stability", "integrity"), default="quick")
     p.add_argument("--label", default="quality")
     p.add_argument("--baseline", type=Path)
     p.add_argument("--seconds", type=int, default=60)
@@ -343,7 +344,7 @@ def main():
             destination = folder if a.repeat == 1 else folder / f"round-{i+1:02d}"
             destination.mkdir(exist_ok=True)
             print(f"Round {i+1}/{a.repeat}", flush=True)
-            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY}[a.preset]:
+            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY, "integrity": INTEGRITY}[a.preset]:
                 rows.append(run_case(a.host, token, case, a, destination))
                 print(summary(rows[-1:]), flush=True)
                 if a.stop_on_low_heap and memory_flags(rows[-1]):

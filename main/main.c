@@ -115,6 +115,7 @@ static atomic_uint stream_capture_failures=0, stream_write_failures=0;
 extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_integrity(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -658,6 +659,18 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
             (unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],
             (unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],
             (unsigned)d[8],(unsigned)d[9],(unsigned)d[10],(unsigned)d[11]);
+    }
+    METRIC_CHUNK("fastcam_jpeg_integrity_config %u\n",(unsigned)(fastcam_driver_integrity!=NULL));
+    if(fastcam_driver_integrity){
+        uint32_t d[11];fastcam_driver_integrity(d);
+        METRIC_CHUNK("fastcam_jpeg_soi_absent %u\nfastcam_jpeg_soi_shifted %u\n"
+            "fastcam_jpeg_soi_shift_max_bytes %u\nfastcam_jpeg_soi_reject_age_peak_us %u\n"
+            "fastcam_jpeg_soi_reject_age_over_1ms %u\nfastcam_jpeg_soi_reject_pending_peak %u\n",
+            (unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5]);
+        METRIC_CHUNK("fastcam_jpeg_eoi_rejects %u\nfastcam_jpeg_eoi_reject_min_bytes %u\n"
+            "fastcam_jpeg_eoi_reject_max_bytes %u\nfastcam_jpeg_empty_vsync %u\n"
+            "fastcam_frame_queue_evictions %u\n",
+            (unsigned)d[6],(unsigned)d[7],(unsigned)d[8],(unsigned)d[9],(unsigned)d[10]);
     }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());

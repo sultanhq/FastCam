@@ -11,7 +11,7 @@ from quality_matrix import FIELDS, idle, request, counter_delta
 from record_benchmark import metrics
 
 
-def run(host, token, seconds, quality, xclk, fps, path):
+def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False):
     idle(host)
     initial = request(host, "/api/settings")
     original = {k: initial[k] for k in FIELDS}
@@ -20,8 +20,8 @@ def run(host, token, seconds, quality, xclk, fps, path):
            "initial": initial, "errors": []}
     restore = False
     try:
-        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10"}:
-            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.10")
+        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11"}:
+            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.11")
         # A timed-out settings POST may have taken effect on the camera.
         restore = True
         row["settings"] = request(host, "/api/settings", token, requested)
@@ -37,6 +37,20 @@ def run(host, token, seconds, quality, xclk, fps, path):
         row["counter_delta"] = counter_delta(row["metrics_before"],row["metrics_after"])
         if not row["capture"].get("completed"):
             raise RuntimeError("Capture window incomplete")
+        if stop_on_low_heap:
+            # Post-window checks only: avoid concurrent network traffic during
+            # the capture-only interval. Do not use stale video-session minima.
+            before, after = row["metrics_before"], row["metrics_after"]
+            low = []
+            for label, value in (("sampled capture heap",row["capture"].get("heap_min_bytes")),
+                                 ("lifetime heap",after.get("fastcam_min_free_internal_heap_bytes"))):
+                if isinstance(value,(int,float)) and 0 <= value < 8192:
+                    low.append(label)
+            a, b = before.get("fastcam_alloc_failures_total"), after.get("fastcam_alloc_failures_total")
+            if isinstance(a,(int,float)) and isinstance(b,(int,float)) and b > a:
+                low.append("allocation failure")
+            if low:
+                raise RuntimeError("Stopped after capture window: "+", ".join(low))
     except Exception as exc:
         row["errors"].append(str(exc))
     finally:
@@ -53,7 +67,7 @@ def run(host, token, seconds, quality, xclk, fps, path):
         print(json.dumps({k:v for k,v in row.items() if k not in ("metrics_before","metrics_after")},indent=2))
         m=row.get("metrics_after",{})
         print(json.dumps({k:v for k,v in m.items() if any(s in k for s in
-              ("dma_sampled","dma_queue_wait","dma_copy","dma_final_copy","jpeg_trim","dma_contention","min_free_internal_heap","alloc_failures"))},indent=2))
+              ("dma_sampled","dma_queue_wait","dma_copy","dma_final_copy","jpeg_trim","dma_contention","jpeg_integrity","jpeg_soi_","jpeg_eoi_reject","jpeg_empty_vsync","frame_queue_evictions","min_free_internal_heap","alloc_failures"))},indent=2))
         print("Saved:",path,flush=True)
     return not row["errors"]
 
@@ -66,13 +80,17 @@ def main():
     p.add_argument("--xclk",type=int,choices=(20,24),default=24)
     p.add_argument("--fps",type=int,default=15,help="Configured sensor settings; capture is unpaced")
     p.add_argument("--output",type=Path,default=Path("benchmark-results"))
+    p.add_argument("--label",default="CAPTURE-ONLY")
+    p.add_argument("--stop-on-low-heap",action="store_true",help="Fail after a saved capture window on low heap or new allocation failure")
     a=p.parse_args()
     if not 10<=a.seconds<=600 or not 0<=a.quality<=63 or not 1<=a.fps<=60:
         p.error("seconds 10–600; quality 0–63; fps 1–60")
+    if not a.label or not all(c.isascii() and (c.isalnum() or c in "-_") for c in a.label):
+        p.error("label must contain only ASCII letters, numbers, hyphens or underscores")
     token=os.environ.get("FASTCAM_TOKEN") or getpass.getpass("FastCam token: ")
     a.output.mkdir(parents=True,exist_ok=True)
-    path=a.output/("CAPTURE-ONLY-"+dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
-    if not run(a.host,token,a.seconds,a.quality,a.xclk,a.fps,path):
+    path=a.output/(a.label+"-"+dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+    if not run(a.host,token,a.seconds,a.quality,a.xclk,a.fps,path,a.stop_on_low_heap):
         raise SystemExit(1)
 
 
