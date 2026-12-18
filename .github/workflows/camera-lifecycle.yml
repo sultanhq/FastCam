@@ -24,7 +24,13 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh"
           python tests/test_camera_lifecycle.py
-          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults' set-target esp32
+          # CI-only placeholders keep app_main from returning at the Wi-Fi
+          # credential guard, which would discard the HTTP handlers at link time.
+          printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="ci-only"' > sdkconfig.ci.defaults
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults;sdkconfig.ci.defaults' set-target esp32
+          grep -qx 'CONFIG_FC_SSID="fastcam-ci"' sdkconfig
+          grep -qx 'CONFIG_FC_PASSWORD="fastcam-ci-only"' sdkconfig
+          grep -qx 'CONFIG_FC_LED_TOKEN="ci-only"' sdkconfig
           grep -qx 'CONFIG_LWIP_TCP_TMR_INTERVAL=50' sdkconfig
           grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
           grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
@@ -54,7 +60,13 @@ jobs:
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
-          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults' set-target esp32
+          # CI-only placeholders keep app_main from returning at the Wi-Fi
+          # credential guard, which would discard the HTTP handlers at link time.
+          printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="ci-only"' > sdkconfig.ci.defaults
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults;sdkconfig.ci.defaults' set-target esp32
+          grep -qx 'CONFIG_FC_SSID="fastcam-ci"' sdkconfig
+          grep -qx 'CONFIG_FC_PASSWORD="fastcam-ci-only"' sdkconfig
+          grep -qx 'CONFIG_FC_LED_TOKEN="ci-only"' sdkconfig
           FASTCAM_CAMERA_COMPONENT=managed_components/espressif__esp32-camera python tests/test_camera_integrity.py
           grep -qx 'CONFIG_LWIP_TCP_TMR_INTERVAL=50' sdkconfig
           grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
