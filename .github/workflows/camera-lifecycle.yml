@@ -68,7 +68,15 @@ jobs:
           python tools/camera_lifecycle.py lifecycle
           python tools/camera_lifecycle.py check-lifecycle
           idf.py build
-          xtensa-esp32-elf-nm build/esp32_fastcam.elf | grep -E ' [Tt] fastcam_driver_integrity$'
+          # Inspect the linked ELF, not just the patched source. Accept a
+          # defined function regardless of linker symbol binding or spacing.
+          xtensa-esp32-elf-readelf -Ws build/esp32_fastcam.elf > build/integrity-symbols.txt
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_integrity" { print; found=1 } END { exit !found }' build/integrity-symbols.txt || {
+            echo "::error::Integrity getter missing from linked firmware"
+            grep -E 'fastcam_driver_|fc_integrity' build/integrity-symbols.txt || true
+            xtensa-esp32-elf-nm build/esp-idf/espressif__esp32-camera/libespressif__esp32-camera.a | grep -E 'fastcam_driver_|fc_integrity' || true
+            exit 1
+          }
           python tools/camera_lifecycle.py check-lifecycle
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock
