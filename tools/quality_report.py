@@ -56,6 +56,14 @@ def driver_session_lines(m):
             ("raw min bytes","jpeg_eoi_reject_min_bytes"),("raw max bytes","jpeg_eoi_reject_max_bytes"))))
         lines.append(line("frame flow (camera session)", (("VSYNC without EOF","jpeg_empty_vsync"),
             ("queued frame evictions","frame_queue_evictions"))))
+    if m.get("fastcam_jpeg_reject_detail_config")==1:
+        lines.append(line("Rejected SOI prefix (camera session)",(("samples","jpeg_reject_prefix_samples"),
+            ("empty","jpeg_reject_prefix_empty"),("all zero","jpeg_reject_prefix_all_zero"),
+            ("all FF","jpeg_reject_prefix_all_ff"),("starts FF","jpeg_reject_prefix_starts_ff"),
+            ("contains EOI","jpeg_reject_prefix_eoi"))))
+        lines.append(line("Live DMA descriptor observations (camera session)",(("nodes","dma_reject_nodes_sampled"),
+            ("owned","dma_reject_nodes_owned"),("zero length","dma_reject_nodes_zero_length"),
+            ("length exceeds size","dma_reject_nodes_length_gt_size"))))
     return lines
 
 
@@ -68,6 +76,9 @@ def format_capture(row, name):
         f"requested Q={requested.get('quality','-')}; completed={c.get('completed','-')}"]
     if row.get("errors"):
         lines.append("  errors: "+"; ".join(row["errors"]))
+    if "expected_dvp_divider" in row or "dvp_sp" in c.get("registers", {}):
+        lines.append(f"  DVP divider: requested={row.get('expected_dvp_divider',row.get('initial',{}).get('uxga_dvp_divider_requested','-'))}, "
+                     f"readback={c.get('registers',{}).get('dvp_sp','-')}")
     size = c.get("mean_jpeg_bytes")
     lines.append(f"  capture mean {size/1024:.1f} KiB" if isinstance(size,(int,float)) else "  capture mean -")
     if c.get("driver_counters_available") is True:

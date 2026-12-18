@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_camera.h"
+#include "esp_app_desc.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -50,7 +51,7 @@
 #include "mdns.h"
 #endif
 #include "fastcam.h"
-#ifdef CONFIG_FC_TIMING_DIAGNOSTICS
+#if defined(CONFIG_FC_TIMING_DIAGNOSTICS) || CONFIG_FC_UXGA_DVP_DIVIDER > 0
 #include "ov2640_timing.h"
 #endif
 #include "driver/ledc.h"
@@ -116,6 +117,7 @@ extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_integrity_detail(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -672,6 +674,17 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
             "fastcam_frame_queue_evictions %u\n",
             (unsigned)d[6],(unsigned)d[7],(unsigned)d[8],(unsigned)d[9],(unsigned)d[10]);
     }
+    METRIC_CHUNK("fastcam_jpeg_reject_detail_config %u\n",(unsigned)(fastcam_driver_integrity_detail!=NULL));
+    if(fastcam_driver_integrity_detail){
+        uint32_t d[10];fastcam_driver_integrity_detail(d);
+        METRIC_CHUNK("fastcam_jpeg_reject_prefix_samples %u\nfastcam_jpeg_reject_prefix_empty %u\n"
+            "fastcam_jpeg_reject_prefix_all_zero %u\nfastcam_jpeg_reject_prefix_all_ff %u\n"
+            "fastcam_jpeg_reject_prefix_starts_ff %u\nfastcam_jpeg_reject_prefix_eoi %u\n",
+            (unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5]);
+        METRIC_CHUNK("fastcam_dma_reject_nodes_sampled %u\nfastcam_dma_reject_nodes_owned %u\n"
+            "fastcam_dma_reject_nodes_zero_length %u\nfastcam_dma_reject_nodes_length_gt_size %u\n",
+            (unsigned)d[6],(unsigned)d[7],(unsigned)d[8],(unsigned)d[9]);
+    }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
     
@@ -967,7 +980,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.10\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"%s\",\"stream_port\":81,\"uxga_dvp_divider_requested\":%d",device_id,esp_app_get_description()->version,CONFIG_FC_UXGA_DVP_DIVIDER);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1673,6 +1686,17 @@ static esp_err_t camera_open(unsigned initial_quality){
     rc |= sensor->set_hmirror(sensor,active.hmirror);
     rc |= sensor->set_vflip(sensor,active.vflip);
     if(rc){atomic_fetch_add(&camera_config_errors,1);ESP_LOGE(TAG,"Sensor colour/exposure configuration failed");camera_close_driver();return ESP_FAIL;}
+#if CONFIG_FC_UXGA_DVP_DIVIDER > 0
+    if(active.resolution==4 && active.xclk==24){
+        int result=fc_uxga_dvp_divider(sensor,CONFIG_FC_UXGA_DVP_DIVIDER);
+        if(result!=FC_TIMING_APPLIED){
+            atomic_fetch_add(&camera_config_errors,1);
+            ESP_LOGE(TAG,"UXGA DVP experiment rejected (%d)",result);
+            camera_close_driver();return ESP_FAIL;
+        }
+        ESP_LOGI(TAG,"Experimental UXGA DVP divider: %d",CONFIG_FC_UXGA_DVP_DIVIDER);
+    }
+#endif
     // Allow auto-exposure and white balance to converge and discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}

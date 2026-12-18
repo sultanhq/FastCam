@@ -33,6 +33,15 @@ config FC_XCLK
         20 MHz is the proven baseline. 24 MHz is experimental
         fractional LEDC clocks; verify waveform and sensor stability.
         Do not exceed the OV2640 rated input clock of 24 MHz.
+config FC_UXGA_DVP_DIVIDER
+    int "Experimental UXGA 24 MHz manual DVP divider (0=stock)"
+    range 0 16
+    default 0
+    help
+        Only 0, 14 and 16 are supported. Apply after sensor setup and
+        before warmup. Require stock manual divider 12 and UXGA mode.
+        Reject the camera session if configuration or readback fails.
+        No change to XCLK, PLL, DMA or network settings.
 config FC_TIMING_DIAGNOSTICS
     bool "Include OV2640 registers and frame timestamps in capture benchmark"
     default n

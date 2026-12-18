@@ -147,6 +147,16 @@ class ReportTest(unittest.TestCase):
         self.assertIn("timed capture driver events:",report)
         self.assertIn("SOI=2",report)
         self.assertIn("JPEG SOI rejection (camera session): absent=3",report)
+        # Arrange - optional prefix and descriptor observations, plus clock readback.
+        row["metrics_after"].update(fastcam_jpeg_reject_detail_config=1,
+            fastcam_jpeg_reject_prefix_samples=3,fastcam_dma_reject_nodes_sampled=12)
+        row["expected_dvp_divider"]=14
+        row["capture"]["registers"]={"dvp_sp":14}
+        # Act / Assert
+        report=format_capture(row,"test")
+        self.assertIn("DVP divider: requested=14, readback=14",report)
+        self.assertIn("Rejected SOI prefix (camera session): samples=3",report)
+        self.assertIn("Live DMA descriptor observations (camera session): nodes=12",report)
         row["capture"]["completed"]=False
         row["errors"]=["capture failed"]
         self.assertNotIn("JPEG SOI rejection",format_capture(row,"test"))

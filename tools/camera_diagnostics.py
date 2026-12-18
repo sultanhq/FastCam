@@ -277,6 +277,81 @@ static inline size_t fc_timed_copy""", 1),
 ]
 
 
+# Separate opt-in layer: inspect only rejected prefixes and a bounded
+# descriptor group. No raw image bytes, addresses, or extra ISR work.
+DETAIL_MARKER = "/* FastCam rejected JPEG prefix and DMA observations. */"
+DETAIL_DECL = """static uint32_t fc_integrity[11];
+/* FastCam rejected JPEG prefix and DMA observations. */
+static uint32_t fc_detail[10];
+void fastcam_driver_integrity_detail(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_detail, sizeof(fc_detail));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}"""
+DETAIL_HELPER = """static void fc_integrity_detail(cam_obj_t *cam, const uint8_t *prefix, size_t len)
+{
+    // Already copied or cache-invalidated by the normal SOI check.
+    // At most 32 bytes; never expose actual image payload.
+    size_t n = len < 32 ? len : 32;
+    unsigned zeros = 0, ones = 0, eoi = 0;
+    for (size_t i = 0; i < n; ++i) {
+        zeros += prefix[i] == 0;
+        ones += prefix[i] == 255;
+        if (i && prefix[i-1] == 255 && prefix[i] == 217) eoi = 1;
+    }
+    // First EOF of the non-PSRAM ring only. Hardware may still update
+    // descriptors; these are observations, not ownership/fault proofs.
+    unsigned nodes = 0, owned = 0, empty = 0, invalid = 0;
+    if (!cam->psram_mode && cam->dma && cam->dma_node_buffer_size) {
+        size_t count = cam->dma_half_buffer_size / cam->dma_node_buffer_size;
+        if (count > cam->dma_node_cnt) count = cam->dma_node_cnt;
+        if (count > 4) count = 4;
+        for (size_t i = 0; i < count; ++i) {
+            const volatile lldesc_t *d = &cam->dma[i];
+            unsigned length = d->length, size = d->size;
+            owned += d->owner != 0;
+            empty += length == 0;
+            invalid += length > size;
+            ++nodes;
+        }
+    }
+    portENTER_CRITICAL(&fc_diag_mux);
+    ++fc_detail[0];
+    fc_detail[1] += n == 0;
+    fc_detail[2] += n && zeros == n;
+    fc_detail[3] += n && ones == n;
+    fc_detail[4] += n && prefix[0] == 255;
+    fc_detail[5] += eoi;
+    fc_detail[6] += nodes;
+    fc_detail[7] += owned;
+    fc_detail[8] += empty;
+    fc_detail[9] += invalid;
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+"""
+DETAIL_REPLACEMENTS = [
+    ("static uint32_t fc_integrity[11];", DETAIL_DECL, 1),
+    ("static void fc_integrity_inc(unsigned index)",
+     DETAIL_HELPER + "static void fc_integrity_inc(unsigned index)", 1),
+    ("    memset(fc_integrity, 0, sizeof(fc_integrity));",
+     "    memset(fc_integrity, 0, sizeof(fc_integrity));\n    memset(fc_detail, 0, sizeof(fc_detail));", 1),
+    ("fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);\n                                static uint16_t warn_psram_soi_cnt",
+     "fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);\n                                fc_integrity_detail(cam_obj, soi_probe, probe_len);\n                                static uint16_t warn_psram_soi_cnt", 1),
+    ("fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);\n                                static uint16_t warn_soi_bad_cnt",
+     "fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);\n                                fc_integrity_detail(cam_obj, frame_buffer_event->buf, frame_buffer_event->len);\n                                static uint16_t warn_soi_bad_cnt", 1),
+]
+
+
+def detail_transform(source, undo=False):
+    for old, new, count in (reversed(DETAIL_REPLACEMENTS) if undo else DETAIL_REPLACEMENTS):
+        old, new = (new, old) if undo else (old, new)
+        if source.count(old) != count:
+            raise ValueError("Unexpected reject-detail diagnostic site; no changes made")
+        source = source.replace(old, new)
+    return source
+
+
 def integrity_transform(source, undo=False):
     patches = reversed(INTEGRITY_REPLACEMENTS) if undo else INTEGRITY_REPLACEMENTS
     for old, new, count in patches:
@@ -298,6 +373,8 @@ def contention_transform(source, undo=False):
 
 
 def strip_diagnostics(source):
+    if DETAIL_MARKER in source:
+        source = detail_transform(source, undo=True)
     if INTEGRITY_MARKER in source:
         source = integrity_transform(source, undo=True)
     if CONTENTION_MARKER in source:
@@ -317,7 +394,13 @@ def strip_diagnostics(source):
     return source
 
 
-def transform(source, undo=False, contention=None, integrity=None):
+def transform(source, undo=False, contention=None, integrity=None, detail=None):
+    if detail is None:
+        detail = contention is None and integrity is None and DETAIL_MARKER in source
+    if detail:
+        if integrity is False or contention is False:
+            raise ValueError("Reject detail requires integrity diagnostics")
+        integrity = True
     if integrity is None:
         integrity = contention is None and INTEGRITY_MARKER in source
     if contention is None:
@@ -333,7 +416,9 @@ def transform(source, undo=False, contention=None, integrity=None):
         stock = stock.replace(old, new)
     if contention:
         stock = contention_transform(stock)
-    return integrity_transform(stock) if integrity else stock
+    if integrity:
+        stock = integrity_transform(stock)
+    return detail_transform(stock) if detail else stock
 
 
 def main():
@@ -346,16 +431,17 @@ def main():
     contention.add_argument("--contention", dest="contention", action="store_true", default=None)
     contention.add_argument("--no-contention", dest="contention", action="store_false")
     contention.add_argument("--integrity", action="store_true", help="Contention timing plus JPEG rejection diagnostics")
+    contention.add_argument("--integrity-detail", action="store_true", help="Integrity plus bounded rejected-prefix and DMA observations")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
     contention.set_defaults(contention=None)
     a = p.parse_args()
-    if a.undo and (a.contention is not None or a.integrity):
+    if a.undo and (a.contention is not None or a.integrity or a.integrity_detail):
         p.error("--undo removes all diagnostics; do not combine it with a diagnostic mode")
     source = a.driver.read_bytes().decode()
     stock = jpeg_transform(strip_diagnostics(source), undo=True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 cam_hal.c; no changes made")
-    updated = transform(source, a.undo, a.contention, True if a.integrity else None)
+    updated = transform(source, a.undo, a.contention, True if a.integrity or a.integrity_detail else None, True if a.integrity_detail else None)
     if a.check:
         if source != updated:
             raise SystemExit("Driver diagnostics not applied")
@@ -363,7 +449,8 @@ def main():
         a.driver.write_bytes(updated.encode())
     print("Driver diagnostics removed" if a.undo else
           "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off") +
-          "; integrity " + ("on" if INTEGRITY_MARKER in updated else "off"))
+          "; integrity " + ("on" if INTEGRITY_MARKER in updated else "off") +
+          "; reject detail " + ("on" if DETAIL_MARKER in updated else "off"))
 
 
 if __name__ == "__main__":

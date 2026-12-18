@@ -93,6 +93,51 @@ int main(void) {
             subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
 
+    @unittest.skipUnless(shutil.which("cc"), "host C compiler not available")
+    def test_reject_detail_bounds_and_observations(self):
+        # Arrange - compile the injected helper; synthetic bounded buffers and descriptors.
+        program = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <assert.h>
+typedef struct { unsigned size, length, owner; } lldesc_t;
+typedef struct { unsigned psram_mode; lldesc_t *dma;
+    size_t dma_node_buffer_size, dma_half_buffer_size, dma_node_cnt; } cam_obj_t;
+static int fc_diag_mux;
+#define portENTER_CRITICAL(p) ((void)(p))
+#define portEXIT_CRITICAL(p) ((void)(p))
+""" + diag.DETAIL_DECL.split("static uint32_t fc_integrity[11];",1)[1] + diag.DETAIL_HELPER + r"""
+int main(void) {
+    lldesc_t descriptors[5] = {{4,0,1},{4,4,0},{4,5,1},{4,4,0},{4,9,1}};
+    cam_obj_t cam = {0,descriptors,4,20,5};
+    uint8_t zeros[32]={0}, ones[32], short_prefix[]={255,217};
+    memset(ones,255,sizeof ones);
+    uint32_t out[10];
+    // Act - examine up to four nodes, never the fifth.
+    fc_integrity_detail(&cam,zeros,sizeof zeros);
+    // Assert - categorical prefix, observation counts.
+    fastcam_driver_integrity_detail(out);
+    assert(out[0]==1 && out[2]==1 && out[6]==4 && out[7]==2 && out[8]==1 && out[9]==1);
+    // Arrange - PSRAM uses a different ring; no descriptor reads.
+    cam.psram_mode=1; cam.dma=NULL;
+    // Act - short and empty prefix, no out-of-bounds access.
+    fc_integrity_detail(&cam,ones,sizeof ones);
+    fc_integrity_detail(&cam,short_prefix,sizeof short_prefix);
+    fc_integrity_detail(&cam,NULL,0);
+    // Assert
+    fastcam_driver_integrity_detail(out);
+    assert(out[0]==4 && out[1]==1 && out[2]==1 && out[3]==1 && out[4]==2 && out[5]==1 && out[6]==4);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            src=Path(d)/"test.c"; exe=Path(d)/"test"
+            src.write_text(program)
+            # Act / Assert
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
     @unittest.skipUnless(os.environ.get("FASTCAM_CAMERA_COMPONENT"), "real component not supplied")
     def test_pinned_component_modes_and_lifecycle_roundtrip(self):
         # Arrange - actual esp32-camera v2.1.3 sources, not synthetic anchors.
@@ -100,9 +145,9 @@ int main(void) {
         cam = (source/"driver/cam_hal.c").read_text()
         self.assertEqual(git_blob_sha(cam), diag.UPSTREAM_BLOB)
         jpeg = jpeg_buffer.transform(cam, percent=200)
-        modes = [dict(contention=False), dict(contention=True), dict(integrity=True)]
+        modes = [dict(contention=False), dict(contention=True), dict(integrity=True), dict(detail=True)]
         variants = [diag.transform(jpeg, **mode) for mode in modes]
-        self.assertEqual(len(set(variants)), 3)
+        self.assertEqual(len(set(variants)), 4)
         # Act / Assert - every mode and legacy contention can switch exactly.
         for original in [jpeg, *variants]:
             for mode, expected in zip(modes, variants):
@@ -116,7 +161,7 @@ int main(void) {
             tool=Path(diag.__file__)
             # Act / Assert - exercise flags, including preserving the enhanced
             # state by default and reverting an existing patched checkout.
-            for flags in (("--integrity",), ("--integrity","--check"), ("--check",),
+            for flags in (("--integrity-detail",), ("--integrity-detail","--check"), ("--check",), ("--integrity",), ("--integrity","--check"), ("--check",),
                           ("--contention",), ("--contention","--check"),
                           ("--no-contention",), ("--no-contention","--check"), ("--undo",)):
                 subprocess.run([sys.executable,str(tool),"--driver",str(path),*flags],
