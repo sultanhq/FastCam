@@ -5,6 +5,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_camera.h"
+#include "esp_app_desc.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -50,7 +51,7 @@
 #include "mdns.h"
 #endif
 #include "fastcam.h"
-#ifdef CONFIG_FC_TIMING_DIAGNOSTICS
+#if defined(CONFIG_FC_TIMING_DIAGNOSTICS) || CONFIG_FC_UXGA_DVP_DIVIDER > 0
 #include "ov2640_timing.h"
 #endif
 #include "driver/ledc.h"
@@ -967,7 +968,7 @@ static esp_err_t home(httpd_req_t *r){
 static esp_err_t settings_get(httpd_req_t *r){
     fc_settings_t cfg;xSemaphoreTake(settings_lock,portMAX_DELAY);cfg=desired;xSemaphoreGive(settings_lock);
     char out[1152];size_t used=0;
-    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"0.8.21.10\",\"stream_port\":81",device_id);
+    int n=snprintf(out,sizeof out,"{\"id\":\"%s\",\"firmware\":\"%s\",\"stream_port\":81,\"uxga_dvp_divider_requested\":%d",device_id,esp_app_get_description()->version,CONFIG_FC_UXGA_DVP_DIVIDER);
     if(n<0||(size_t)n>=sizeof out)return ESP_FAIL;
     used=n;
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
@@ -1673,6 +1674,17 @@ static esp_err_t camera_open(unsigned initial_quality){
     rc |= sensor->set_hmirror(sensor,active.hmirror);
     rc |= sensor->set_vflip(sensor,active.vflip);
     if(rc){atomic_fetch_add(&camera_config_errors,1);ESP_LOGE(TAG,"Sensor colour/exposure configuration failed");camera_close_driver();return ESP_FAIL;}
+#if CONFIG_FC_UXGA_DVP_DIVIDER > 0
+    if(active.resolution==4 && active.xclk==24){
+        int result=fc_uxga_dvp_divider(sensor,CONFIG_FC_UXGA_DVP_DIVIDER);
+        if(result!=FC_TIMING_APPLIED){
+            atomic_fetch_add(&camera_config_errors,1);
+            ESP_LOGE(TAG,"UXGA DVP experiment rejected (%d)",result);
+            camera_close_driver();return ESP_FAIL;
+        }
+        ESP_LOGI(TAG,"Experimental UXGA DVP divider: %d",CONFIG_FC_UXGA_DVP_DIVIDER);
+    }
+#endif
     // Allow auto-exposure and white balance to converge and discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
