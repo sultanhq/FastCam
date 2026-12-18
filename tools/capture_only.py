@@ -11,7 +11,7 @@ from quality_matrix import FIELDS, idle, request, counter_delta
 from record_benchmark import metrics
 
 
-def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False):
+def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False, expect_dvp_divider=None):
     idle(host)
     initial = request(host, "/api/settings")
     original = {k: initial[k] for k in FIELDS}
@@ -20,8 +20,12 @@ def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False):
            "initial": initial, "errors": []}
     restore = False
     try:
-        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11"}:
-            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.11")
+        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11", "0.8.21.12"}:
+            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.12")
+        if expect_dvp_divider is not None:
+            if xclk != 24 or initial.get("uxga_dvp_divider_requested") != expect_dvp_divider:
+                raise RuntimeError("Unexpected UXGA DVP build setting (requires 24 MHz)")
+            row["expected_dvp_divider"] = expect_dvp_divider
         # A timed-out settings POST may have taken effect on the camera.
         restore = True
         row["settings"] = request(host, "/api/settings", token, requested)
@@ -37,6 +41,10 @@ def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False):
         row["counter_delta"] = counter_delta(row["metrics_before"],row["metrics_after"])
         if not row["capture"].get("completed"):
             raise RuntimeError("Capture window incomplete")
+        if expect_dvp_divider is not None:
+            actual = row["capture"].get("registers", {}).get("dvp_sp")
+            if actual != (expect_dvp_divider or 12):
+                raise RuntimeError(f"Unexpected DVP readback: {actual}; expected {expect_dvp_divider or 12}")
         if stop_on_low_heap:
             # Post-window checks only: avoid concurrent network traffic during
             # the capture-only interval. Do not use stale video-session minima.
@@ -67,7 +75,7 @@ def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False):
         print(json.dumps({k:v for k,v in row.items() if k not in ("metrics_before","metrics_after")},indent=2))
         m=row.get("metrics_after",{})
         print(json.dumps({k:v for k,v in m.items() if any(s in k for s in
-              ("dma_sampled","dma_queue_wait","dma_copy","dma_final_copy","jpeg_trim","dma_contention","jpeg_integrity","jpeg_soi_","jpeg_eoi_reject","jpeg_empty_vsync","frame_queue_evictions","min_free_internal_heap","alloc_failures"))},indent=2))
+              ("dma_sampled","dma_queue_wait","dma_copy","dma_final_copy","jpeg_trim","dma_contention","jpeg_integrity","jpeg_reject_","dma_reject_","jpeg_soi_","jpeg_eoi_reject","jpeg_empty_vsync","frame_queue_evictions","min_free_internal_heap","alloc_failures"))},indent=2))
         print("Saved:",path,flush=True)
     return not row["errors"]
 
@@ -82,6 +90,7 @@ def main():
     p.add_argument("--output",type=Path,default=Path("benchmark-results"))
     p.add_argument("--label",default="CAPTURE-ONLY")
     p.add_argument("--stop-on-low-heap",action="store_true",help="Fail after a saved capture window on low heap or new allocation failure")
+    p.add_argument("--expect-dvp-divider", type=int, choices=(0,14,16), help="Verify requested build and actual register (0 expects stock 12)")
     a=p.parse_args()
     if not 10<=a.seconds<=600 or not 0<=a.quality<=63 or not 1<=a.fps<=60:
         p.error("seconds 10–600; quality 0–63; fps 1–60")
@@ -90,7 +99,7 @@ def main():
     token=os.environ.get("FASTCAM_TOKEN") or getpass.getpass("FastCam token: ")
     a.output.mkdir(parents=True,exist_ok=True)
     path=a.output/(a.label+"-"+dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
-    if not run(a.host,token,a.seconds,a.quality,a.xclk,a.fps,path,a.stop_on_low_heap):
+    if not run(a.host,token,a.seconds,a.quality,a.xclk,a.fps,path,a.stop_on_low_heap,a.expect_dvp_divider):
         raise SystemExit(1)
 
 

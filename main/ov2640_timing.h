@@ -38,7 +38,7 @@ static inline int fc_hd_dvp_divider(sensor_t *s, unsigned divider) {
 // Slower manual DVP clock, independent of the requested XCLK.
 // Readback verifies register state, not the physical PCLK waveform.
 static inline int fc_uxga_dvp_divider(sensor_t *s, unsigned divider) {
-    if (!s || (divider!=14 && divider!=16)) return FC_TIMING_SKIPPED;
+    if (!s || !s->get_reg || !s->set_reg || (divider!=14 && divider!=16)) return FC_TIMING_SKIPPED;
     int mode=s->get_reg(s,0x112,0x70), old=s->get_reg(s,0x0d3,0xff);
     if(mode!=0 || old!=12)return FC_TIMING_SKIPPED;
     if(s->set_reg(s,0x0d3,0xff,(int)divider)==0 &&

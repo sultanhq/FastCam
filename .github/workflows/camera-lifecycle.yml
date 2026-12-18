@@ -5,6 +5,7 @@ on:
       - 'tools/camera_lifecycle.py'
       - 'tests/test_camera_lifecycle.py'
       - 'tests/test_camera_integrity.py'
+      - 'tests/test_timing.c'
       - 'tools/camera_diagnostics.py'
       - 'tools/jpeg_buffer.py'
       - 'tools/dma_ring.py'
@@ -93,6 +94,67 @@ jobs:
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock
           python tools/camera_diagnostics.py --integrity --check
+          python tools/jpeg_buffer.py --percent 200 --check
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+          python tools/camera_diagnostics.py --contention
+          python tools/camera_diagnostics.py --contention --check
+          python tools/camera_diagnostics.py --no-contention
+          python tools/camera_diagnostics.py --no-contention --check
+          python tools/jpeg_buffer.py --percent 200 --check
+
+
+  camera-dvp-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        divider: [0, 14, 16]
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile preferred build with DVP divider and rejection detail
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          # CI-only placeholders keep app_main from returning at the Wi-Fi
+          # credential guard, which would discard the HTTP handlers at link time.
+          printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="ci-only"' > sdkconfig.ci.defaults
+          printf '%s\n' 'CONFIG_FC_TIMING_DIAGNOSTICS=y' 'CONFIG_FC_UXGA_DVP_DIVIDER=${{ matrix.divider }}' >> sdkconfig.ci.defaults
+          idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults;sdkconfig.ci.defaults' set-target esp32
+          grep -qx 'CONFIG_FC_SSID="fastcam-ci"' sdkconfig
+          grep -qx 'CONFIG_FC_PASSWORD="fastcam-ci-only"' sdkconfig
+          grep -qx 'CONFIG_FC_LED_TOKEN="ci-only"' sdkconfig
+          grep -qx 'CONFIG_FC_TIMING_DIAGNOSTICS=y' sdkconfig
+          grep -qx 'CONFIG_FC_UXGA_DVP_DIVIDER=${{ matrix.divider }}' sdkconfig
+          cc -std=c11 -Wall -Wextra -Werror tests/test_timing.c -o /tmp/fastcam-timing-test
+          /tmp/fastcam-timing-test
+          FASTCAM_CAMERA_COMPONENT=managed_components/espressif__esp32-camera python tests/test_camera_integrity.py
+          grep -qx 'CONFIG_LWIP_TCP_TMR_INTERVAL=50' sdkconfig
+          grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
+          grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
+          python tools/jpeg_buffer.py --percent 200
+          python tools/camera_diagnostics.py --integrity-detail
+          python tools/camera_diagnostics.py --integrity-detail --check
+          python tools/dma_ring.py --ring-kib 56 --block-kib 8
+          python tools/lwip_newreno.py newreno
+          python tools/camera_lifecycle.py check-stock
+          python tools/camera_lifecycle.py lifecycle
+          python tools/camera_lifecycle.py check-lifecycle
+          idf.py build
+          # Inspect the linked ELF, not just the patched source. Accept a
+          # defined function regardless of linker symbol binding or spacing.
+          xtensa-esp32-elf-readelf -Ws build/esp32_fastcam.elf > build/integrity-symbols.txt
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_integrity" { print; found=1 } END { exit !found }' build/integrity-symbols.txt || {
+            echo "::error::Integrity getter missing from linked firmware"
+            grep -E 'fastcam_driver_|fc_integrity' build/integrity-symbols.txt || true
+            xtensa-esp32-elf-nm build/esp-idf/espressif__esp32-camera/libespressif__esp32-camera.a | grep -E 'fastcam_driver_|fc_integrity' || true
+            exit 1
+          }
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_integrity_detail" { print; found=1 } END { exit !found }' build/integrity-symbols.txt
+          python tools/camera_lifecycle.py check-lifecycle
+          python tools/lwip_newreno.py check-newreno
+          python tools/camera_lifecycle.py stock
+          python tools/camera_diagnostics.py --integrity-detail --check
           python tools/jpeg_buffer.py --percent 200 --check
           python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
           python tools/camera_diagnostics.py --contention
