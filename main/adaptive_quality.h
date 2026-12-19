@@ -110,13 +110,14 @@ static inline void fc_adaptive_link_init(fc_adaptive_t *s,unsigned preferred,
         (1000000u+fps-1u)/fps,now);
     s->priority=priority;s->goal_mfps=fc_adaptive_goal(fps,priority);
 }
-// FPS-biased UXGA/15 starts closer to an empirically usable compression
-// level. Fixed quality, snapshots and the quality-biased slider are unchanged.
+// FPS-biased UXGA/12 and /15 start closer to a usable compression level.
+// The 12 FPS seed is deliberately lower (more frame time) and experimental.
+// Fixed quality, snapshots and the quality-biased slider are unchanged.
 static inline unsigned fc_adaptive_link_seed(bool mjpeg,unsigned resolution,
         unsigned fps,unsigned preferred,unsigned limit,unsigned priority) {
-    if(!mjpeg || resolution!=4 || fps!=15 || priority<75 || preferred>=limit)
+    if(!mjpeg || resolution!=4 || (fps!=12 && fps!=15) || priority<75 || preferred>=limit)
         return preferred;
-    unsigned seed=priority>=90?18u:16u;
+    unsigned seed=fps==15?(priority>=90?18u:16u):(priority>=90?16u:14u);
     unsigned initial=preferred>seed?preferred:seed;
     return initial>limit?limit:initial;
 }
