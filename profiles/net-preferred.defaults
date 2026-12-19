@@ -48,3 +48,7 @@ CONFIG_HEAP_TRACING_OFF=y
 # CONFIG_FC_HEAP_TRACE_SINGLE_FRAME is not set
 # CONFIG_FC_STALL_DIAGNOSTICS is not set
 # CONFIG_FC_ADAPTIVE_STARTUP is not set
+
+# Scan diagnostics enabled; autonomous mesh checks remain opt-in.
+CONFIG_FC_WIFI_MESH_DIAGNOSTICS=y
+# CONFIG_FC_WIFI_IDLE_ROAM is not set

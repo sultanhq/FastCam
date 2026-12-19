@@ -115,6 +115,23 @@ config FC_WIFI_STRONGEST_AP
         Scan all channels and sort matching APs by RSSI on connection
         and reconnection. Keep weaker APs as fallback. Disable to restore
         the previous fast-scan connection policy. No active roaming.
+config FC_WIFI_MESH_DIAGNOSTICS
+    bool "Authenticated idle-only Wi-Fi scan and reselection"
+    depends on FC_WIFI_STRONGEST_AP
+    default y
+    help
+        Report visible access points matching the configured SSID and allow
+        an explicit idle-only strongest-signal reselection check.
+        Scan results are not collected unless requested or idle roaming is on.
+config FC_WIFI_IDLE_ROAM
+    bool "Experimental automatic idle-only mesh reselection"
+    depends on FC_WIFI_MESH_DIAGNOSTICS
+    default n
+    help
+        Check after six consecutive weak/idle observations, only reselect if
+        a compatible candidate is at least 10 dB stronger and >= -75 dBm.
+        Use the normal all-channel reconnect; no BSSID pin or NVS changes.
+        Do not scan during a stream, capture, OTA upload or pending trial.
 config FC_WIFI_PS
     bool "Wi-Fi minimum modem power saving (experimental)"
     default n

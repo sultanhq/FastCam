@@ -1,0 +1,4 @@
+# Retain authenticated scan and explicit reselection, no automatic scanning.
+CONFIG_FC_WIFI_STRONGEST_AP=y
+CONFIG_FC_WIFI_MESH_DIAGNOSTICS=y
+# CONFIG_FC_WIFI_IDLE_ROAM is not set

@@ -52,6 +52,7 @@
 #endif
 #include "fastcam.h"
 #include "ota.h"
+#include "wifi_mesh.h"
 #if defined(CONFIG_FC_TIMING_DIAGNOSTICS) || CONFIG_FC_UXGA_DVP_DIVIDER > 0
 #include "ov2640_timing.h"
 #endif
@@ -458,6 +459,9 @@ static void telemetry_task(void *arg){
         have_previous=true;atomic_store(&cpu_valid,valid);
         unsigned seq=(atomic_load(&cpu_sample_pair)>>17)+1u;
         atomic_store(&cpu_sample_pair,(seq<<17)|(valid?0x10000u:0u)|atomic_load(&cpu0)|(atomic_load(&cpu1)<<8));
+#endif
+#ifdef CONFIG_FC_WIFI_IDLE_ROAM
+        fc_wifi_mesh_tick(wifi_connection_age());
 #endif
     }
 }
@@ -1740,9 +1744,15 @@ void app_main(void){
 #ifdef CONFIG_FC_OTA
     h.max_uri_handlers=13;
 #endif
+#ifdef CONFIG_FC_WIFI_MESH_DIAGNOSTICS
+    h.max_uri_handlers+=3;
+#endif
     h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
 #ifdef CONFIG_FC_OTA
     ESP_ERROR_CHECK(fc_ota_register(a,&busy));
+#endif
+#ifdef CONFIG_FC_WIFI_MESH_DIAGNOSTICS
+    ESP_ERROR_CHECK(fc_wifi_mesh_register(a,&busy,&wifi_connects,authorized));
 #endif
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=CONFIG_FC_VIDEO_STACK_BYTES;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;

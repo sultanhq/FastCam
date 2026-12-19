@@ -20,8 +20,8 @@ def run(host, token, seconds, quality, xclk, fps, path, stop_on_low_heap=False, 
            "initial": initial, "errors": []}
     restore = False
     try:
-        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11", "0.8.21.12", "0.8.21.13"}:
-            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.13")
+        if initial.get("firmware") not in {"0.8.21.1", "0.8.21.2", "0.8.21.3", "0.8.21.4", "0.8.21.5", "0.8.21.6", "0.8.21.7", "0.8.21.8", "0.8.21.9", "0.8.21.10", "0.8.21.11", "0.8.21.12", "0.8.21.13", "0.8.21.14"}:
+            raise RuntimeError("Expected extended capture firmware v0.8.21.1–0.8.21.14")
         if expect_dvp_divider is not None:
             if xclk != 24 or initial.get("uxga_dvp_divider_requested") != expect_dvp_divider:
                 raise RuntimeError("Unexpected UXGA DVP build setting (requires 24 MHz)")
