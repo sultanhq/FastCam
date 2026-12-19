@@ -220,14 +220,22 @@ def measure_row(row,mode,params,results,tag,meta):
         require(results,tag+"/headroom",True,"heap >=16 KiB; video stack >=1536 B; other stacks >=768 B; no boot-lifetime allocation failures")
     radio_ok=all(n.get("connected") is True and all(n.get(k) is not None for k in NETWORK_FIELDS)
                  and numeric(n.get("rssi")) for n in network)
-    wifi_known=all(numeric(d.get(k)) for d in (captures,counters) for k in WIFI_COUNTERS)
+    # The endpoint counters bracket the whole case, including the gap between
+    # capture and stream snapshots. A reconnect to the same AP in that gap
+    # can leave both measured phase deltas at zero.
+    endpoint_keys=tuple(k.removeprefix("fastcam_") for k in WIFI_COUNTERS)
+    phase_values=[d.get(k) for d in (captures,counters) for k in WIFI_COUNTERS]
+    endpoint_values=[n.get(k) for n in network for k in endpoint_keys]
+    wifi_known=all(numeric(v) and v>=0 for v in phase_values+endpoint_values)
     if not radio_ok or not wifi_known:
-        require(results,tag+"/wifi",None,"missing radio identity, RSSI or Wi-Fi counters")
+        require(results,tag+"/wifi",None,"missing or invalid radio identity, RSSI or Wi-Fi counters")
     else:
         stable=all(network[0][k]==network[1][k] for k in NETWORK_FIELDS)
-        wifi_deltas=all(captures[k]==0 and counters[k]==0 for k in WIFI_COUNTERS)
-        require(results,tag+"/wifi",True if stable and wifi_deltas else None,
-                "matched radio and no association/disconnect events" if stable and wifi_deltas else "radio changed during measurement; rerun")
+        wifi_deltas=all(v==0 for v in phase_values)
+        endpoint_stable=all(network[0][k]==network[1][k] for k in endpoint_keys)
+        clean=stable and wifi_deltas and endpoint_stable
+        require(results,tag+"/wifi",True if clean else None,
+                "matched radio and no Wi-Fi events across entire case" if clean else "radio or Wi-Fi counters changed during case; rerun")
     final_q=m.get("fastcam_jpeg_quality_setting")
     limit=max(MODES[mode][1],params["max_quality"])
     adaptive_errors=m.get("fastcam_adaptive_quality_errors")

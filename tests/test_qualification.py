@@ -38,6 +38,7 @@ def fixture(priority=100,target="standalone",tag="a",fps=10):
             life={k:0 for k in (*q.LIFECYCLE_ERRORS,"claims","opened","released")}
             net={"connected":True,"rssi":-76,"bssid":"aa:bb","channel":11,"association_bandwidth_mhz":20,
                  "tx_power_quarter_dbm":72,"wifi_power_save":"none","camera_lifecycle":life}
+            net.update({k.removeprefix("fastcam_"): 5 for k in q.WIFI_COUNTERS})
             net_after=copy.deepcopy(net)
             for key in ("claims","opened","released"):net_after["camera_lifecycle"][key]=4
             group[mode]={"label":mode,"requested":dict(zip(q.FIELDS,case)),"settings":settings,
@@ -91,6 +92,34 @@ class GateTests(unittest.TestCase):
         _,ad=q.assess(a,ar,"a");_,bd=q.assess(b,br,"b")
         self.assertEqual(q.overall(q.same_pair(a,b,ad,bd,"pair",True)),"BLOCKED")
         self.assertEqual(q.overall(q.same_pair(a,a,ad,ad,"pair",False)),"BLOCKED")
+    def test_wifi_events_between_phases_block(self):
+        for counter in q.WIFI_COUNTERS:
+            with self.subTest(counter=counter):
+                # Arrange - zero phase deltas, same AP, one event in the gap.
+                m,rows=fixture();row=next(iter(rows["round-01"].values()))
+                row["network_after"][counter.removeprefix("fastcam_")]+=1
+                # Act
+                checks,_=q.assess(m,rows,"reference")
+                # Assert - the cumulative endpoint catches the otherwise invisible event.
+                self.assertEqual(q.overall(checks),"BLOCKED")
+                self.assertTrue(any(r["status"]=="BLOCKED" and r["check"].endswith("/wifi") for r in checks))
+
+    def test_missing_invalid_or_reset_wifi_endpoint_blocks(self):
+        for value in (None, "5", -1, 0):
+            with self.subTest(value=value):
+                # Arrange - a counter is missing, invalid or decreased.
+                m,rows=fixture();row=next(iter(rows["round-01"].values()))
+                key=q.WIFI_COUNTERS[0].removeprefix("fastcam_")
+                if value is None:
+                    del row["network_after"][key]
+                else:
+                    row["network_after"][key]=value
+                # Act
+                checks,_=q.assess(m,rows,"reference")
+                # Assert - incomplete or reset counters cannot certify continuity.
+                self.assertEqual(q.overall(checks),"BLOCKED")
+                self.assertTrue(any(r["status"]=="BLOCKED" and r["check"].endswith("/wifi") for r in checks))
+
     def test_integrity_and_heap_fail_closed(self):
         # Arrange - JPEG error and low heap.
         m,rows=fixture();row=next(iter(rows["round-01"].values()))
