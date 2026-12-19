@@ -43,6 +43,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/test_ota_protocol.c -o /tmp/fastcam-ota-test
           /tmp/fastcam-ota-test
           python tests/test_ota_update.py
+          bash -n tools/deploy.sh
+          python tests/test_deploy.py
+          bash tools/deploy.sh --help
           python tests/test_capture_only.py
           python tests/test_quality_report.py
           python tests/test_latency_report.py
