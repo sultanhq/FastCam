@@ -239,4 +239,13 @@ config FC_LED_TIMEOUT
     int "Flash LED automatic off timeout (seconds)"
     range 1 600
     default 60
+config FC_OTA
+    bool "Experimental authenticated dual-slot firmware OTA"
+    depends on PARTITION_TABLE_CUSTOM && BOOTLOADER_APP_ROLLBACK_ENABLE
+    default n
+    help
+        Requires the partitions_ota.csv layout and initial USB flash.
+        Allows a trusted LAN administrator to upload firmware while idle.
+        A newly booted image must be confirmed within 180 seconds.
+        OTA endpoints require a control token at least 16 characters long.
 endmenu

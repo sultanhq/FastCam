@@ -505,3 +505,11 @@ controlled diagnostic OFF/ON measurements. See
 [hardware evidence, build order and test plan](docs/camera-integrity.md).
 No change to DMA geometry, adaptive quality, network or scheduling
 defaults; no new hardware validation yet.
+
+### v0.8.21.13: opt-in dual-slot OTA (experimental)
+
+See [OTA migration, operation and rollback tests](docs/ota.md). The optional
+`ota` profile preserves the existing NVS/PHY layout and requires one initial
+USB flash. Subsequent authenticated app uploads target only the inactive slot;
+new firmware must be explicitly confirmed after a real camera test. Current
+camera/network profiles are unchanged. Not hardware-validated; retain USB access.
