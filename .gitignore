@@ -8,3 +8,5 @@ __pycache__/
 
 /benchmark-results/
 /quality-samples/
+/qualification-results/
+/fastcam-frigate-connection-counts.txt
