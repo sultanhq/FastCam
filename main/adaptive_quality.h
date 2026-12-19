@@ -6,7 +6,7 @@
 // Quality is a compression setting: larger values mean lower fidelity.
 typedef enum {
     FC_ADAPT_NONE=0, FC_ADAPT_SIZE, FC_ADAPT_SIZE_LATENCY, FC_ADAPT_RECOVERY,
-    FC_ADAPT_INTEGRITY
+    FC_ADAPT_INTEGRITY, FC_ADAPT_STARTUP
 } fc_adaptive_reason_t;
 typedef struct {
     fc_adaptive_reason_t reason;
@@ -18,6 +18,9 @@ typedef struct {
     bool link_valid, limit_reached, window_integrity_fault;
     uint64_t write_total_us, overhead_total_us;
     uint64_t bytes, start_us;
+    uint64_t startup_begin_us;
+    unsigned startup_budget, startup_changes, startup_healthy_ms;
+    bool startup_healthy;
 } fc_adaptive_t;
 
 static inline void fc_adaptive_init(fc_adaptive_t *s, unsigned preferred,
@@ -81,6 +84,7 @@ static inline unsigned fc_adaptive_observe(fc_adaptive_t *s, uint64_t now,
 
 static inline void fc_adaptive_applied(fc_adaptive_t *s, unsigned quality,
         uint64_t now) {
+    if(s->reason==FC_ADAPT_STARTUP)s->startup_changes++;
     s->current=quality;
     s->good_windows=0;s->bytes=0;s->count=0;s->late=0;
     s->pressure_windows=0;s->write_total_us=0;s->overhead_total_us=0;
@@ -105,6 +109,42 @@ static inline void fc_adaptive_link_init(fc_adaptive_t *s,unsigned preferred,
     fc_adaptive_init(s,preferred,priority?limit:preferred,0,0,0,
         (1000000u+fps-1u)/fps,now);
     s->priority=priority;s->goal_mfps=fc_adaptive_goal(fps,priority);
+}
+// FPS-biased UXGA/15 starts closer to an empirically usable compression
+// level. Fixed quality, snapshots and the quality-biased slider are unchanged.
+static inline unsigned fc_adaptive_link_seed(bool mjpeg,unsigned resolution,
+        unsigned fps,unsigned preferred,unsigned limit,unsigned priority) {
+    if(!mjpeg || resolution!=4 || fps!=15 || priority<75 || preferred>=limit)
+        return preferred;
+    unsigned seed=priority>=90?18u:16u;
+    unsigned initial=preferred>seed?preferred:seed;
+    return initial>limit?limit:initial;
+}
+// Conservative *initial* 10 Mbps assumption with 20% headroom; not a
+// bandwidth measurement. Once available, use the ordinary measured budget.
+static inline void fc_adaptive_startup_begin(fc_adaptive_t *s,uint64_t now) {
+    s->startup_begin_us=now;
+    if(s->priority<75 || !s->goal_mfps || s->current>=s->limit)return;
+    uint64_t budget=1000000000ULL/s->goal_mfps;
+    if(budget<1024)budget=1024;
+    if(budget>512u*1024u)budget=512u*1024u;
+    s->startup_budget=(unsigned)budget;
+}
+// Inspect a complete JPEG before sending any part of it. At most two
+// changes in four seconds, never during the usual one-second settling
+// interval. The caller returns the framebuffer before applying a proposal.
+static inline unsigned fc_adaptive_startup_preflight(fc_adaptive_t *s,
+        uint64_t now,unsigned bytes) {
+    s->reason=FC_ADAPT_NONE;
+    if(!s->startup_budget || s->startup_healthy || s->startup_changes>=2 ||
+            now<s->startup_begin_us || now-s->startup_begin_us>=4000000ULL ||
+            now<s->start_us || s->current>=s->limit)return s->current;
+    unsigned budget=s->link_valid?s->budget_bytes:s->startup_budget;
+    if((uint64_t)bytes*2u<=(uint64_t)budget*3u)return s->current;
+    unsigned step=bytes>2u*budget?4u:2u;
+    unsigned next=s->current+step;
+    s->reason=FC_ADAPT_STARTUP;
+    return next>s->limit?s->limit:next;
 }
 // Six boot-lifetime driver fault counters, not buffer geometry. Any change
 // (including wrap) means the window cannot be considered integrity-clean.
@@ -167,6 +207,12 @@ static inline unsigned fc_adaptive_link_observe(fc_adaptive_t *s,uint64_t now,
     // the explicit compression ceiling or modify priority-zero streams.
     bool oversized=mean>s->budget_bytes || (uint64_t)peak*2u>(uint64_t)budget*3u;
     bool size_pressure=pressure && oversized;
+    if(s->startup_budget && !s->startup_healthy && !camera_fault && !below_goal &&
+            count>=4 && elapsed<=2000000ULL && peak<=budget){
+        s->startup_healthy=true;
+        uint64_t ms=(now-s->startup_begin_us)/1000u;
+        s->startup_healthy_ms=ms>UINT32_MAX?UINT32_MAX:(unsigned)ms;
+    }
     s->limit_reached=(camera_fault || size_pressure) && s->current>=s->limit;
     if(camera_fault){
         s->good_windows=0;s->pressure_windows=0;

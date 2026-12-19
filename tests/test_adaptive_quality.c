@@ -183,7 +183,68 @@ static void test_peak_pressure(void){
     assert(fc_adaptive_driver_fault(before,after));
 }
 
+static void test_adaptive_preflight(void){
+    // Arrange - FPS-priority UXGA starts at Q18 and clamps to user ceiling.
+    assert(fc_adaptive_link_seed(true,4,15,10,25,100)==18);
+    assert(fc_adaptive_link_seed(true,4,15,10,17,100)==17);
+    assert(fc_adaptive_link_seed(true,4,15,10,25,75)==16);
+    assert(fc_adaptive_link_seed(true,4,15,22,25,100)==22);
+    assert(fc_adaptive_link_seed(true,4,15,30,25,100)==30);
+    assert(fc_adaptive_link_seed(true,4,15,10,25,0)==10);
+    assert(fc_adaptive_link_seed(true,4,15,10,25,50)==10);
+    assert(fc_adaptive_link_seed(false,4,15,10,25,100)==10);
+    assert(fc_adaptive_link_seed(true,2,15,10,25,100)==10);
+    fc_adaptive_t s;
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    fc_adaptive_seed(&s,18);
+    fc_adaptive_startup_begin(&s,0);
+    // Act - first oversized frame, before any transport write.
+    assert(s.startup_budget==66666);
+    assert(fc_adaptive_startup_preflight(&s,10000,80000)==18);
+    unsigned proposal=fc_adaptive_startup_preflight(&s,20000,240000);
+    // Assert - no change until setter success, no queued-frame repeat.
+    assert(proposal==22 && s.reason==FC_ADAPT_STARTUP && s.current==18 && s.startup_changes==0);
+    fc_adaptive_applied(&s,proposal,20000);
+    assert(fc_adaptive_startup_preflight(&s,500000,240000)==22);
+    assert(fc_adaptive_startup_preflight(&s,1100000,240000)==25);
+    fc_adaptive_applied(&s,25,1100000);
+    assert(s.startup_changes==2 && fc_adaptive_startup_preflight(&s,2300000,240000)==25);
+    // Arrange / Act / Assert - fixed and quality-biased modes never preflight.
+    for(unsigned p=0;p<75;p+=25){
+        fc_adaptive_link_init(&s,10,25,30,p,0);
+        fc_adaptive_startup_begin(&s,0);
+        assert(!s.startup_budget && fc_adaptive_startup_preflight(&s,10000,240000)==10);
+    }
+    // Arrange - ceiling higher than two startup steps.
+    fc_adaptive_link_init(&s,10,35,15,100,0);
+    fc_adaptive_startup_begin(&s,0);
+    // Act - apply two severe proposals; a third is suppressed below the ceiling.
+    for(unsigned i=0;i<2;i++){
+        uint64_t now=10000+i*1100000ULL;
+        unsigned next=fc_adaptive_startup_preflight(&s,now,240000);
+        assert(next==14+4*i);
+        fc_adaptive_applied(&s,next,now);
+    }
+    // Assert
+    assert(s.current==18 && s.startup_changes==2);
+    assert(fc_adaptive_startup_preflight(&s,2300000,240000)==18);
+    // Arrange - all-resolution budget and deadline.
+    fc_adaptive_link_init(&s,10,35,30,100,0);
+    fc_adaptive_startup_begin(&s,0);
+    // Act / Assert - moderate excess and deadline.
+    assert(s.startup_budget==33333);
+    assert(fc_adaptive_startup_preflight(&s,1000,60000)==12);
+    assert(fc_adaptive_startup_preflight(&s,4000000,240000)==10);
+    // Arrange - integrity-fault window is not healthy; clean window is.
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    fc_adaptive_startup_begin(&s,0);
+    assert(fault_window(&s,true)==13 && !s.startup_healthy);
+    fc_adaptive_applied(&s,13,s.start_us);
+    assert(fault_window(&s,false)==13 && s.startup_healthy && s.startup_healthy_ms==3000);
+    assert(fc_adaptive_startup_preflight(&s,3100000,240000)==13);
+}
 int main(void){
+    test_adaptive_preflight();
     test_integrity_feedback();
     test_peak_pressure();
     test_link_policy();
