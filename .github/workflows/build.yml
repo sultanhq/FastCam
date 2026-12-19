@@ -60,6 +60,7 @@ jobs:
           python tests/test_dma_patch.py
           python tests/test_jpeg_buffer.py
           python tests/test_quality_matrix.py
+          python tests/test_qualification.py
           python tests/test_quality_samples.py
           python tests/test_lwip_recovery.py
           python tests/test_lwip_newreno.py
