@@ -70,8 +70,12 @@ refuses an identical ELF). Before tagging, select an exact experimental ref:
 ```
 
 The script uses the same Docker workflow as the existing Nimbus build.
-It defaults to `sudo docker` (use `--no-sudo` if Docker already works
-without sudo). It reads the strong token from your private sdkconfig
+It defaults to `sudo docker` (use `--no-sudo` if rootful Docker already works
+without sudo). Run the helper as your normal Nimbus user, not with sudo.
+The disposable container starts with root only to give your UID/GID write
+access to its pinned SDK's lwIP component; it drops to your UID/GID before
+running project code or compiling. It never changes ownership on the host
+bind mount. Rootless Docker UID mappings have not been validated. It reads the strong token from your private sdkconfig
 instead of printing/prompting for it. If FASTCAM_TOKEN is set it must match
 that configuration. If you use a separate configuration, pass
 `--config /private/path/sdkconfig`. The script fetches the trusted origin,

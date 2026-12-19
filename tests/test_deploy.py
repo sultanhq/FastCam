@@ -125,6 +125,25 @@ class DeployTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"sdkconfig has changed"):
                 deploy.read_artifact(self.root,"0.8.21.13")
 
+    def test_docker_bootstrap_uses_root_only_to_prepare_sdk(self):
+        # Arrange - the normal Nimbus user's UID/GID and private build.
+        with patch.object(deploy.os,"getuid",return_value=1000), patch.object(deploy.os,"getgid",return_value=1001):
+            # Act - assemble command for a rootful Docker engine.
+            cmd=deploy.docker_build_command(self.root,"echo build",False)
+        # Assert - bootstrap starts as container root, then gets explicit
+        # host identity and the build command (not a root-owned host build).
+        self.assertEqual(cmd[:5],["sudo","docker","run","--rm","--user"])
+        self.assertEqual(cmd[5],"0:0")
+        self.assertEqual(cmd[-3:],["1000","1001","echo build"])
+        self.assertEqual(cmd[-4],deploy.SDK_BOOTSTRAP)
+        compile(cmd[-4],"<sdk bootstrap>","exec")
+
+    def test_deploy_does_not_accept_root_host_user(self):
+        # Arrange / Act / Assert - do not accidentally leave private artifacts owned by root.
+        with patch.object(deploy.os,"getuid",return_value=0):
+            with self.assertRaisesRegex(ValueError,"normal Nimbus user"):
+                deploy.docker_build_command(self.root,"echo build",False)
+
     def test_list_manifest(self):
         # Arrange
         a=self.root/"retained"

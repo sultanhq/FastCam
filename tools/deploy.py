@@ -41,6 +41,35 @@ CONFIG_KEYS = {
     "CONFIG_ESPTOOLPY_FLASHSIZE_4MB": "y",
 }
 
+# Docker's pinned SDK is root-owned. Prepare only the disposable SDK
+# component that our NewReno patch modifies, then irrevocably drop to the
+# caller's host UID/GID before any mounted project code is executed.
+SDK_BOOTSTRAP = r"""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+if os.geteuid() != 0 or uid <= 0 or gid < 0:
+    sys.exit("SDK bootstrap requires container root and a non-root build UID")
+sdk = Path(os.environ["IDF_PATH"]).resolve()
+if sdk != Path("/opt/esp/idf"):
+    sys.exit("Unexpected SDK location; refusing to change ownership")
+component = sdk / "components/lwip"
+if not component.is_dir() or component.is_symlink() or component.resolve() != component:
+    sys.exit("Unexpected lwIP component location")
+# Do not follow symlinks or touch /project (the host bind mount).
+subprocess.run(["chown", "-R", "-P", "-h", "--", f"{uid}:{gid}", str(component)], check=True)
+os.setgroups([])
+os.setgid(gid)
+os.setuid(uid)
+if os.getuid() != uid or os.geteuid() != uid or os.getgid() != gid or os.getegid() != gid:
+    sys.exit("Failed to drop build privileges")
+os.umask(0o077)
+os.execvpe("bash", ["bash", "-c", sys.argv[3]], os.environ)
+"""
+
 BUILD_SCRIPT = r"""
 set -euo pipefail
 . "$IDF_PATH/export.sh"
@@ -159,6 +188,17 @@ def preflight(host, token):
     print(f"Camera currently runs {current.get('version')} on {current.get('slot')}", flush=True)
 
 
+def docker_build_command(work, script, no_sudo):
+    uid, gid = os.getuid(), os.getgid()
+    if uid <= 0:
+        raise ValueError("Run deploy.sh as your normal Nimbus user, not sudo; Docker elevates only the container bootstrap")
+    return ([] if no_sudo else ["sudo"]) + [
+        "docker", "run", "--rm", "--user", "0:0",
+        "-e", "HOME=/tmp", "-v", f"{work}:/project", "-w", "/project",
+        IMAGE, "python3", "-I", "-c", SDK_BOOTSTRAP, str(uid), str(gid), script,
+    ]
+
+
 def prepare_build(root, sha, version, config, no_sudo):
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     # mkdtemp is 0700 even if the parent directory already existed.
@@ -178,11 +218,7 @@ def prepare_build(root, sha, version, config, no_sudo):
     checker = work / "tools" / "_deploy_config_check.py"
     checker.write_bytes(Path(__file__).read_bytes())
     script = BUILD_SCRIPT.replace("python tools/deploy.py --check-config", "python tools/_deploy_config_check.py --check-config")
-    argv = ([] if no_sudo else ["sudo"]) + [
-        "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-        "-e", "HOME=/tmp", "-v", f"{work}:/project", "-w", "/project",
-        IMAGE, "bash", "-c", script,
-    ]
+    argv = docker_build_command(work, script, no_sudo)
     try:
         subprocess.run(argv, check=True)
     finally:
