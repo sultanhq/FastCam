@@ -513,3 +513,5 @@ See [OTA migration, operation and rollback tests](docs/ota.md). The optional
 USB flash. Subsequent authenticated app uploads target only the inactive slot;
 new firmware must be explicitly confirmed after a real camera test. Current
 camera/network profiles are unchanged. Not hardware-validated; retain USB access.
+
+Experimental mesh scan and idle reselection: [Wi-Fi mesh diagnostics](docs/wifi-mesh.md).

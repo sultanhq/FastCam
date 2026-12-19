@@ -43,6 +43,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/test_ota_protocol.c -o /tmp/fastcam-ota-test
           /tmp/fastcam-ota-test
           python tests/test_ota_update.py
+          cc -std=c11 -Wall -Wextra -Werror tests/test_wifi_mesh_policy.c -o /tmp/fastcam-mesh-test
+          /tmp/fastcam-mesh-test
+          python tests/test_wifi_mesh.py
           bash -n tools/deploy.sh
           python tests/test_deploy.py
           python tests/test_deploy_sdk_permissions.py
@@ -70,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [stock, legacy-direct, preferred, startup, ota-dvp14]
+        variant: [stock, legacy-direct, preferred, startup, ota-dvp14, ota-dvp14-roam]
     env:
       CCACHE_DIR: /tmp/fastcam-ccache
       CCACHE_MAXSIZE: 300M
@@ -123,8 +126,11 @@ jobs:
             startup)
               defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults'
               ;;
-            ota-dvp14)
+            ota-dvp14|ota-dvp14-roam)
               printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' 'CONFIG_FC_TIMING_DIAGNOSTICS=y' 'CONFIG_FC_UXGA_DVP_DIVIDER=14' > sdkconfig.ci.defaults
+              if [ "$VARIANT" = ota-dvp14-roam ]; then
+                printf '%s\n' 'CONFIG_FC_WIFI_IDLE_ROAM=y' >> sdkconfig.ci.defaults
+              fi
               defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/ota.defaults;sdkconfig.ci.defaults'
               ;;
             *) echo "Unknown build variant: $VARIANT" >&2; exit 1 ;;
@@ -169,12 +175,18 @@ jobs:
               python tools/camera_diagnostics.py --no-contention
               python tools/dma_ring.py --ring-kib 56 --block-kib 8
               ;;
-            ota-dvp14)
+            ota-dvp14|ota-dvp14-roam)
               grep -qx 'CONFIG_FC_OTA=y' sdkconfig
               grep -qx 'CONFIG_PARTITION_TABLE_CUSTOM=y' sdkconfig
               grep -qx 'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y' sdkconfig
               grep -qx 'CONFIG_FC_UXGA_DVP_DIVIDER=14' sdkconfig
               grep -qx 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' sdkconfig
+              grep -qx 'CONFIG_FC_WIFI_MESH_DIAGNOSTICS=y' sdkconfig
+              if [ "$VARIANT" = ota-dvp14-roam ]; then
+                grep -qx 'CONFIG_FC_WIFI_IDLE_ROAM=y' sdkconfig
+              else
+                grep -qx '# CONFIG_FC_WIFI_IDLE_ROAM is not set' sdkconfig
+              fi
               python tools/jpeg_buffer.py --percent 200
               python tools/dma_ring.py --ring-kib 56 --block-kib 8
               python tools/camera_diagnostics.py --integrity-detail
@@ -191,7 +203,7 @@ jobs:
               python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
               ;;
           esac
-          if [ "$VARIANT" = ota-dvp14 ]; then
+          if [ "$VARIANT" = ota-dvp14 ] || [ "$VARIANT" = ota-dvp14-roam ]; then
             python tools/camera_lifecycle.py check-lifecycle
             python tools/lwip_newreno.py check-newreno
             python tools/camera_lifecycle.py stock
@@ -202,6 +214,10 @@ jobs:
             python "$IDF_PATH/components/partition_table/gen_esp32part.py" build/partition_table/partition-table.bin > build/ota-partitions.csv
             python tests/test_ota_layout.py build/ota-partitions.csv
             xtensa-esp32-elf-nm build/esp32_fastcam.elf | grep ' fc_ota_register$' > build/ota-symbols.txt
+            xtensa-esp32-elf-nm build/esp32_fastcam.elf | grep ' fc_wifi_mesh_register$' > build/mesh-symbols.txt
+            if [ "$VARIANT" = ota-dvp14-roam ]; then
+              xtensa-esp32-elf-nm build/esp32_fastcam.elf | grep ' fc_wifi_mesh_tick$' >> build/mesh-symbols.txt
+            fi
           else
             if [ "$VARIANT" != stock ]; then
               python tools/jpeg_buffer.py --percent 200 --check

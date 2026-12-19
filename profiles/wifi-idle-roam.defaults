@@ -1,0 +1,4 @@
+# Experimental; apply after net-preferred. Scan diagnostics are default on.
+CONFIG_FC_WIFI_STRONGEST_AP=y
+CONFIG_FC_WIFI_MESH_DIAGNOSTICS=y
+CONFIG_FC_WIFI_IDLE_ROAM=y
