@@ -243,7 +243,38 @@ static void test_adaptive_preflight(void){
     assert(fault_window(&s,false)==13 && s.startup_healthy && s.startup_healthy_ms==3000);
     assert(fc_adaptive_startup_preflight(&s,3100000,240000)==13);
 }
+static void test_uxga_12_startup(void){
+    // Arrange - dark UXGA/12 generated large initial JPEGs at Q8.
+    // Act / Assert - FPS-priority 12 FPS seed is bounded, not global.
+    assert(fc_adaptive_link_seed(true,4,12,8,25,100)==16);
+    assert(fc_adaptive_link_seed(true,4,12,8,25,90)==16);
+    assert(fc_adaptive_link_seed(true,4,12,8,25,89)==14);
+    assert(fc_adaptive_link_seed(true,4,12,8,25,75)==14);
+    assert(fc_adaptive_link_seed(true,4,12,8,25,74)==8);
+    assert(fc_adaptive_link_seed(true,4,12,8,25,0)==8);
+    assert(fc_adaptive_link_seed(false,4,12,8,25,100)==8);
+    assert(fc_adaptive_link_seed(true,2,12,8,25,100)==8);
+    assert(fc_adaptive_link_seed(true,4,10,8,25,100)==8);
+    assert(fc_adaptive_link_seed(true,4,12,8,12,100)==12);
+    assert(fc_adaptive_link_seed(true,4,12,18,25,100)==18);
+    assert(fc_adaptive_link_seed(true,4,12,30,25,100)==30);
+
+    // Arrange - initial seeded quality, retaining the user's Q8 recovery goal.
+    fc_adaptive_t s;
+    fc_adaptive_link_init(&s,8,25,12,100,0);
+    fc_adaptive_seed(&s,fc_adaptive_link_seed(true,4,12,8,25,100));
+    fc_adaptive_startup_begin(&s,0);
+    // Act - oversized initial JPEG still triggers the bounded preflight.
+    unsigned proposal=fc_adaptive_startup_preflight(&s,10000,180000);
+    // Assert - budget, initial quality and user bounds remain independent.
+    assert(s.startup_budget==83333 && s.preferred==8 && s.current==16);
+    assert(proposal==20 && s.reason==FC_ADAPT_STARTUP && s.startup_changes==0);
+    fc_adaptive_applied(&s,proposal,10000);
+    assert(s.startup_changes==1 && s.current==20 && s.preferred==8);
+}
+
 int main(void){
+    test_uxga_12_startup();
     test_adaptive_preflight();
     test_integrity_feedback();
     test_peak_pressure();
