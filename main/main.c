@@ -76,15 +76,26 @@ static const fc_settings_t defaults={
     .version=1,.resolution=CONFIG_FC_RESOLUTION,.xclk=CONFIG_FC_XCLK==24?24:20,
     .fps=CONFIG_FC_FPS,.quality=CONFIG_FC_QUALITY,.brightness=CONFIG_FC_BRIGHTNESS,
     .contrast=0,.saturation=0,.wb_mode=CONFIG_FC_WB_MODE,.ae_level=CONFIG_FC_AE_LEVEL,
-    .auto_exposure=1,.auto_gain=1,.auto_wb=1,.aec_value=300,.agc_gain=15
+    .auto_exposure=1,.auto_gain=1,.auto_wb=1,.aec_value=300,.agc_gain=15,
+    .adaptive_priority=50,
+#ifdef CONFIG_FC_ADAPTIVE_QUALITY
+    .adaptive_max_quality=CONFIG_FC_ADAPTIVE_MAX_QUALITY
+#else
+    .adaptive_max_quality=25
+#endif
 };
 static void settings_init(void){
     desired=defaults;
     settings_lock=xSemaphoreCreateMutex();configASSERT(settings_lock);
     nvs_handle_t h;
     if(nvs_open("fastcam",NVS_READONLY,&h)==ESP_OK){
-        fc_settings_t saved;size_t n=sizeof saved;
-        if(nvs_get_blob(h,"settings_v1",&saved,&n)==ESP_OK && n==sizeof saved && fc_settings_valid(&saved))desired=saved;
+        // Retain the original v1 payload size so previous OTA images can
+        // still read all existing camera settings after a rollback.
+        fc_settings_t saved=defaults;size_t n=FC_SETTINGS_V1_BYTES;
+        if(nvs_get_blob(h,"settings_v1",&saved,&n)==ESP_OK && n==FC_SETTINGS_V1_BYTES && fc_settings_valid(&saved))desired=saved;
+        fc_adapt_prefs_t prefs; n=sizeof prefs;
+        if(nvs_get_blob(h,"adapt_v1",&prefs,&n)==ESP_OK && n==sizeof prefs)
+            fc_adapt_prefs_apply(&desired,&prefs);
         nvs_close(h);
     }
     uint8_t mac[6]={0};ESP_ERROR_CHECK(esp_read_mac(mac,ESP_MAC_WIFI_STA));
@@ -93,7 +104,11 @@ static void settings_init(void){
 static esp_err_t settings_save(const fc_settings_t *next){
     nvs_handle_t h;esp_err_t e=nvs_open("fastcam",NVS_READWRITE,&h);
     if(e!=ESP_OK)return e;
-    e=nvs_set_blob(h,"settings_v1",next,sizeof *next);
+    // Both records are validated before entry; do not change the legacy
+    // key's layout. Older firmware ignores the independent preference key.
+    e=nvs_set_blob(h,"settings_v1",next,FC_SETTINGS_V1_BYTES);
+    fc_adapt_prefs_t prefs=fc_adapt_prefs(next);
+    if(e==ESP_OK)e=nvs_set_blob(h,"adapt_v1",&prefs,sizeof prefs);
     if(e==ESP_OK)e=nvs_commit(h);
     nvs_close(h);return e;
 }
@@ -471,6 +486,11 @@ static atomic_uint capture_avg=0, parse_avg=0, send_avg=0, quality_now=CONFIG_FC
 static atomic_bool adaptive_active=false;
 static atomic_uint adaptive_changes=0, adaptive_errors=0;
 static atomic_uint adaptive_jpeg_samples=0, adaptive_jpeg_mean=0, adaptive_jpeg_peak=0;
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+static atomic_uint adaptive_link_bps=0,adaptive_write_bps=0,adaptive_budget=0;
+static atomic_uint adaptive_goal_mfps=0,adaptive_measured_mfps=0,adaptive_session_priority=0,adaptive_session_limit=0;
+static atomic_bool adaptive_link_valid=false,adaptive_at_limit=false;
+#endif
 // Same measurements in seed-off and seed-on builds for a matched A/B.
 static atomic_uint startup_requested=0,startup_initial=0,startup_samples=0;
 static atomic_uint startup_jpeg_bytes=0,startup_jpeg_peak=0,startup_slow=0;
@@ -514,8 +534,13 @@ static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);g
 static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
     unsigned initial_quality=(unsigned)active.quality;
 #ifdef CONFIG_FC_ADAPTIVE_STARTUP
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+    initial_quality=fc_adaptive_start_quality(active.adaptive_priority>0,mjpeg,(unsigned)active.resolution,
+        (unsigned)active.fps,initial_quality,(unsigned)active.adaptive_max_quality);
+#else
     initial_quality=fc_adaptive_start_quality(true,mjpeg,(unsigned)active.resolution,
         (unsigned)active.fps,initial_quality,CONFIG_FC_ADAPTIVE_MAX_QUALITY);
+#endif
 #else
     (void)mjpeg;
 #endif
@@ -720,6 +745,20 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         (unsigned)atomic_load(&adaptive_active),atomic_load(&adaptive_changes),
         atomic_load(&adaptive_errors),atomic_load(&adaptive_jpeg_samples),
         atomic_load(&adaptive_jpeg_mean),atomic_load(&adaptive_jpeg_peak));
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+    METRIC_CHUNK("fastcam_adaptive_bandwidth_config 1\nfastcam_adaptive_priority %u\n"
+        "fastcam_adaptive_max_quality %u\nfastcam_adaptive_estimate_valid %u\n"
+        "fastcam_adaptive_payload_bps %u\nfastcam_adaptive_write_rate_bps %u\n"
+        "fastcam_adaptive_target_bytes %u\nfastcam_adaptive_goal_mfps %u\n"
+        "fastcam_adaptive_measured_mfps %u\nfastcam_adaptive_limited %u\n",
+        atomic_load(&adaptive_session_priority),atomic_load(&adaptive_session_limit),
+        (unsigned)atomic_load(&adaptive_link_valid),atomic_load(&adaptive_link_bps),
+        atomic_load(&adaptive_write_bps),atomic_load(&adaptive_budget),
+        atomic_load(&adaptive_goal_mfps),atomic_load(&adaptive_measured_mfps),
+        (unsigned)atomic_load(&adaptive_at_limit));
+#else
+    METRIC_CHUNK("fastcam_adaptive_bandwidth_config 0\n");
+#endif
 #ifdef CONFIG_FC_ADAPTIVE_STARTUP
     METRIC_CHUNK("fastcam_adaptive_startup_config 1\n");
 #else
@@ -733,7 +772,7 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&startup_jpeg_bytes),atomic_load(&startup_jpeg_peak),atomic_load(&startup_slow),
         atomic_load(&startup_write_peak));
 #else
-    METRIC_CHUNK("fastcam_adaptive_quality_config 0\n");
+    METRIC_CHUNK("fastcam_adaptive_quality_config 0\nfastcam_adaptive_bandwidth_config 0\n");
 #endif
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
     METRIC_CHUNK("fastcam_adaptive_diagnostics_config 1\n"
@@ -991,6 +1030,18 @@ static esp_err_t settings_get(httpd_req_t *r){
 #define FIELD(k,lo,hi) n=snprintf(out+used,sizeof out-used,",\""#k"\":%" PRId32,cfg.k);if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;used+=(size_t)n;
     FC_FIELDS(FIELD)
 #undef FIELD
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+    n=snprintf(out+used,sizeof out-used,",\"adaptive_bandwidth_config\":true,\"adaptive_active\":%s,"
+        "\"adaptive_estimate_valid\":%s,\"adaptive_current_quality\":%u,\"adaptive_target_bytes\":%u,"
+        "\"adaptive_payload_bps\":%u,\"adaptive_goal_mfps\":%u,\"adaptive_limited\":%s",
+        atomic_load(&adaptive_active)?"true":"false",atomic_load(&adaptive_link_valid)?"true":"false",
+        atomic_load(&quality_now),atomic_load(&adaptive_budget),atomic_load(&adaptive_link_bps),
+        atomic_load(&adaptive_goal_mfps),atomic_load(&adaptive_at_limit)?"true":"false");
+#else
+    n=snprintf(out+used,sizeof out-used,",\"adaptive_bandwidth_config\":false,\"adaptive_current_quality\":%u",atomic_load(&quality_now));
+#endif
+    if(n<0||(size_t)n>=sizeof out-used)return ESP_FAIL;
+    used+=(size_t)n;
     xSemaphoreTake(led_lock,portMAX_DELAY);unsigned led=led_level;xSemaphoreGive(led_lock);
     wifi_ap_record_t ap={0};int rss=esp_wifi_sta_get_ap_info(&ap)==ESP_OK?ap.rssi:0;
     n=snprintf(out+used,sizeof out-used,",\"led\":%u,\"led_max\":%d,\"streaming\":%s,\"fps_actual\":%.3f,\"bitrate_bps\":%u,\"rssi\":%d,\"temperature\":%.1f,\"temperature_valid\":%s,\"free_internal\":%u}",led,CONFIG_FC_LED_MAX,atomic_load(&streaming)?"true":"false",atomic_load(&stream_mfps)/1000.0,atomic_load(&stream_bps),rss,atomic_load(&temperature_tenths)/10.0,atomic_load(&temperature_valid)?"true":"false",(unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
@@ -1336,17 +1387,28 @@ static esp_err_t mjpeg(httpd_req_t *r){
     sample_stream_heap();sample_fine_heap();
     int64_t next_heap_sample=esp_timer_get_time()+1000000;
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
-    // Initially limit adaptation to UXGA, where payload pressure was measured.
     // Camera remains owned by this task until fc_release(). No NVS writes.
     sensor_t *adaptive_sensor=esp_camera_sensor_get();
+    fc_adaptive_t policy;
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+    bool adapt=active.adaptive_priority>0 && adaptive_sensor && adaptive_sensor->set_quality;
+    fc_adaptive_link_init(&policy,(unsigned)active.quality,(unsigned)active.adaptive_max_quality,
+        (unsigned)active.fps,(unsigned)active.adaptive_priority,(uint64_t)esp_timer_get_time());
+    atomic_store(&adaptive_session_priority,(unsigned)active.adaptive_priority);
+    atomic_store(&adaptive_session_limit,policy.limit);
+    atomic_store(&adaptive_goal_mfps,policy.goal_mfps);
+    atomic_store(&adaptive_link_bps,0);atomic_store(&adaptive_write_bps,0);
+    atomic_store(&adaptive_budget,0);atomic_store(&adaptive_measured_mfps,0);
+    atomic_store(&adaptive_link_valid,false);atomic_store(&adaptive_at_limit,false);
+#else
     bool adapt=active.resolution==4 && active.quality<CONFIG_FC_ADAPTIVE_MAX_QUALITY &&
         adaptive_sensor && adaptive_sensor->set_quality;
-    fc_adaptive_t policy;
     fc_adaptive_init(&policy,(unsigned)active.quality,CONFIG_FC_ADAPTIVE_MAX_QUALITY,
         CONFIG_FC_ADAPTIVE_TARGET_KIB*1024u,CONFIG_FC_ADAPTIVE_UPPER_KIB*1024u,
         CONFIG_FC_ADAPTIVE_RECOVERY_KIB*1024u,
         (1000000u+(unsigned)active.fps-1)/(unsigned)active.fps,
         (uint64_t)esp_timer_get_time());
+#endif
     fc_adaptive_seed(&policy,atomic_load(&quality_now));
     uint64_t jpeg_total=0;
     int64_t startup_anchor=-1;
@@ -1538,8 +1600,21 @@ static esp_err_t mjpeg(httpd_req_t *r){
         fc_adaptive_diag_frame(&adaptive_diag,(unsigned)len);
 #endif
         if(adapt && atomic_load(&settings_generation)==active_generation){
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+            uint64_t now=(uint64_t)esp_timer_get_time(),window_start=policy.start_us;
+            uint64_t total=now-(uint64_t)start;
+            unsigned overhead=total>write_us?(unsigned)(total-write_us):0;
+            unsigned proposal=fc_adaptive_link_observe(&policy,now,(unsigned)len,write_us,overhead);
+            if(policy.start_us!=window_start){
+                atomic_store(&adaptive_link_valid,policy.link_valid);
+                atomic_store(&adaptive_link_bps,policy.link_bps);atomic_store(&adaptive_write_bps,policy.write_bps);
+                atomic_store(&adaptive_budget,policy.budget_bytes);atomic_store(&adaptive_measured_mfps,policy.measured_mfps);
+                atomic_store(&adaptive_at_limit,policy.limit_reached);
+            }
+#else
             unsigned proposal=fc_adaptive_observe(&policy,(uint64_t)esp_timer_get_time(),
                 (unsigned)len,write_us);
+#endif
             if(proposal!=policy.current){
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
                 uint64_t before_set=(uint64_t)esp_timer_get_time();

@@ -57,12 +57,20 @@ config FC_QUALITY
         buffer capacity or available network throughput. Zero is not
         lossless. Existing defaults are unchanged.
 config FC_ADAPTIVE_QUALITY
-    bool "Experimental adaptive UXGA JPEG compression"
+    bool "Experimental adaptive MJPEG compression"
     default n
     help
-        Adjust OV2640 quality during UXGA MJPEG only. Capture benchmarks,
+        Adjust OV2640 quality during MJPEG (legacy policy: UXGA only). Capture benchmarks,
         snapshots, configured settings and NVS remain unchanged. Requires
         hardware validation of live sensor register writes.
+config FC_ADAPTIVE_BANDWIDTH
+    bool "Experimental bandwidth-aware adaptive MJPEG"
+    depends on FC_ADAPTIVE_QUALITY
+    default y
+    help
+        Use windowed successful write timings and delivered JPEG goodput
+        to adapt all resolutions, with a stored FPS/quality priority and
+        maximum compression setting. Disable for legacy UXGA-only policy.
 config FC_ADAPTIVE_STARTUP
     bool "Experimental UXGA 15 FPS startup compression seed"
     depends on FC_ADAPTIVE_QUALITY

@@ -60,6 +60,7 @@ jobs:
           python tests/test_dma_patch.py
           python tests/test_jpeg_buffer.py
           python tests/test_quality_matrix.py
+          python tests/test_quality_samples.py
           python tests/test_lwip_recovery.py
           python tests/test_lwip_newreno.py
           python tests/test_controlled_loss.py
@@ -124,7 +125,7 @@ jobs:
               defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults'
               ;;
             startup)
-              defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults'
+              defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-adaptive-legacy.defaults'
               ;;
             ota-dvp14|ota-dvp14-roam)
               printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' 'CONFIG_FC_TIMING_DIAGNOSTICS=y' 'CONFIG_FC_UXGA_DVP_DIVIDER=14' > sdkconfig.ci.defaults
@@ -166,9 +167,11 @@ jobs:
               grep -qx 'CONFIG_LWIP_TCP_TMR_INTERVAL=50' sdkconfig
               if [ "$VARIANT" = startup ]; then
                 grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
+                grep -qx '# CONFIG_FC_ADAPTIVE_BANDWIDTH is not set' sdkconfig
                 grep -qx 'CONFIG_FC_STALL_DIAGNOSTICS=y' sdkconfig
               else
                 grep -qx '# CONFIG_FC_ADAPTIVE_STARTUP is not set' sdkconfig
+                grep -qx 'CONFIG_FC_ADAPTIVE_BANDWIDTH=y' sdkconfig
                 grep -qx '# CONFIG_FC_STALL_DIAGNOSTICS is not set' sdkconfig
               fi
               python tools/jpeg_buffer.py --percent 200
@@ -182,6 +185,7 @@ jobs:
               grep -qx 'CONFIG_FC_UXGA_DVP_DIVIDER=14' sdkconfig
               grep -qx 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' sdkconfig
               grep -qx 'CONFIG_FC_WIFI_MESH_DIAGNOSTICS=y' sdkconfig
+              grep -qx 'CONFIG_FC_ADAPTIVE_BANDWIDTH=y' sdkconfig
               if [ "$VARIANT" = ota-dvp14-roam ]; then
                 grep -qx 'CONFIG_FC_WIFI_IDLE_ROAM=y' sdkconfig
               else
