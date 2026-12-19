@@ -51,6 +51,7 @@
 #include "mdns.h"
 #endif
 #include "fastcam.h"
+#include "ota.h"
 #if defined(CONFIG_FC_TIMING_DIAGNOSTICS) || CONFIG_FC_UXGA_DVP_DIVIDER > 0
 #include "ov2640_timing.h"
 #endif
@@ -1702,7 +1703,17 @@ static esp_err_t camera_open(unsigned initial_quality){
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
     return ESP_OK;
 }
-void app_main(void){ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(allocation_failed));esp_err_t n=nvs_flash_init();if(n==ESP_ERR_NVS_NO_FREE_PAGES||n==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());n=nvs_flash_init();}ESP_ERROR_CHECK(n);
+void app_main(void){
+#ifdef CONFIG_FC_OTA
+    fc_ota_boot();
+#endif
+    ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(allocation_failed));
+    esp_err_t n=nvs_flash_init();
+#ifndef CONFIG_FC_OTA
+    if(n==ESP_ERR_NVS_NO_FREE_PAGES||n==ESP_ERR_NVS_NEW_VERSION_FOUND){ESP_ERROR_CHECK(nvs_flash_erase());n=nvs_flash_init();}
+#endif
+    // OTA builds never erase persisted settings on an NVS initialization error.
+    ESP_ERROR_CHECK(n);
     settings_init();camera_idle();led_init();
     ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());esp_netif_create_default_wifi_sta();wifi_init_config_t w=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&w));ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
     wifi_config_t cfg={0};if(!strlen(CONFIG_FC_SSID)||strlen(CONFIG_FC_SSID)>sizeof cfg.sta.ssid||strlen(CONFIG_FC_PASSWORD)>sizeof cfg.sta.password){ESP_LOGE(TAG,"Set Wi-Fi credentials via menuconfig");return;}
@@ -1725,9 +1736,19 @@ void app_main(void){ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(all
     // Initialise before either HTTP task can read the timer handle.
     pace_init();
 #endif
-    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
+    httpd_handle_t a=NULL;httpd_config_t h=HTTPD_DEFAULT_CONFIG();h.max_open_sockets=3;h.max_uri_handlers=10;
+#ifdef CONFIG_FC_OTA
+    h.max_uri_handlers=13;
+#endif
+    h.stack_size=6144;h.send_wait_timeout=3;h.recv_wait_timeout=3;ESP_ERROR_CHECK(httpd_start(&a,&h));httpd_uri_t u={.uri="/",.method=HTTP_GET,.handler=home};ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/metrics";u.handler=status;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/led";u.handler=led_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=led_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/snapshot";u.method=HTTP_GET;u.handler=snapshot;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/benchmark";u.handler=capture_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/settings";u.handler=settings_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.method=HTTP_POST;u.handler=settings_post;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/auth";u.method=HTTP_GET;u.handler=auth_get;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));u.uri="/api/network";u.handler=network_info;ESP_ERROR_CHECK(httpd_register_uri_handler(a,&u));
+#ifdef CONFIG_FC_OTA
+    ESP_ERROR_CHECK(fc_ota_register(a,&busy));
+#endif
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=CONFIG_FC_VIDEO_STACK_BYTES;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
     ESP_ERROR_CHECK(httpd_start(&video,&v));httpd_uri_t stream={.uri="/stream",.method=HTTP_GET,.handler=mjpeg};ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/network-benchmark";stream.handler=network_benchmark;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));stream.uri="/api/capture-benchmark";stream.handler=capture_extended;ESP_ERROR_CHECK(httpd_register_uri_handler(video,&stream));
     discovery_start();configASSERT(xTaskCreate(telemetry_task,"telemetry",CONFIG_FC_TELEMETRY_STACK_BYTES,NULL,2,NULL)==pdPASS);
+#ifdef CONFIG_FC_OTA
+    fc_ota_ready();
+#endif
 }

@@ -40,6 +40,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/test_stall_diagnostics.c -o /tmp/fastcam-stall-test
           /tmp/fastcam-stall-test
           python -m py_compile tools/capture_only.py
+          cc -std=c11 -Wall -Wextra -Werror tests/test_ota_protocol.c -o /tmp/fastcam-ota-test
+          /tmp/fastcam-ota-test
+          python tests/test_ota_update.py
           python tests/test_capture_only.py
           python tests/test_quality_report.py
           python tests/test_latency_report.py
@@ -63,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [stock, legacy-direct, preferred, startup]
+        variant: [stock, legacy-direct, preferred, startup, ota-dvp14]
     env:
       CCACHE_DIR: /tmp/fastcam-ccache
       CCACHE_MAXSIZE: 300M
@@ -116,6 +119,10 @@ jobs:
             startup)
               defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults'
               ;;
+            ota-dvp14)
+              printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' 'CONFIG_FC_TIMING_DIAGNOSTICS=y' 'CONFIG_FC_UXGA_DVP_DIVIDER=14' > sdkconfig.ci.defaults
+              defaults='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/ota.defaults;sdkconfig.ci.defaults'
+              ;;
             *) echo "Unknown build variant: $VARIANT" >&2; exit 1 ;;
           esac
           python tools/lwip_recovery.py check-stock
@@ -158,6 +165,18 @@ jobs:
               python tools/camera_diagnostics.py --no-contention
               python tools/dma_ring.py --ring-kib 56 --block-kib 8
               ;;
+            ota-dvp14)
+              grep -qx 'CONFIG_FC_OTA=y' sdkconfig
+              grep -qx 'CONFIG_PARTITION_TABLE_CUSTOM=y' sdkconfig
+              grep -qx 'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y' sdkconfig
+              grep -qx 'CONFIG_FC_UXGA_DVP_DIVIDER=14' sdkconfig
+              grep -qx 'CONFIG_FC_LED_TOKEN="fastcam-ci-ota-only"' sdkconfig
+              python tools/jpeg_buffer.py --percent 200
+              python tools/dma_ring.py --ring-kib 56 --block-kib 8
+              python tools/camera_diagnostics.py --integrity-detail
+              python tools/lwip_newreno.py newreno
+              python tools/camera_lifecycle.py lifecycle
+              ;;
           esac
           idf.py build
           case "$VARIANT" in
@@ -168,11 +187,24 @@ jobs:
               python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
               ;;
           esac
-          if [ "$VARIANT" != stock ]; then
+          if [ "$VARIANT" = ota-dvp14 ]; then
+            python tools/camera_lifecycle.py check-lifecycle
+            python tools/lwip_newreno.py check-newreno
+            python tools/camera_lifecycle.py stock
             python tools/jpeg_buffer.py --percent 200 --check
-            python tools/camera_diagnostics.py --no-contention --check
+            python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
+            python tools/camera_diagnostics.py --integrity-detail --check
+            python -c 'import sys; from pathlib import Path; sys.path.insert(0,"tools"); from ota_update import parse_image; print(parse_image(Path("build/esp32_fastcam.bin").read_bytes()))'
+            python "$IDF_PATH/components/partition_table/gen_esp32part.py" build/partition_table/partition-table.bin > build/ota-partitions.csv
+            python tests/test_ota_layout.py build/ota-partitions.csv
+            xtensa-esp32-elf-nm build/esp32_fastcam.elf | grep ' fc_ota_register$' > build/ota-symbols.txt
+          else
+            if [ "$VARIANT" != stock ]; then
+              python tools/jpeg_buffer.py --percent 200 --check
+              python tools/camera_diagnostics.py --no-contention --check
+            fi
+            python tools/lwip_recovery.py check-stock
           fi
-          python tools/lwip_recovery.py check-stock
       - name: Compiler cache statistics
         if: always() && steps.ccache.outputs.available == 'true'
         shell: bash
