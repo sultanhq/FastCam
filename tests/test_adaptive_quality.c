@@ -49,7 +49,7 @@ static unsigned link_window(fc_adaptive_t *s,unsigned fps,unsigned bytes,unsigne
     uint64_t start=s->start_us;
     unsigned proposal=s->current;
     for(unsigned i=1;i<=fps;i++)
-        proposal=fc_adaptive_link_observe(s,start+(uint64_t)i*1000000ULL/fps,bytes,write_us,overhead_us);
+        proposal=fc_adaptive_link_observe(s,start+(uint64_t)i*1000000ULL/fps,bytes,write_us,overhead_us,false);
     return proposal;
 }
 static void test_link_policy(void){
@@ -60,12 +60,12 @@ static void test_link_policy(void){
     assert(link_window(&s,5,80*1024,180000,10000)==10);
     assert(s.link_valid&&s.measured_mfps==5000&&s.link_bps==3276800);
     assert(s.budget_bytes<35*1024&&s.goal_mfps==15000);
-    assert(link_window(&s,5,80*1024,180000,10000)==12);
+    assert(link_window(&s,5,80*1024,180000,10000)==14);
     assert(s.current==10&&s.reason==FC_ADAPT_SIZE_LATENCY);
     // Act - actual change is committed only on success, plus settling.
-    fc_adaptive_applied(&s,12,s.start_us);
-    assert(s.current==12&&s.pressure_windows==0);
-    assert(fc_adaptive_link_observe(&s,s.start_us-1,80*1024,180000,10000)==12);
+    fc_adaptive_applied(&s,14,s.start_us);
+    assert(s.current==14&&s.pressure_windows==0);
+    assert(fc_adaptive_link_observe(&s,s.start_us-1,80*1024,180000,10000,false)==14);
     assert(s.count==0);
     // Arrange - same delivered FPS but quality-biased priority tolerates it.
     fc_adaptive_link_init(&s,10,25,15,25,0);
@@ -74,7 +74,7 @@ static void test_link_policy(void){
     // Arrange / Assert - FPS-priority at same link reduces compression step.
     fc_adaptive_link_init(&s,10,25,15,100,0);
     assert(link_window(&s,10,50*1024,75000,10000)==10);
-    assert(link_window(&s,10,50*1024,75000,10000)==12);
+    assert(link_window(&s,10,50*1024,75000,10000)==14);
     // Arrange - pacing and camera starvation must not be classified as congestion.
     fc_adaptive_link_init(&s,10,25,30,100,0);
     for(unsigned i=0;i<4;i++)assert(link_window(&s,30,35*1024,5000,5000)==10);
@@ -102,7 +102,90 @@ static void test_link_policy(void){
     assert(link_window(&s,5,80*1024,180000,10000)==40&&s.limit_reached);
 }
 
+static unsigned fault_window(fc_adaptive_t *s,bool fault){
+    uint64_t start=s->start_us;
+    unsigned proposal=s->current;
+    for(unsigned i=1;i<=15;i++)
+        proposal=fc_adaptive_link_observe(s,start+(uint64_t)i*1000000ULL/15,
+            50*1024,10000,10000,fault && i==2);
+    return proposal;
+}
+static void test_integrity_feedback(void){
+    // Arrange - healthy network and target FPS, but one observed camera fault.
+    fc_adaptive_t s;
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    // Act
+    unsigned proposal=fault_window(&s,true);
+    // Assert - integrity independently triggers faster compression, not committed yet.
+    assert(proposal==13 && s.current==10 && s.reason==FC_ADAPT_INTEGRITY);
+    fc_adaptive_applied(&s,proposal,s.start_us);
+    // Arrange - nine healthy windows then another fault; recovery is reset.
+    for(unsigned i=0;i<9;i++)assert(fault_window(&s,false)==13);
+    assert(fault_window(&s,true)==16 && s.good_windows==0);
+    fc_adaptive_applied(&s,16,s.start_us);
+    // Act / Assert - ten clean windows recover only one step.
+    for(unsigned i=0;i<9;i++)assert(fault_window(&s,false)==16);
+    assert(fault_window(&s,false)==15 && s.reason==FC_ADAPT_RECOVERY);
+    // Arrange / Act / Assert - ceiling and fixed quality are never overridden.
+    fc_adaptive_link_init(&s,24,25,15,100,0);
+    assert(fault_window(&s,true)==25);
+    fc_adaptive_applied(&s,25,s.start_us);
+    assert(fault_window(&s,true)==25 && s.limit_reached);
+    fc_adaptive_link_init(&s,10,25,15,0,0);
+    assert(fault_window(&s,true)==10 && s.count==0);
+    fc_adaptive_link_init(&s,30,25,15,50,0);
+    assert(fault_window(&s,true)==30 && s.limit_reached);
+    // Arrange - no evidence of write rate, but driver fault remains actionable.
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    // Act / Assert
+    assert(fc_adaptive_link_observe(&s,1000000,50000,0,0,true)==13 && !s.link_valid);
+}
+static unsigned peak_window(fc_adaptive_t *s){
+    uint64_t start=s->start_us;
+    unsigned proposal=s->current;
+    for(unsigned i=1;i<=13;i++){
+        unsigned bytes=i==1?120000:22500;
+        proposal=fc_adaptive_link_observe(s,start+(uint64_t)i*1000000ULL/13,
+            bytes,55000,0,false);
+    }
+    return proposal;
+}
+static void test_peak_pressure(void){
+    // Arrange - sustained below-goal FPS, pressured writes, one large frame
+    // per window; same mean as the ordinary-pressure control below.
+    fc_adaptive_t s;
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    // Act / Assert - isolated peak window is tolerated; repeating it adapts.
+    assert(peak_window(&s)==10);
+    assert(s.window_peak_bytes==120000 && s.peak_bytes==0);
+    assert(peak_window(&s)==14 && s.reason==FC_ADAPT_SIZE_LATENCY);
+    // Arrange / Act / Assert - same mean and rate, without the oversized
+    // peak, should take the ordinary two-point step instead.
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    assert(link_window(&s,13,30000,55000,0)==10);
+    assert(link_window(&s,13,30000,55000,0)==12);
+    // Arrange - recovery cannot rely on a small mean when the peak is too big.
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    fc_adaptive_seed(&s,18);
+    for(unsigned w=0;w<12;w++){
+        uint64_t start=s.start_us;
+        unsigned proposal=0;
+        for(unsigned i=1;i<=15;i++)
+            proposal=fc_adaptive_link_observe(&s,start+(uint64_t)i*1000000ULL/15,
+                i==1?240000:30000,15000,1000,false);
+        // Assert - no one-point recovery on a recurring oversized peak.
+        assert(proposal==18 && s.good_windows==0);
+    }
+    // Arrange / Act / Assert - no false camera error from geometry changes.
+    uint32_t before[9]={UINT32_MAX,2,3,4,5,6,7,8,9},after[9]={UINT32_MAX,2,3,4,5,6,8,9,10};
+    assert(!fc_adaptive_driver_fault(before,after));
+    after[0]=0;
+    assert(fc_adaptive_driver_fault(before,after));
+}
+
 int main(void){
+    test_integrity_feedback();
+    test_peak_pressure();
     test_link_policy();
     test_startup_scope_and_bounds();
     test_seed_preserves_recovery_target();

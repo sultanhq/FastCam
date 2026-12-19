@@ -489,7 +489,8 @@ static atomic_uint adaptive_jpeg_samples=0, adaptive_jpeg_mean=0, adaptive_jpeg_
 #ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
 static atomic_uint adaptive_link_bps=0,adaptive_write_bps=0,adaptive_budget=0;
 static atomic_uint adaptive_goal_mfps=0,adaptive_measured_mfps=0,adaptive_session_priority=0,adaptive_session_limit=0;
-static atomic_bool adaptive_link_valid=false,adaptive_at_limit=false;
+static atomic_bool adaptive_link_valid=false,adaptive_at_limit=false,adaptive_camera_feedback=false;
+static atomic_uint adaptive_window_peak=0,adaptive_camera_fault_windows=0,adaptive_camera_changes=0;
 #endif
 // Same measurements in seed-off and seed-on builds for a matched A/B.
 static atomic_uint startup_requested=0,startup_initial=0,startup_samples=0;
@@ -756,6 +757,10 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&adaptive_write_bps),atomic_load(&adaptive_budget),
         atomic_load(&adaptive_goal_mfps),atomic_load(&adaptive_measured_mfps),
         (unsigned)atomic_load(&adaptive_at_limit));
+    METRIC_CHUNK("fastcam_adaptive_camera_feedback %u\nfastcam_adaptive_camera_fault_windows %u\n"
+        "fastcam_adaptive_camera_changes %u\nfastcam_adaptive_window_peak_bytes %u\n",
+        (unsigned)atomic_load(&adaptive_camera_feedback),atomic_load(&adaptive_camera_fault_windows),
+        atomic_load(&adaptive_camera_changes),atomic_load(&adaptive_window_peak));
 #else
     METRIC_CHUNK("fastcam_adaptive_bandwidth_config 0\n");
 #endif
@@ -1400,6 +1405,15 @@ static esp_err_t mjpeg(httpd_req_t *r){
     atomic_store(&adaptive_link_bps,0);atomic_store(&adaptive_write_bps,0);
     atomic_store(&adaptive_budget,0);atomic_store(&adaptive_measured_mfps,0);
     atomic_store(&adaptive_link_valid,false);atomic_store(&adaptive_at_limit,false);
+    // The weak driver hook is absent in stock builds. Sample at window
+    // boundaries only, rather than acquiring the driver lock on every frame.
+    bool camera_feedback=adapt && fastcam_driver_stats!=NULL;
+    uint32_t integrity_before[9]={0};
+    if(camera_feedback)fastcam_driver_stats(integrity_before);
+    atomic_store(&adaptive_camera_feedback,camera_feedback);
+    atomic_store(&adaptive_window_peak,0);
+    atomic_store(&adaptive_camera_fault_windows,0);
+    atomic_store(&adaptive_camera_changes,0);
 #else
     bool adapt=active.resolution==4 && active.quality<CONFIG_FC_ADAPTIVE_MAX_QUALITY &&
         adaptive_sensor && adaptive_sensor->set_quality;
@@ -1604,12 +1618,21 @@ static esp_err_t mjpeg(httpd_req_t *r){
             uint64_t now=(uint64_t)esp_timer_get_time(),window_start=policy.start_us;
             uint64_t total=now-(uint64_t)start;
             unsigned overhead=total>write_us?(unsigned)(total-write_us):0;
-            unsigned proposal=fc_adaptive_link_observe(&policy,now,(unsigned)len,write_us,overhead);
+            bool camera_fault=false;
+            if(camera_feedback && now>=window_start && now-window_start>=1000000ULL){
+                uint32_t integrity_after[9];
+                fastcam_driver_stats(integrity_after);
+                camera_fault=fc_adaptive_driver_fault(integrity_before,integrity_after);
+                memcpy(integrity_before,integrity_after,sizeof integrity_before);
+                if(camera_fault)atomic_fetch_add(&adaptive_camera_fault_windows,1);
+            }
+            unsigned proposal=fc_adaptive_link_observe(&policy,now,(unsigned)len,write_us,overhead,camera_fault);
             if(policy.start_us!=window_start){
                 atomic_store(&adaptive_link_valid,policy.link_valid);
                 atomic_store(&adaptive_link_bps,policy.link_bps);atomic_store(&adaptive_write_bps,policy.write_bps);
                 atomic_store(&adaptive_budget,policy.budget_bytes);atomic_store(&adaptive_measured_mfps,policy.measured_mfps);
                 atomic_store(&adaptive_at_limit,policy.limit_reached);
+                atomic_store(&adaptive_window_peak,policy.window_peak_bytes);
             }
 #else
             unsigned proposal=fc_adaptive_observe(&policy,(uint64_t)esp_timer_get_time(),
@@ -1633,6 +1656,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
                 fc_adaptive_diag_occupancy(&adaptive_diag,policy.current,applied_at);
                 fc_adaptive_diag_changed(&adaptive_diag,policy.reason);
                 if(fastcam_driver_stats)fc_adaptive_diag_begin(&adaptive_diag,driver_before,before_set);
+#endif
+#ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
+                if(policy.reason==FC_ADAPT_INTEGRITY)atomic_fetch_add(&adaptive_camera_changes,1);
 #endif
                 fc_adaptive_applied(&policy,proposal,applied_at);
                 atomic_store(&quality_now,proposal);

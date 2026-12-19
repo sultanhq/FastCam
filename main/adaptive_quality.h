@@ -5,7 +5,8 @@
 // One owner (video task). No allocation, clocks or driver calls in policy.
 // Quality is a compression setting: larger values mean lower fidelity.
 typedef enum {
-    FC_ADAPT_NONE=0, FC_ADAPT_SIZE, FC_ADAPT_SIZE_LATENCY, FC_ADAPT_RECOVERY
+    FC_ADAPT_NONE=0, FC_ADAPT_SIZE, FC_ADAPT_SIZE_LATENCY, FC_ADAPT_RECOVERY,
+    FC_ADAPT_INTEGRITY
 } fc_adaptive_reason_t;
 typedef struct {
     fc_adaptive_reason_t reason;
@@ -13,8 +14,8 @@ typedef struct {
     unsigned count, late, good_windows;
     // Link-aware mode state. Never used by the legacy fixed-size controller.
     unsigned goal_mfps, priority, pressure_windows, link_bps, write_bps,
-        budget_bytes, measured_mfps;
-    bool link_valid, limit_reached;
+        budget_bytes, measured_mfps, peak_bytes, window_peak_bytes;
+    bool link_valid, limit_reached, window_integrity_fault;
     uint64_t write_total_us, overhead_total_us;
     uint64_t bytes, start_us;
 } fc_adaptive_t;
@@ -83,6 +84,7 @@ static inline void fc_adaptive_applied(fc_adaptive_t *s, unsigned quality,
     s->current=quality;
     s->good_windows=0;s->bytes=0;s->count=0;s->late=0;
     s->pressure_windows=0;s->write_total_us=0;s->overhead_total_us=0;
+    s->peak_bytes=0;s->window_integrity_fault=false;
     s->start_us=now+1000000;
 }
 
@@ -104,18 +106,39 @@ static inline void fc_adaptive_link_init(fc_adaptive_t *s,unsigned preferred,
         (1000000u+fps-1u)/fps,now);
     s->priority=priority;s->goal_mfps=fc_adaptive_goal(fps,priority);
 }
+// Six boot-lifetime driver fault counters, not buffer geometry. Any change
+// (including wrap) means the window cannot be considered integrity-clean.
+static inline bool fc_adaptive_driver_fault(const uint32_t *before,const uint32_t *after) {
+    for(unsigned i=0;i<6;i++)if(before[i]!=after[i])return true;
+    return false;
+}
 static inline unsigned fc_adaptive_link_observe(fc_adaptive_t *s,uint64_t now,
-        unsigned bytes,unsigned write_us,unsigned overhead_us) {
+        unsigned bytes,unsigned write_us,unsigned overhead_us,bool integrity_fault) {
     s->reason=FC_ADAPT_NONE;
     if(!s->goal_mfps || now<s->start_us)return s->current;
     s->bytes+=bytes;s->count++;
+    if(bytes>s->peak_bytes)s->peak_bytes=bytes;
+    s->window_integrity_fault|=integrity_fault;
     s->write_total_us+=write_us;s->overhead_total_us+=overhead_us;
     uint64_t elapsed=now-s->start_us;
     if(elapsed<1000000ULL)return s->current;
     uint64_t sent=s->bytes,writes=s->write_total_us,overheads=s->overhead_total_us;
     unsigned count=s->count;
+    unsigned peak=s->peak_bytes;
+    bool camera_fault=s->window_integrity_fault;
+    s->window_peak_bytes=peak;
+    s->peak_bytes=0;s->window_integrity_fault=false;
     s->bytes=0;s->write_total_us=0;s->overhead_total_us=0;s->count=0;s->start_us=now;
-    if(!writes || !sent){s->link_valid=false;s->good_windows=0;s->pressure_windows=0;s->limit_reached=false;return s->current;}
+    if(!writes || !sent){
+        s->link_valid=false;s->good_windows=0;s->pressure_windows=0;
+        s->limit_reached=camera_fault && s->current>=s->limit;
+        if(camera_fault && s->current<s->limit){
+            unsigned next=s->current+(s->priority>=75?3u:2u);
+            s->reason=FC_ADAPT_INTEGRITY;
+            return next>s->limit?s->limit:next;
+        }
+        return s->current;
+    }
     s->link_bps=fc_link_rate(sent,elapsed);
     s->write_bps=fc_link_rate(sent,writes);
     s->measured_mfps=(unsigned)((uint64_t)count*1000000000ULL/elapsed);
@@ -139,14 +162,28 @@ static inline unsigned fc_adaptive_link_observe(fc_adaptive_t *s,uint64_t now,
     if(budget<1024)budget=1024;
     if(budget>512u*1024u)budget=512u*1024u;
     s->budget_bytes=(unsigned)budget;
-    s->limit_reached=pressure && s->current>=s->limit;
-    if(pressure && mean>s->budget_bytes){
+    // Camera errors are independent of Wi-Fi congestion. Respond on the
+    // next settled observation window even on a strong link. Never bypass
+    // the explicit compression ceiling or modify priority-zero streams.
+    bool oversized=mean>s->budget_bytes || (uint64_t)peak*2u>(uint64_t)budget*3u;
+    bool size_pressure=pressure && oversized;
+    s->limit_reached=(camera_fault || size_pressure) && s->current>=s->limit;
+    if(camera_fault){
+        s->good_windows=0;s->pressure_windows=0;
+        if(s->current>=s->limit)return s->current;
+        unsigned next=s->current+(s->priority>=75?3u:2u);
+        s->reason=FC_ADAPT_INTEGRITY;
+        return next>s->limit?s->limit:next;
+    }
+    if(size_pressure){
         s->good_windows=0;
-        // Ignore one transient window. Severe slow links (even one frame
-        // per window) can still adapt on successive completed writes.
+        // Require two consecutive pressured windows. Sustained severe mean
+        // or peak excess gets a larger bounded step in FPS-priority mode.
         if(s->pressure_windows<2)s->pressure_windows++;
         if(s->pressure_windows<2 || s->current>=s->limit)return s->current;
-        unsigned next=s->current+(s->priority>=50?2u:1u);
+        bool severe=(uint64_t)mean*2u>budget*3u || peak>budget*2u;
+        unsigned step=s->priority>=75 && severe?4u:s->priority>=50?2u:1u;
+        unsigned next=s->current+step;
         if(next>s->limit)next=s->limit;
         s->reason=FC_ADAPT_SIZE_LATENCY;
         return next;
@@ -154,7 +191,8 @@ static inline unsigned fc_adaptive_link_observe(fc_adaptive_t *s,uint64_t now,
     s->pressure_windows=0;
     // Avoid mistaking camera starvation for spare link capacity.
     bool recovery=!below_goal && count>=4 && elapsed<=2000000ULL &&
-        writes*100u<=elapsed*65u && (uint64_t)mean*125u<=budget*100u;
+        writes*100u<=elapsed*65u && (uint64_t)mean*125u<=budget*100u &&
+        peak<=budget;
     if(!recovery || s->current==s->preferred){
         s->good_windows=0;
         return s->current;
