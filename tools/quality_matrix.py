@@ -239,7 +239,7 @@ def run_case(host, token, case, args, folder):
 
 
 def summary(rows):
-    lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent kB  Status"]
+    lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent kB  Final Q  Q chg  Mbps  Status"]
     for row in rows:
         stream = row.get("stream", {})
         cap = row.get("median_capture_fps")
@@ -262,9 +262,15 @@ def summary(rows):
         for flag in wifi_flags(row) + memory_flags(row):
             status += "/" + flag
         diag = " ".join(f"{counters.get(k, '-'):>5}" for k in DIAG_KEYS)
+        # Session-local adaptive metrics are reset at stream start. Never
+        # report stale Q from a capture or stream that did not send frames.
+        after = stream.get("metrics_after", {}) if counters.get("fastcam_frames_total", 0) > 0 else {}
+        final_q = after.get("fastcam_jpeg_quality_setting", "-")
+        changes = after.get("fastcam_adaptive_quality_changes", "-")
+        payload_mbps = stream.get("approx_payload_mbps", "-")
         lines.append(f"{row['label']:<26} {cap if cap is not None else '-':>7} "
                      f"{stream.get('wall_fps', '-'):>8} {stream.get('warning_lines', '-'):>5} {diag} "
-                     f"{round(size/1000,1) if size is not None else '-':>9}  {status}")
+                     f"{round(size/1000,1) if size is not None else '-':>9} {final_q:>8} {changes:>6} {payload_mbps:>5}  {status}")
     return "\n".join(lines)
 
 
@@ -316,11 +322,17 @@ def main():
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
     p.add_argument("--repeat", type=int, default=1, help="repeat entire preset in separate round folders")
+    p.add_argument("--adaptive-priority", type=int, help="temporary v0.8.21.15+ FPS priority, 0–100")
+    p.add_argument("--adaptive-max-quality", type=int, help="temporary v0.8.21.15+ maximum compression Q, 1–63")
     p.add_argument("--stop-on-low-heap", action="store_true", help="stop after a saved case with a low heap or stack warning")
     p.add_argument("--output", type=Path, default=Path("benchmark-results"))
     a = p.parse_args()
     if not 10 <= a.seconds <= 600 or not 1 <= a.captures <= 5:
         p.error("seconds 10–600; captures 1–5")
+    if a.adaptive_priority is not None and not 0 <= a.adaptive_priority <= 100:
+        p.error("adaptive priority must be 0–100")
+    if a.adaptive_max_quality is not None and not 1 <= a.adaptive_max_quality <= 63:
+        p.error("adaptive maximum quality must be 1–63")
     if not 1 <= a.repeat <= 10:
         p.error("repeat 1–10")
     if not a.label or not all(c.isascii() and (c.isalnum() or c in "-_") for c in a.label):
@@ -333,11 +345,21 @@ def main():
     idle(a.host)
     initial = request(a.host, "/api/settings")
     original = {k: initial[k] for k in FIELDS}
+    overrides = {k: value for k, value in (("adaptive_priority", a.adaptive_priority),
+                 ("adaptive_max_quality", a.adaptive_max_quality)) if value is not None}
+    if overrides:
+        if not initial.get("adaptive_bandwidth_config") or any(k not in initial for k in overrides):
+            p.error("camera does not support bandwidth-aware adaptive settings")
+        original.update({k: initial[k] for k in overrides})
     folder = a.output / (a.label + "-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     folder.mkdir(parents=True)
     (folder / "initial.json").write_text(json.dumps({"settings": initial, "network": request(a.host, "/api/network")}, indent=2))
     rounds = []
     try:
+        if overrides:
+            actual = request(a.host, "/api/settings", token, overrides)
+            if any(actual.get(k) != value for k, value in overrides.items()):
+                raise RuntimeError("Adaptive settings did not match request")
         for i in range(a.repeat):
             rows = []
             rounds.append(rows)

@@ -44,7 +44,66 @@ static void test_seed_preserves_recovery_target(void){
     fc_adaptive_seed(&s,63);assert(s.current==25);
 }
 
+
+static unsigned link_window(fc_adaptive_t *s,unsigned fps,unsigned bytes,unsigned write_us,unsigned overhead_us){
+    uint64_t start=s->start_us;
+    unsigned proposal=s->current;
+    for(unsigned i=1;i<=fps;i++)
+        proposal=fc_adaptive_link_observe(s,start+(uint64_t)i*1000000ULL/fps,bytes,write_us,overhead_us);
+    return proposal;
+}
+static void test_link_policy(void){
+    // Arrange - observed daylight link: five 80 KiB frames/s on a 15 FPS target.
+    fc_adaptive_t s;
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    // Act / Assert - first pressure window is not enough; target is below mean.
+    assert(link_window(&s,5,80*1024,180000,10000)==10);
+    assert(s.link_valid&&s.measured_mfps==5000&&s.link_bps==3276800);
+    assert(s.budget_bytes<35*1024&&s.goal_mfps==15000);
+    assert(link_window(&s,5,80*1024,180000,10000)==12);
+    assert(s.current==10&&s.reason==FC_ADAPT_SIZE_LATENCY);
+    // Act - actual change is committed only on success, plus settling.
+    fc_adaptive_applied(&s,12,s.start_us);
+    assert(s.current==12&&s.pressure_windows==0);
+    assert(fc_adaptive_link_observe(&s,s.start_us-1,80*1024,180000,10000)==12);
+    assert(s.count==0);
+    // Arrange - same delivered FPS but quality-biased priority tolerates it.
+    fc_adaptive_link_init(&s,10,25,15,25,0);
+    assert(s.goal_mfps==9375);
+    for(unsigned i=0;i<3;i++)assert(link_window(&s,10,50*1024,75000,10000)==10);
+    // Arrange / Assert - FPS-priority at same link reduces compression step.
+    fc_adaptive_link_init(&s,10,25,15,100,0);
+    assert(link_window(&s,10,50*1024,75000,10000)==10);
+    assert(link_window(&s,10,50*1024,75000,10000)==12);
+    // Arrange - pacing and camera starvation must not be classified as congestion.
+    fc_adaptive_link_init(&s,10,25,30,100,0);
+    for(unsigned i=0;i<4;i++)assert(link_window(&s,30,35*1024,5000,5000)==10);
+    for(unsigned i=0;i<4;i++)assert(link_window(&s,5,35*1024,5000,180000)==10);
+    // Arrange - Q24 limit at Q25; no indefinite quality degradation.
+    fc_adaptive_link_init(&s,24,25,15,100,0);
+    assert(link_window(&s,5,80*1024,180000,10000)==24);
+    assert(link_window(&s,5,80*1024,180000,10000)==25);
+    fc_adaptive_applied(&s,25,s.start_us);
+    for(unsigned i=0;i<4;i++)assert(link_window(&s,5,80*1024,180000,10000)==25);
+    assert(s.limit_reached);
+    // Act / Assert - stable healthy windows recover gradually, no overshoot.
+    for(unsigned i=0;i<9;i++)assert(link_window(&s,15,35*1024,10000,10000)==25);
+    assert(link_window(&s,15,35*1024,10000,10000)==24);
+    assert(s.reason==FC_ADAPT_RECOVERY);
+    fc_adaptive_applied(&s,24,s.start_us);
+    for(unsigned i=0;i<12;i++)assert(link_window(&s,15,35*1024,10000,10000)==24);
+    // Arrange / Assert - fixed quality and manually requested worse Q respected.
+    fc_adaptive_link_init(&s,10,35,15,0,0);
+    assert(s.goal_mfps==0&&s.limit==10);
+    assert(link_window(&s,5,80*1024,180000,10000)==10);
+    fc_adaptive_link_init(&s,40,25,15,100,0);
+    assert(s.limit==40);
+    assert(link_window(&s,5,80*1024,180000,10000)==40);
+    assert(link_window(&s,5,80*1024,180000,10000)==40&&s.limit_reached);
+}
+
 int main(void){
+    test_link_policy();
     test_startup_scope_and_bounds();
     test_seed_preserves_recovery_target();
     // Arrange - preferred Q10, bounds and 15 FPS budget.

@@ -11,6 +11,11 @@ typedef struct {
     fc_adaptive_reason_t reason;
     unsigned preferred, limit, current, target, upper, recovery, frame_us;
     unsigned count, late, good_windows;
+    // Link-aware mode state. Never used by the legacy fixed-size controller.
+    unsigned goal_mfps, priority, pressure_windows, link_bps, write_bps,
+        budget_bytes, measured_mfps;
+    bool link_valid, limit_reached;
+    uint64_t write_total_us, overhead_total_us;
     uint64_t bytes, start_us;
 } fc_adaptive_t;
 
@@ -77,5 +82,83 @@ static inline void fc_adaptive_applied(fc_adaptive_t *s, unsigned quality,
         uint64_t now) {
     s->current=quality;
     s->good_windows=0;s->bytes=0;s->count=0;s->late=0;
+    s->pressure_windows=0;s->write_total_us=0;s->overhead_total_us=0;
     s->start_us=now+1000000;
+}
+
+// Successful application payload accepted by the HTTP/TCP write path, not
+// PHY bitrate or remote decode/ACK throughput. A paced stream with spare send
+// capacity must not interpret its own FPS cap as a network limitation.
+static inline unsigned fc_link_rate(uint64_t bytes,uint64_t us) {
+    if(!us)return 0;
+    uint64_t rate=bytes*8000000ULL/us;
+    return rate>100000000ULL?100000000u:(unsigned)rate;
+}
+static inline unsigned fc_adaptive_goal(unsigned fps,unsigned priority) {
+    // 0 is explicitly fixed quality. Nonzero settings target 50–100% of cap.
+    return priority?fps*(500u+5u*priority):0;
+}
+static inline void fc_adaptive_link_init(fc_adaptive_t *s,unsigned preferred,
+        unsigned limit,unsigned fps,unsigned priority,uint64_t now) {
+    fc_adaptive_init(s,preferred,priority?limit:preferred,0,0,0,
+        (1000000u+fps-1u)/fps,now);
+    s->priority=priority;s->goal_mfps=fc_adaptive_goal(fps,priority);
+}
+static inline unsigned fc_adaptive_link_observe(fc_adaptive_t *s,uint64_t now,
+        unsigned bytes,unsigned write_us,unsigned overhead_us) {
+    s->reason=FC_ADAPT_NONE;
+    if(!s->goal_mfps || now<s->start_us)return s->current;
+    s->bytes+=bytes;s->count++;
+    s->write_total_us+=write_us;s->overhead_total_us+=overhead_us;
+    uint64_t elapsed=now-s->start_us;
+    if(elapsed<1000000ULL)return s->current;
+    uint64_t sent=s->bytes,writes=s->write_total_us,overheads=s->overhead_total_us;
+    unsigned count=s->count;
+    s->bytes=0;s->write_total_us=0;s->overhead_total_us=0;s->count=0;s->start_us=now;
+    if(!writes || !sent){s->link_valid=false;s->good_windows=0;s->pressure_windows=0;s->limit_reached=false;return s->current;}
+    s->link_bps=fc_link_rate(sent,elapsed);
+    s->write_bps=fc_link_rate(sent,writes);
+    s->measured_mfps=(unsigned)((uint64_t)count*1000000000ULL/elapsed);
+    s->link_valid=true;
+    unsigned mean=(unsigned)(sent/count);
+    uint64_t goal_us=1000000000ULL/s->goal_mfps;
+    uint64_t overhead=overheads/count;
+    uint64_t usable=goal_us>overhead?goal_us-overhead:goal_us/4;
+    // Server write-service rate is optimistic due to TCP buffering. Under
+    // actual congestion also cap by measured completion goodput. Headroom
+    // avoids continually filling all available transmit capacity.
+    uint64_t budget=(uint64_t)s->write_bps*usable/8000000ULL;
+    bool below_goal=(uint64_t)s->measured_mfps*100u<(uint64_t)s->goal_mfps*95u;
+    bool send_limited=writes>=elapsed*40u/100u;
+    bool pressure=below_goal && send_limited;
+    if(pressure){
+        uint64_t delivered=(uint64_t)s->link_bps*goal_us/8000000ULL;
+        if(delivered<budget)budget=delivered;
+    }
+    budget=budget*(100u-s->priority/10u)/100u;
+    if(budget<1024)budget=1024;
+    if(budget>512u*1024u)budget=512u*1024u;
+    s->budget_bytes=(unsigned)budget;
+    s->limit_reached=pressure && s->current>=s->limit;
+    if(pressure && mean>s->budget_bytes){
+        s->good_windows=0;
+        // Ignore one transient window. Severe slow links (even one frame
+        // per window) can still adapt on successive completed writes.
+        if(s->pressure_windows<2)s->pressure_windows++;
+        if(s->pressure_windows<2 || s->current>=s->limit)return s->current;
+        unsigned next=s->current+(s->priority>=50?2u:1u);
+        if(next>s->limit)next=s->limit;
+        s->reason=FC_ADAPT_SIZE_LATENCY;
+        return next;
+    }
+    s->pressure_windows=0;
+    // Avoid mistaking camera starvation for spare link capacity.
+    bool recovery=!below_goal && count>=4 && elapsed<=2000000ULL &&
+        writes*100u<=elapsed*65u && (uint64_t)mean*125u<=budget*100u;
+    if(!recovery || s->current==s->preferred){
+        s->good_windows=0;
+        return s->current;
+    }
+    if(++s->good_windows>=10){s->good_windows=0;s->reason=FC_ADAPT_RECOVERY;return s->current-1;}
+    return s->current;
 }

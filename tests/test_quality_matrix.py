@@ -2,8 +2,11 @@ import sys
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
+import os
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import quality_matrix as qm
 from quality_matrix import compare, parse_progress, counter_delta, summary, repeat_summary, STABILITY, wifi_flags, memory_flags
 from dma_ring import OLD, NEW, BLOCK8, DMA56_BLOCK8, DMA64_BLOCK8, transform
 from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
@@ -11,6 +14,24 @@ from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
 
 
 class MatrixTest(unittest.TestCase):
+    def test_adaptive_overrides_restore_after_failure(self):
+        # Arrange - v0.8.21.15 camera with a previous priority/cap.
+        settings={"resolution":4,"quality":10,"xclk":24,"fps":15,
+                  "adaptive_bandwidth_config":True,"adaptive_priority":50,"adaptive_max_quality":25}
+        override={"adaptive_priority":100,"adaptive_max_quality":35}
+        original={k:settings[k] for k in (*qm.FIELDS,*override)}
+        with tempfile.TemporaryDirectory() as folder, patch.object(sys,"argv",[
+            "quality_matrix.py","camera.local","--preset","integrity","--adaptive-priority","100",
+            "--adaptive-max-quality","35","--output",folder]), patch.dict(os.environ,{"FASTCAM_TOKEN":"test"}), \
+            patch.object(qm.shutil,"which",return_value="/fake/ffmpeg"), patch.object(qm,"idle"), \
+            patch.object(qm,"request",side_effect=[settings,{},override,original]) as req, \
+            patch.object(qm,"run_case",side_effect=RuntimeError("test failure")):
+            # Act / Assert - restore temporary quality settings even on error.
+            with self.assertRaisesRegex(RuntimeError,"test failure"):
+                qm.main()
+            self.assertEqual(req.call_args_list[2].args,("camera.local","/api/settings","test",override))
+            self.assertEqual(req.call_args.args,("camera.local","/api/settings","test",original))
+
     def test_compare_repeated_baseline(self):
         # Arrange - repeated baseline including one failed window.
         def row(fps, status="completed_window"):

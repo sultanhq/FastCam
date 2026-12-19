@@ -3,7 +3,7 @@
 #include "../main/settings.h"
 int main(void){
     // Arrange - valid known reference profile.
-    fc_settings_t old={.version=1,.resolution=4,.xclk=20,.fps=30,.quality=16,.auto_exposure=1,.auto_gain=1,.auto_wb=1};
+    fc_settings_t old={.version=1,.resolution=4,.xclk=20,.fps=30,.quality=16,.auto_exposure=1,.auto_gain=1,.auto_wb=1,.adaptive_priority=50,.adaptive_max_quality=25};
     fc_settings_t out=old;
     char valid[]="xclk=24\nquality=22\nbrightness=-2";
     // Act / Assert - validated atomic batch.
@@ -43,5 +43,30 @@ int main(void){
     assert(!fc_settings_parse(&old,too_low,&out)&&!memcmp(&old,&out,sizeof old));
     char too_high[]="quality=64";out=old;
     assert(!fc_settings_parse(&old,too_high,&out)&&!memcmp(&old,&out,sizeof old));
+    // Arrange - a valid original v1 blob must retain its exact size; the
+    // separate adaptive record preserves rollback compatibility.
+    assert(FC_SETTINGS_V1_BYTES==68);
+    fc_settings_t restored=old;
+    restored.adaptive_priority=75;restored.adaptive_max_quality=35;
+    // Act - restore just the legacy bytes.
+    memcpy(&restored,&old,FC_SETTINGS_V1_BYTES);
+    // Assert - preferences are unchanged, including after old firmware writes.
+    assert(fc_settings_valid(&restored)&&restored.adaptive_priority==75&&restored.adaptive_max_quality==35);
+    // Arrange / Act - preference record accepts full slider range.
+    fc_adapt_prefs_t pref={100,35};
+    assert(fc_adapt_prefs_apply(&restored,&pref));
+    assert(restored.adaptive_priority==100&&restored.adaptive_max_quality==35);
+    fc_adapt_prefs_t invalid_pref={101,40};
+    assert(!fc_adapt_prefs_apply(&restored,&invalid_pref));
+    assert(restored.adaptive_priority==100&&restored.adaptive_max_quality==35);
+    char slider[]="adaptive_priority=0\nadaptive_max_quality=30";
+    // Act / Assert - HTTP key=value settings are validated as one batch.
+    assert(fc_settings_parse(&old,slider,&out)&&out.adaptive_priority==0&&out.adaptive_max_quality==30);
+    char invalid_slider[]="quality=20\nadaptive_priority=101";out=old;
+    assert(!fc_settings_parse(&old,invalid_slider,&out)&&!memcmp(&old,&out,sizeof old));
+    char invalid_cap[]="adaptive_max_quality=64";out=old;
+    assert(!fc_settings_parse(&old,invalid_cap,&out)&&!memcmp(&old,&out,sizeof old));
+    char zero_cap[]="adaptive_max_quality=0";
+    assert(!fc_settings_parse(&old,zero_cap,&out));
     return 0;
 }
