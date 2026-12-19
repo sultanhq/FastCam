@@ -74,6 +74,12 @@ reported VALID and the inactive slot matches the expected layout.
    non-OTA DVP14 reference. OTA builds do not automatically erase NVS on
    initialization errors; recover with the private backup if necessary.
 
+## Version-aware build and deploy helper
+
+See [versioned deployment](deploy.md) for selecting an exact Git version,
+building privately on Nimbus, listing retained firmware artifacts and
+initiating a manual-confirmation OTA trial with one command.
+
 ## Updating from Nimbus
 
 Stop camera consumers first. Build an OTA-enabled **app-only** binary
