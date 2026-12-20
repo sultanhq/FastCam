@@ -315,5 +315,81 @@ class MatrixTest(unittest.TestCase):
             transform(OLD + "\n" + OLD)
 
 
+class QualityMatrixTests(unittest.TestCase):
+    def test_capture_fault_separate_from_stream(self):
+        # Arrange - camera-only SOI errors with otherwise clean streaming.
+        counters = dict.fromkeys(qm.DIAG_KEYS, 0)
+        row = {"capture_counters": dict(counters), "stream": {"counter_delta": counters}}
+        row["capture_counters"]["fastcam_jpeg_bad_soi_total"] = 4
+        # Act
+        flags = qm.integrity_flags(row)
+        # Assert
+        self.assertEqual(flags, ["capture-integrity"])
+
+    def test_stream_fault_and_missing_counters(self):
+        # Arrange - streaming DMA overflow and missing capture counters.
+        row = {"stream": {"counter_delta": {"fastcam_dma_eof_overflows_total": 2}}}
+        # Act
+        flags = qm.integrity_flags(row)
+        # Assert
+        self.assertEqual(flags, ["capture-integrity-unverified", "stream-integrity",
+                                 "stream-integrity-unverified"])
+
+    def test_startup_detail_ignores_stale_metrics(self):
+        # Arrange - a failed stream with stale metrics from an earlier run.
+        row = {"stream": {"counter_delta": {"fastcam_frames_total": 0},
+                          "metrics_after": {"fastcam_adaptive_startup_preflight_config": 1,
+                                            "fastcam_startup_healthy_window": 1}}}
+        # Act
+        detail = qm.startup_detail(row)
+        # Assert
+        self.assertIsNone(detail)
+
+    def test_startup_detail_healthy_flag_and_time(self):
+        # Arrange - valid current stream, but no confirmed healthy window.
+        row = {"stream": {"counter_delta": {"fastcam_frames_total": 1},
+                          "metrics_after": {"fastcam_adaptive_startup_preflight_config": 1,
+                                            "fastcam_startup_initial_quality": 16,
+                                            "fastcam_startup_healthy_window": 0,
+                                            "fastcam_startup_healthy_window_ms": 0}}}
+        # Act
+        detail = qm.startup_detail(row)
+        # Assert
+        self.assertIn("initial Q16", detail)
+        self.assertIn("healthy=not confirmed", detail)
+        self.assertNotIn("(0 ms)", detail)
+        # Arrange - a confirmed healthy window.
+        row["stream"]["metrics_after"].update(fastcam_startup_healthy_window=1,
+                                              fastcam_startup_healthy_window_ms=1100)
+        # Act / Assert
+        self.assertIn("healthy=yes (1100 ms)", qm.startup_detail(row))
+
+    def test_uxga_preset_preserves_requested_modes(self):
+        # Arrange / Act - focused preset skips SVGA and XGA.
+        # Assert
+        self.assertEqual(qm.UXGA, [(4, 10, 24, 15), (4, 8, 20, 12)])
+
+
+    def test_quality_override_uses_requested_q_and_restores_settings(self):
+        # Arrange - fixed quality override on the focused UXGA preset.
+        settings = {"resolution": 2, "quality": 10, "xclk": 24, "fps": 15,
+                    "adaptive_bandwidth_config": True, "adaptive_priority": 50,
+                    "adaptive_max_quality": 25}
+        row = {"label": "UXGA", "errors": [], "stream": {}}
+        with tempfile.TemporaryDirectory() as folder, patch.object(sys, "argv", [
+            "quality_matrix.py", "camera.local", "--preset", "uxga", "--quality", "25",
+            "--adaptive-priority", "0", "--output", folder]), patch.dict(os.environ, {"FASTCAM_TOKEN": "test"}), \
+            patch.object(qm.shutil, "which", return_value="/fake/ffmpeg"), patch.object(qm, "idle"), \
+            patch.object(qm, "request", side_effect=[settings, {}, {"adaptive_priority": 0}, settings]) as req, \
+            patch.object(qm, "run_case", return_value=row) as run, patch.object(qm.time, "sleep"):
+            # Act
+            qm.main()
+            # Assert - both focused cases receive Q25 and original settings restored.
+            self.assertEqual([call.args[2] for call in run.call_args_list],
+                             [(4, 25, 24, 15), (4, 25, 20, 12)])
+            self.assertEqual(req.call_args.args[3],
+                             {k: settings[k] for k in (*qm.FIELDS, "adaptive_priority")})
+
+
 if __name__ == "__main__":
     unittest.main()

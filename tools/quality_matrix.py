@@ -25,6 +25,7 @@ QUICK = [(4, 10, 20, 12), (4, 8, 20, 12), (4, 6, 20, 12), (4, 10, 24, 15)]
 FULL = QUICK + [(r, q, 24, fps) for r, fps in ((2, 15), (1, 30)) for q in (10, 8, 6)]
 FINE = FULL + [(4,q,20,12) for q in (9,7)] + [(4,q,24,15) for q in (9,8)] + [(2,q,24,15) for q in (9,7)] + [(1,q,24,30) for q in (4,2)]
 INTEGRITY = [(4, 10, 24, 15)]
+UXGA = [(4, 10, 24, 15), (4, 8, 20, 12)]
 STABILITY = [(1, 10, 24, 30), (2, 10, 24, 15), (4, 10, 24, 15), (4, 8, 20, 12)]
 NAMES = {4: "UXGA", 2: "XGA", 1: "SVGA"}
 DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_total",
@@ -238,6 +239,38 @@ def run_case(host, token, case, args, folder):
     return row
 
 
+def integrity_flags(row):
+    # Driver fault deltas belong to separate capture and streaming phases.
+    # Missing counters cannot establish integrity.
+    flags = []
+    for phase, counters in (("capture", row.get("capture_counters", {})),
+                            ("stream", row.get("stream", {}).get("counter_delta", {}))):
+        driver = DIAG_KEYS[:6]
+        if any(counters.get(k, 0) > 0 for k in driver):
+            flags.append(phase + "-integrity")
+        if any(k not in counters for k in driver):
+            flags.append(phase + "-integrity-unverified")
+    return flags
+
+
+def startup_detail(row):
+    stream = row.get("stream", {})
+    if stream.get("counter_delta", {}).get("fastcam_frames_total", 0) <= 0:
+        return None
+    after = stream.get("metrics_after", {})
+    if after.get("fastcam_adaptive_startup_preflight_config") != 1:
+        return None
+    keys = ("startup_requested_quality", "startup_initial_quality",
+            "startup_preflight_drops", "startup_jpeg_peak_bytes",
+            "startup_write_peak_us", "startup_healthy_window", "startup_healthy_window_ms")
+    q, initial, drops, peak, write, healthy, ms = (after.get("fastcam_" + k, "-") for k in keys)
+    # A zero duration is not a healthy-window measurement without the flag.
+    return (f"  Startup: requested Q{q}, initial Q{initial}, drops={drops}, "
+            f"sent peak={peak} B, write peak={write} us, "
+            f"healthy={'yes' if healthy == 1 else 'not confirmed'}"
+            + (f" ({ms} ms)" if healthy == 1 else ""))
+
+
 def summary(rows):
     lines = ["Mode                      Capture   Decode  Warn  EOF  VSYNC  FB  SOI  EOI  Timeout  CapErr  Write  Sent kB  Final Q  Q chg  Mbps  Status"]
     for row in rows:
@@ -259,7 +292,7 @@ def summary(rows):
             status += "/capture-fail"
         if writes is None and counters.get("fastcam_failed_frames_total", 0):
             status += "/legacy-fail"
-        for flag in wifi_flags(row) + memory_flags(row):
+        for flag in wifi_flags(row) + memory_flags(row) + integrity_flags(row):
             status += "/" + flag
         diag = " ".join(f"{counters.get(k, '-'):>5}" for k in DIAG_KEYS)
         # Session-local adaptive metrics are reset at stream start. Never
@@ -271,6 +304,13 @@ def summary(rows):
         lines.append(f"{row['label']:<26} {cap if cap is not None else '-':>7} "
                      f"{stream.get('wall_fps', '-'):>8} {stream.get('warning_lines', '-'):>5} {diag} "
                      f"{round(size/1000,1) if size is not None else '-':>9} {final_q:>8} {changes:>6} {payload_mbps:>5}  {status}")
+        capture = row.get("capture_counters", {})
+        capture_diag = ", ".join(f"{k.removeprefix('fastcam_').removesuffix('_total')}={capture.get(k, '-')}"
+                                 for k in DIAG_KEYS[:6])
+        lines.append("  Capture-only: " + capture_diag)
+        startup = startup_detail(row)
+        if startup is not None:
+            lines.append(startup)
     return "\n".join(lines)
 
 
@@ -316,8 +356,9 @@ def repeat_summary(rounds):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
-    p.add_argument("--preset", choices=("quick", "full", "fine", "stability", "integrity"), default="quick")
+    p.add_argument("--preset", choices=("quick", "full", "fine", "stability", "integrity", "uxga"), default="quick")
     p.add_argument("--label", default="quality")
+    p.add_argument("--quality", type=int, help="override requested JPEG Q (0–63) for integrity or uxga only")
     p.add_argument("--baseline", type=Path)
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
@@ -329,6 +370,8 @@ def main():
     a = p.parse_args()
     if not 10 <= a.seconds <= 600 or not 1 <= a.captures <= 5:
         p.error("seconds 10–600; captures 1–5")
+    if a.quality is not None and (not 0 <= a.quality <= 63 or a.preset not in ("integrity", "uxga")):
+        p.error("quality override must be 0–63 and requires integrity or uxga preset")
     if a.adaptive_priority is not None and not 0 <= a.adaptive_priority <= 100:
         p.error("adaptive priority must be 0–100")
     if a.adaptive_max_quality is not None and not 1 <= a.adaptive_max_quality <= 63:
@@ -366,7 +409,9 @@ def main():
             destination = folder if a.repeat == 1 else folder / f"round-{i+1:02d}"
             destination.mkdir(exist_ok=True)
             print(f"Round {i+1}/{a.repeat}", flush=True)
-            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY, "integrity": INTEGRITY}[a.preset]:
+            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY, "integrity": INTEGRITY, "uxga": UXGA}[a.preset]:
+                if a.quality is not None:
+                    case = (case[0], a.quality, case[2], case[3])
                 rows.append(run_case(a.host, token, case, a, destination))
                 print(summary(rows[-1:]), flush=True)
                 if a.stop_on_low_heap and memory_flags(rows[-1]):
