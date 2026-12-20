@@ -135,6 +135,7 @@ extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity_detail(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_integrity_events(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -723,6 +724,24 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         METRIC_CHUNK("fastcam_dma_reject_nodes_sampled %u\nfastcam_dma_reject_nodes_owned %u\n"
             "fastcam_dma_reject_nodes_zero_length %u\nfastcam_dma_reject_nodes_length_gt_size %u\n",
             (unsigned)d[6],(unsigned)d[7],(unsigned)d[8],(unsigned)d[9]);
+    }
+    METRIC_CHUNK("fastcam_soi_event_config %u\n",(unsigned)(fastcam_driver_integrity_events!=NULL));
+    if(fastcam_driver_integrity_events){
+        uint32_t d[82];fastcam_driver_integrity_events(d);
+        unsigned stored=d[1]<=8?d[1]:8;
+        METRIC_CHUNK("fastcam_soi_event_total %u\nfastcam_soi_event_stored %u\n",
+            (unsigned)d[0],stored);
+        for(unsigned i=0;i<stored;i++){
+            const uint32_t *v=&d[2+10*i];
+            METRIC_CHUNK("fastcam_soi_event_%u_seq %u\nfastcam_soi_event_%u_prev_vsync_seq %u\n"
+                "fastcam_soi_event_%u_prev_eof_seq %u\nfastcam_soi_event_%u_eof %u\n"
+                "fastcam_soi_event_%u_queue_wait_us %u\nfastcam_soi_event_%u_age_us %u\n"
+                "fastcam_soi_event_%u_pending %u\nfastcam_soi_event_%u_offset_plus_one %u\n"
+                "fastcam_soi_event_%u_eof_total %u\nfastcam_soi_event_%u_vsync_total %u\n",
+                i,(unsigned)v[0],i,(unsigned)v[1],i,(unsigned)v[2],i,(unsigned)v[3],
+                i,(unsigned)v[4],i,(unsigned)v[5],i,(unsigned)v[6],i,(unsigned)v[7],
+                i,(unsigned)v[8],i,(unsigned)v[9]);
+        }
     }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
