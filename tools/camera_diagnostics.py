@@ -343,6 +343,67 @@ DETAIL_REPLACEMENTS = [
 ]
 
 
+# Bounded SOI correlation using the existing ISR timestamp. All added work
+# is in task context. Keep the first eight rejects per camera session.
+EVENT_MARKER = "/* FastCam SOI event correlation. */"
+EVENT_REPLACEMENTS = [
+    ("static uint32_t fc_detail[10];", """static uint32_t fc_detail[10];
+/* FastCam SOI event correlation. */
+#define FC_EVENT_RECORDS 8
+#define FC_EVENT_FIELDS 10
+static uint32_t fc_events[2 + FC_EVENT_RECORDS * FC_EVENT_FIELDS];
+void fastcam_driver_integrity_events(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_events, sizeof(fc_events));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static void fc_event_reject(cam_obj_t *cam, int offset, uint32_t enqueued_us,
+                            uint32_t dequeued_us, uint32_t seq,
+                            uint32_t prev_vsync, uint32_t prev_eof, bool eof)
+{
+    uint32_t age = (uint32_t)esp_timer_get_time() - enqueued_us;
+    uint32_t pending = uxQueueMessagesWaiting(cam->event_queue);
+    portENTER_CRITICAL(&fc_diag_mux);
+    ++fc_events[0];
+    if (fc_events[1] < FC_EVENT_RECORDS) {
+        uint32_t *r = &fc_events[2 + FC_EVENT_FIELDS * fc_events[1]++];
+        r[0] = seq; r[1] = prev_vsync; r[2] = prev_eof; r[3] = eof;
+        r[4] = dequeued_us - enqueued_us; r[5] = age; r[6] = pending;
+        r[7] = offset < 0 ? 0 : (uint32_t)offset + 1;
+        r[8] = fc_diag[0]; r[9] = fc_diag[1];
+    }
+    portEXIT_CRITICAL(&fc_diag_mux);
+}""", 1),
+    ("    unsigned fc_sample_seq = 0;", """    unsigned fc_sample_seq = 0;
+    uint32_t fc_event_seq = 0, fc_last_vsync = 0, fc_last_eof = 0;""", 1),
+    ("    memset(fc_detail, 0, sizeof(fc_detail));",
+     "    memset(fc_detail, 0, sizeof(fc_detail));\n    memset(fc_events, 0, sizeof(fc_events));", 1),
+    ("        cam_event = queued.event;", """        cam_event = queued.event;
+        uint32_t fc_dequeued_us = (uint32_t)esp_timer_get_time();
+        uint32_t fc_prev_vsync = fc_last_vsync, fc_prev_eof = fc_last_eof;
+        ++fc_event_seq;
+        if (cam_event == CAM_VSYNC_EVENT) fc_last_vsync = fc_event_seq;
+        if (cam_event == CAM_IN_SUC_EOF_EVENT) fc_last_eof = fc_event_seq;""", 1),
+    ("uint32_t wait_us = (uint32_t)esp_timer_get_time() - queued.enqueued_us;",
+     "uint32_t wait_us = fc_dequeued_us - queued.enqueued_us;", 1),
+    ("fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);",
+     """fc_event_reject(cam_obj, soi_off, queued.enqueued_us, fc_dequeued_us,
+                                                fc_event_seq, fc_prev_vsync, fc_prev_eof,
+                                                cam_event == CAM_IN_SUC_EOF_EVENT);
+                                fc_integrity_soi(cam_obj, soi_off, queued.enqueued_us);""", 2),
+]
+
+
+def event_transform(source, undo=False):
+    for old, new, count in (reversed(EVENT_REPLACEMENTS) if undo else EVENT_REPLACEMENTS):
+        old, new = (new, old) if undo else (old, new)
+        if source.count(old) != count:
+            raise ValueError("Unexpected event-correlation site; no changes made")
+        source = source.replace(old, new)
+    return source
+
+
 def detail_transform(source, undo=False):
     for old, new, count in (reversed(DETAIL_REPLACEMENTS) if undo else DETAIL_REPLACEMENTS):
         old, new = (new, old) if undo else (old, new)
@@ -373,6 +434,8 @@ def contention_transform(source, undo=False):
 
 
 def strip_diagnostics(source):
+    if EVENT_MARKER in source:
+        source = event_transform(source, undo=True)
     if DETAIL_MARKER in source:
         source = detail_transform(source, undo=True)
     if INTEGRITY_MARKER in source:
@@ -394,7 +457,13 @@ def strip_diagnostics(source):
     return source
 
 
-def transform(source, undo=False, contention=None, integrity=None, detail=None):
+def transform(source, undo=False, contention=None, integrity=None, detail=None, events=None):
+    if events is None:
+        events = contention is None and integrity is None and detail is None and EVENT_MARKER in source
+    if events:
+        if detail is False:
+            raise ValueError("Event correlation requires reject-detail diagnostics")
+        detail = True
     if detail is None:
         detail = contention is None and integrity is None and DETAIL_MARKER in source
     if detail:
@@ -418,7 +487,9 @@ def transform(source, undo=False, contention=None, integrity=None, detail=None):
         stock = contention_transform(stock)
     if integrity:
         stock = integrity_transform(stock)
-    return detail_transform(stock) if detail else stock
+    if detail:
+        stock = detail_transform(stock)
+    return event_transform(stock) if events else stock
 
 
 def main():
@@ -432,16 +503,20 @@ def main():
     contention.add_argument("--no-contention", dest="contention", action="store_false")
     contention.add_argument("--integrity", action="store_true", help="Contention timing plus JPEG rejection diagnostics")
     contention.add_argument("--integrity-detail", action="store_true", help="Integrity plus bounded rejected-prefix and DMA observations")
+    contention.add_argument("--integrity-events", action="store_true", help="Integrity detail plus bounded SOI event correlation")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
     contention.set_defaults(contention=None)
     a = p.parse_args()
-    if a.undo and (a.contention is not None or a.integrity or a.integrity_detail):
+    if a.undo and (a.contention is not None or a.integrity or a.integrity_detail or a.integrity_events):
         p.error("--undo removes all diagnostics; do not combine it with a diagnostic mode")
     source = a.driver.read_bytes().decode()
     stock = jpeg_transform(strip_diagnostics(source), undo=True)
     if git_blob_sha(stock) != UPSTREAM_BLOB:
         raise SystemExit("Expected exact upstream v2.1.3 cam_hal.c; no changes made")
-    updated = transform(source, a.undo, a.contention, True if a.integrity or a.integrity_detail else None, True if a.integrity_detail else None)
+    updated = transform(source, a.undo, a.contention,
+                        True if a.integrity or a.integrity_detail or a.integrity_events else None,
+                        True if a.integrity_detail or a.integrity_events else None,
+                        True if a.integrity_events else None)
     if a.check:
         if source != updated:
             raise SystemExit("Driver diagnostics not applied")
@@ -450,7 +525,8 @@ def main():
     print("Driver diagnostics removed" if a.undo else
           "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off") +
           "; integrity " + ("on" if INTEGRITY_MARKER in updated else "off") +
-          "; reject detail " + ("on" if DETAIL_MARKER in updated else "off"))
+          "; reject detail " + ("on" if DETAIL_MARKER in updated else "off") +
+          "; event correlation " + ("on" if EVENT_MARKER in updated else "off"))
 
 
 if __name__ == "__main__":

@@ -391,5 +391,118 @@ class QualityMatrixTests(unittest.TestCase):
                              {k: settings[k] for k in (*qm.FIELDS, "adaptive_priority")})
 
 
+class IntegrityEventTests(unittest.TestCase):
+    def test_bounded_event_patch_roundtrip(self):
+        from camera_diagnostics import EVENT_REPLACEMENTS, event_transform
+        # Arrange - exact sites in an existing reject-detail source.
+        source = "\n".join("\n".join([old] * count) for old, new, count in EVENT_REPLACEMENTS)
+        # Act
+        patched = event_transform(source)
+        # Assert - no ISR additions and bounded first eight records.
+        self.assertIn("#define FC_EVENT_RECORDS 8", patched)
+        self.assertIn("fc_events[1] < FC_EVENT_RECORDS", patched)
+        self.assertNotIn("portENTER_CRITICAL_ISR", patched)
+        self.assertEqual(event_transform(patched, undo=True), source)
+        with self.assertRaises(ValueError):
+            event_transform(source.replace("cam_event = queued.event;", ""))
+
+    def test_event_records_cap_and_timestamp_wrap(self):
+        import shutil
+        import subprocess
+        from camera_diagnostics import EVENT_REPLACEMENTS, EVENT_MARKER
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("host C compiler unavailable")
+        # Arrange - compile the actual generated record helper with host stubs.
+        helper = EVENT_REPLACEMENTS[0][1].split(EVENT_MARKER, 1)[1]
+        preamble = r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <assert.h>
+typedef struct { void *event_queue; } cam_obj_t;
+static uint32_t fc_diag[9];
+static unsigned now_us, pending;
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+static unsigned esp_timer_get_time(void){return now_us;}
+static unsigned uxQueueMessagesWaiting(void *q){(void)q; return pending;}
+"""
+        harness = r"""
+int main(void){
+    // Arrange - wrap of the 32-bit timestamp, then nine further rejects.
+    cam_obj_t cam={0};uint32_t out[82];fc_diag[0]=4;fc_diag[1]=2;
+    now_us=9;pending=3;
+    // Act
+    fc_event_reject(&cam,-1,UINT32_MAX-5,3,10,8,7,true);
+    for(unsigned i=1;i<10;i++)fc_event_reject(&cam,400,0,4,10+i,8,7,true);
+    fastcam_driver_integrity_events(out);
+    // Assert - first eight retained, total counts all, timestamp wrap works.
+    assert(out[0]==10 && out[1]==8);
+    assert(out[2]==10 && out[3]==8 && out[4]==7 && out[5]==1);
+    assert(out[6]==9 && out[7]==15 && out[8]==3 && out[9]==0);
+    assert(out[10]==4 && out[11]==2);
+    assert(out[12+7]==401 && out[72]==17);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "events.c"
+            binary = Path(folder) / "events"
+            source.write_text(preamble + helper + harness)
+            subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", str(source),
+                            "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_fixed_matrix_and_fault_rate(self):
+        # Arrange / Act - each of five qualities at both unchanged modes.
+        self.assertEqual(len(qm.UXGA_INTEGRITY), 10)
+        self.assertEqual({q for _, q, _, _ in qm.UXGA_INTEGRITY}, {8, 10, 16, 20, 25})
+        counters = dict.fromkeys(qm.DIAG_KEYS[:6], 0)
+        counters["fastcam_jpeg_bad_soi_total"] = 3
+        # Assert - fault events, not percent of corrupt frames.
+        self.assertEqual(qm.fault_rate(counters, 600), 5)
+        self.assertIsNone(qm.fault_rate({}, 600))
+        self.assertIsNone(qm.fault_rate(counters, 0))
+
+    def test_capture_only_keeps_per_session_diagnostics(self):
+        from types import SimpleNamespace
+        # Arrange - two timed captures; second claim resets the event gauges.
+        case = (4, 25, 24, 15)
+        settings = dict(zip(qm.FIELDS, case))
+        response = {"frames": 150, "completed": True, "capture_only_fps": 15,
+                    "heap_samples": 10, "heap_min_bytes": 50000}
+        args = SimpleNamespace(captures=2, capture_seconds=10, capture_only=True, seconds=30)
+        counters = dict.fromkeys(qm.DIAG_KEYS, 0)
+        def sample(soi, seq):
+            return dict(counters, fastcam_jpeg_bad_soi_total=soi,
+                        fastcam_uptime_seconds=100, fastcam_frames_total=0,
+                        fastcam_failed_frames_total=0, fastcam_jpeg_kib_total=0,
+                        fastcam_soi_event_config=1, fastcam_soi_event_total=1,
+                        fastcam_soi_event_0_seq=seq)
+        with tempfile.TemporaryDirectory() as root, patch.object(qm, "idle"), \
+                patch.object(qm.time, "sleep"), patch.object(qm, "decode") as decode, \
+                patch.object(qm, "request", side_effect=[settings, {}, response, response, {}, settings]) as req, \
+                patch.object(qm, "metrics", side_effect=[sample(0, 0), sample(0, 0), sample(1, 5),
+                                                         sample(1, 5), sample(2, 9), sample(2, 9)]):
+            # Act
+            row = qm.run_case("camera.local", "test", case, args, Path(root))
+            # Assert - correct endpoint, ordered snapshots, no streaming.
+            self.assertTrue(row["capture_only_completed"])
+            decode.assert_not_called()
+            self.assertEqual(req.call_args_list[2].args[:2],
+                             ("camera.local:81", "/api/capture-benchmark?seconds=10"))
+            self.assertEqual([s["diagnostics"]["fastcam_soi_event_0_seq"]
+                              for s in row["capture_sessions"]], [5, 9])
+            self.assertEqual(qm.integrity_flags(row), ["capture-integrity"])
+            self.assertIn("capture_only_completed", qm.summary([row]))
+            self.assertIn("1/1 capture-only windows completed", qm.repeat_summary([[row]]))
+
+    def test_capture_heap_guard(self):
+        # Arrange / Act / Assert - timed capture heap is checked without a stream.
+        self.assertIn("low-capture-heap", qm.memory_flags(
+            {"captures": [{"heap_samples": 4, "heap_min_bytes": 7000}]}))
+
+
 if __name__ == "__main__":
     unittest.main()
