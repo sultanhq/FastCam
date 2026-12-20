@@ -26,6 +26,8 @@ FULL = QUICK + [(r, q, 24, fps) for r, fps in ((2, 15), (1, 30)) for q in (10, 8
 FINE = FULL + [(4,q,20,12) for q in (9,7)] + [(4,q,24,15) for q in (9,8)] + [(2,q,24,15) for q in (9,7)] + [(1,q,24,30) for q in (4,2)]
 INTEGRITY = [(4, 10, 24, 15)]
 UXGA = [(4, 10, 24, 15), (4, 8, 20, 12)]
+UXGA_INTEGRITY = [(4, q, clock, fps) for q in (8, 10, 16, 20, 25)
+                  for clock, fps in ((24, 15), (20, 12))]
 STABILITY = [(1, 10, 24, 30), (2, 10, 24, 15), (4, 10, 24, 15), (4, 8, 20, 12)]
 NAMES = {4: "UXGA", 2: "XGA", 1: "SVGA"}
 DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_total",
@@ -71,6 +73,10 @@ def memory_flags(row):
     stream = row.get("stream", {})
     m = stream.get("metrics_after", {})
     flags = []
+    for capture in row.get("captures", []):
+        if capture.get("heap_samples", 0) > 0 and 0 <= capture.get("heap_min_bytes", 8192) < 8192:
+            flags.append("low-capture-heap")
+            break
     before = stream.get("metrics_before", {}).get("fastcam_alloc_failures_total")
     after = m.get("fastcam_alloc_failures_total")
     if isinstance(before, (int, float)) and isinstance(after, (int, float)) and after > before:
@@ -205,6 +211,8 @@ def run_case(host, token, case, args, folder):
     r, q, clock, fps = case
     label = f"{NAMES[r]}-Q{q}-{clock}MHz-{fps}fps"
     row = {"label": label, "requested": dict(zip(FIELDS, case)), "captures": [], "errors": []}
+    if getattr(args, "capture_only", False):
+        row["capture_only"] = True
     print(f"Testing {label}", flush=True)
     try:
         idle(host)
@@ -214,12 +222,37 @@ def run_case(host, token, case, args, folder):
         time.sleep(10)
         row["network_before"] = request(host, "/api/network")
         capture_before = metrics(host)
+        capture_seconds = getattr(args, "capture_seconds", None)
+        if capture_seconds is not None:
+            row["capture_sessions"] = []
         for i in range(args.captures):
             for attempt in range(2):
                 try:
                     idle(host)
-                    capture = request(host, "/api/benchmark", token)
+                    if capture_seconds is not None:
+                        session_before = metrics(host)
+                        capture = request(f"{host}:81", f"/api/capture-benchmark?seconds={capture_seconds}",
+                                          token, timeout=capture_seconds + 30)
+                    else:
+                        capture = request(host, "/api/benchmark", token)
                     row["captures"].append(capture)
+                    if capture_seconds is not None:
+                        # Preserve this session before the next camera claim resets the
+                        # driver gauges. Never retry an already completed capture.
+                        try:
+                            idle(host)
+                            session_after = metrics(host)
+                            row["capture_sessions"].append({
+                                "capture_index": i + 1,
+                                "counter_delta": counter_delta(session_before, session_after),
+                                "diagnostics": {k: v for k, v in session_after.items()
+                                                if k.startswith(("fastcam_dma_", "fastcam_jpeg_",
+                                                                 "fastcam_soi_event_", "fastcam_frame_queue_"))},
+                            })
+                        except Exception as exc:
+                            row["errors"].append(f"capture {i+1} diagnostics: {exc}")
+                        if capture.get("completed") is not True:
+                            row["errors"].append(f"capture {i+1} incomplete")
                     break
                 except Exception as exc:
                     row["errors"].append(f"capture {i+1} attempt {attempt+1}: {exc}")
@@ -229,7 +262,12 @@ def run_case(host, token, case, args, folder):
             row["median_capture_fps"] = statistics.median(c["capture_only_fps"] for c in row["captures"])
         idle(host)
         row["capture_counters"] = counter_delta(capture_before, metrics(host))
-        row["stream"] = decode(host, args.seconds, folder / (label + "-ffmpeg.log"))
+        if getattr(args, "capture_only", False):
+            row["capture_only_completed"] = (len(row["captures"]) == args.captures
+                                             and all(c.get("completed") is True for c in row["captures"])
+                                             and not row["errors"])
+        else:
+            row["stream"] = decode(host, args.seconds, folder / (label + "-ffmpeg.log"))
         row["network_after"] = request(host, "/api/network")
         row["settings_after"] = request(host, "/api/settings")
     except Exception as exc:
@@ -243,14 +281,24 @@ def integrity_flags(row):
     # Driver fault deltas belong to separate capture and streaming phases.
     # Missing counters cannot establish integrity.
     flags = []
-    for phase, counters in (("capture", row.get("capture_counters", {})),
-                            ("stream", row.get("stream", {}).get("counter_delta", {}))):
+    phases = [("capture", row.get("capture_counters", {}))]
+    if not row.get("capture_only"):
+        phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
+    for phase, counters in phases:
         driver = DIAG_KEYS[:6]
         if any(counters.get(k, 0) > 0 for k in driver):
             flags.append(phase + "-integrity")
         if any(k not in counters for k in driver):
             flags.append(phase + "-integrity-unverified")
     return flags
+
+
+def fault_rate(counters, frames):
+    """Driver fault events per 1,000 successful frames, not damaged-frame percentage."""
+    driver = DIAG_KEYS[:6]
+    if not isinstance(frames, (int, float)) or frames <= 0 or any(k not in counters for k in driver):
+        return None
+    return 1000 * sum(counters[k] for k in driver) / frames
 
 
 def startup_detail(row):
@@ -277,7 +325,7 @@ def summary(rows):
         stream = row.get("stream", {})
         cap = row.get("median_capture_fps")
         size = stream.get("mean_sent_jpeg_bytes")
-        status = stream.get("status", "failed")
+        status = ("capture_only_completed" if row.get("capture_only_completed") else "capture_only_failed") if row.get("capture_only") else stream.get("status", "failed")
         if row["errors"] or stream.get("counter_error"):
             status += "/errors"
         if stream.get("warning_lines"):
@@ -308,6 +356,12 @@ def summary(rows):
         capture_diag = ", ".join(f"{k.removeprefix('fastcam_').removesuffix('_total')}={capture.get(k, '-')}"
                                  for k in DIAG_KEYS[:6])
         lines.append("  Capture-only: " + capture_diag)
+        cap_rate = fault_rate(capture, sum(c.get("frames", 0) for c in row.get("captures", [])))
+        stream_rate = fault_rate(counters, counters.get("fastcam_frames_total"))
+        if cap_rate is not None:
+            lines.append(f"  Capture fault events/1000 delivered frames: {cap_rate:.2f}")
+        if stream_rate is not None:
+            lines.append(f"  Stream fault events/1000 server-sent frames: {stream_rate:.2f}")
         startup = startup_detail(row)
         if startup is not None:
             lines.append(startup)
@@ -344,6 +398,10 @@ def repeat_summary(rounds):
     labels = dict.fromkeys(row["label"] for rows in rounds for row in rows)
     for label in labels:
         attempts = [row for rows in rounds for row in rows if row["label"] == label]
+        if all(row.get("capture_only") for row in attempts):
+            count = sum(row.get("capture_only_completed", False) for row in attempts)
+            lines.append(f"{label}: {count}/{len(attempts)} capture-only windows completed")
+            continue
         completed = [row["stream"]["wall_fps"] for row in attempts
                      if row.get("stream", {}).get("status") == "completed_window"
                      and row["stream"].get("wall_fps") is not None]
@@ -356,12 +414,14 @@ def repeat_summary(rounds):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host")
-    p.add_argument("--preset", choices=("quick", "full", "fine", "stability", "integrity", "uxga"), default="quick")
+    p.add_argument("--preset", choices=("quick", "full", "fine", "stability", "integrity", "uxga", "uxga-integrity"), default="quick")
     p.add_argument("--label", default="quality")
     p.add_argument("--quality", type=int, help="override requested JPEG Q (0–63) for integrity or uxga only")
     p.add_argument("--baseline", type=Path)
     p.add_argument("--seconds", type=int, default=60)
     p.add_argument("--captures", type=int, default=3)
+    p.add_argument("--capture-seconds", type=int, help="timed capture-only phase, 10–600 seconds per capture")
+    p.add_argument("--capture-only", action="store_true", help="skip streaming; requires --capture-seconds")
     p.add_argument("--repeat", type=int, default=1, help="repeat entire preset in separate round folders")
     p.add_argument("--adaptive-priority", type=int, help="temporary v0.8.21.15+ FPS priority, 0–100")
     p.add_argument("--adaptive-max-quality", type=int, help="temporary v0.8.21.15+ maximum compression Q, 1–63")
@@ -370,6 +430,12 @@ def main():
     a = p.parse_args()
     if not 10 <= a.seconds <= 600 or not 1 <= a.captures <= 5:
         p.error("seconds 10–600; captures 1–5")
+    if a.capture_seconds is not None and not 10 <= a.capture_seconds <= 600:
+        p.error("capture seconds must be 10–600")
+    if a.capture_only and a.capture_seconds is None:
+        p.error("--capture-only requires --capture-seconds")
+    if a.preset == "uxga-integrity" and a.adaptive_priority != 0:
+        p.error("uxga-integrity requires --adaptive-priority 0 for fixed quality")
     if a.quality is not None and (not 0 <= a.quality <= 63 or a.preset not in ("integrity", "uxga")):
         p.error("quality override must be 0–63 and requires integrity or uxga preset")
     if a.adaptive_priority is not None and not 0 <= a.adaptive_priority <= 100:
@@ -382,7 +448,7 @@ def main():
         p.error("label must contain only ASCII letters, numbers, hyphens or underscores")
     if a.baseline and not a.baseline.is_dir():
         p.error("baseline directory does not exist")
-    if not shutil.which("ffmpeg"):
+    if not a.capture_only and not shutil.which("ffmpeg"):
         p.error("ffmpeg is required")
     token = os.environ.get("FASTCAM_TOKEN") or getpass.getpass("FastCam token: ")
     idle(a.host)
@@ -409,7 +475,7 @@ def main():
             destination = folder if a.repeat == 1 else folder / f"round-{i+1:02d}"
             destination.mkdir(exist_ok=True)
             print(f"Round {i+1}/{a.repeat}", flush=True)
-            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY, "integrity": INTEGRITY, "uxga": UXGA}[a.preset]:
+            for case in {"quick": QUICK, "full": FULL, "fine": FINE, "stability": STABILITY, "integrity": INTEGRITY, "uxga": UXGA, "uxga-integrity": UXGA_INTEGRITY}[a.preset]:
                 if a.quality is not None:
                     case = (case[0], a.quality, case[2], case[3])
                 rows.append(run_case(a.host, token, case, a, destination))
