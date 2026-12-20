@@ -78,11 +78,17 @@ idf.py reconfigure
 python tools/deploy.py --check-config sdkconfig
 python tools/jpeg_buffer.py --percent 200
 python tools/dma_ring.py --ring-kib 56 --block-kib 8
-python tools/camera_diagnostics.py --integrity-detail
+# Older compatible refs do not have event correlation; preserve their original profile.
+if grep -q -- '--integrity-events' tools/camera_diagnostics.py; then
+    DIAG_MODE=--integrity-events
+else
+    DIAG_MODE=--integrity-detail
+fi
+python tools/camera_diagnostics.py "$DIAG_MODE"
 python tools/lwip_newreno.py newreno
 python tools/jpeg_buffer.py --percent 200 --check
 python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
-python tools/camera_diagnostics.py --integrity-detail --check
+python tools/camera_diagnostics.py "$DIAG_MODE" --check
 python tools/camera_lifecycle.py check-stock
 python tools/camera_lifecycle.py lifecycle
 idf.py build
