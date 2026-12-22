@@ -130,6 +130,9 @@ static unsigned wifi_connection_age(void){
 }
 static atomic_uint frames=0, failures=0;
 static atomic_uint stream_capture_failures=0, stream_write_failures=0;
+extern esp_err_t fastcam_camera_init_deferred(const camera_config_t *config) __attribute__((weak));
+extern void fastcam_camera_start_deferred(void) __attribute__((weak));
+extern void fastcam_driver_recovery(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_stats(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_samples(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
@@ -673,6 +676,11 @@ static esp_err_t status(httpd_req_t *r){
     if(atomic_load(&cpu_valid))METRIC_CHUNK("fastcam_cpu0_usage_percent %u\nfastcam_cpu1_usage_percent %u\n",atomic_load(&cpu0),atomic_load(&cpu1));
     
     METRIC_CHUNK("fastcam_stream_capture_failures_total %u\nfastcam_stream_write_failures_total %u\nfastcam_driver_diagnostics %d\n",atomic_load(&stream_capture_failures),atomic_load(&stream_write_failures),fastcam_driver_stats!=NULL);
+    METRIC_CHUNK("fastcam_deferred_capture_config %d\n",fastcam_camera_init_deferred!=NULL && fastcam_camera_start_deferred!=NULL);
+    if(fastcam_driver_recovery){
+        uint32_t recovery[3];fastcam_driver_recovery(recovery);
+        METRIC_CHUNK("fastcam_dma_resyncs_total %u\nfastcam_dma_resync_discarded_events_total %u\nfastcam_dma_resync_suppressed_events_total %u\n",(unsigned)recovery[0],(unsigned)recovery[1],(unsigned)recovery[2]);
+    }
     if(fastcam_driver_stats){
         uint32_t d[9];fastcam_driver_stats(d);
         METRIC_CHUNK("fastcam_dma_eof_overflows_total %u\nfastcam_dma_vsync_overflows_total %u\nfastcam_frame_buffer_overflows_total %u\nfastcam_jpeg_bad_soi_total %u\nfastcam_jpeg_missing_eoi_total %u\nfastcam_camera_timeouts_total %u\nfastcam_dma_ring_bytes %u\nfastcam_dma_block_bytes %u\nfastcam_jpeg_buffer_bytes %u\n",(unsigned)d[0],(unsigned)d[1],(unsigned)d[2],(unsigned)d[3],(unsigned)d[4],(unsigned)d[5],(unsigned)d[6],(unsigned)d[7],(unsigned)d[8]);
@@ -1915,7 +1923,8 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=(int)initial_quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
     capture_phase_sample(trace,FC_PHASE_BEFORE_INIT);
-    esp_err_t err=esp_camera_init(&c);
+    const bool deferred=fastcam_camera_init_deferred && fastcam_camera_start_deferred;
+    esp_err_t err=deferred?fastcam_camera_init_deferred(&c):esp_camera_init(&c);
     if(err!=ESP_OK){atomic_fetch_add(&camera_init_errors,1);ESP_LOGE(TAG,"Driver init failed: %s (0x%x)",esp_err_to_name(err),(unsigned)err);return err;}
     capture_phase_sample(trace,FC_PHASE_AFTER_INIT);
     if(active.xclk>20){
@@ -1957,9 +1966,11 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
     }
 #endif
     capture_phase_sample(trace,FC_PHASE_AFTER_CONFIG);
-    // Allow auto-exposure and white balance to converge and discard buffered startup frames.
+    // Settle sensor output before arming capture in the patched driver.
+    // Stock builds still discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));
     capture_phase_sample(trace,FC_PHASE_AFTER_SETTLE);
+    if(deferred)fastcam_camera_start_deferred();
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
     return ESP_OK;
 }
