@@ -92,8 +92,8 @@ class LifecyclePatchTests(unittest.TestCase):
         # an overflowing ISR cannot publish or restart an incomplete frame.
         abort = patched.split("static void fc_abort_frame(", 1)[1].split("static bool cam_start_frame", 1)[0]
         self.assertLess(abort.index("ll_cam_stop(cam)"), abort.index("xQueueReset"))
-        self.assertLess(abort.index("xQueueReset"), abort.index("fc_recovery_pending = false"))
-        self.assertIn("!fc_recovery_pending && ll_cam_start", patched)
+        self.assertLess(abort.index("xQueueReset"), abort.index("__atomic_store_n(&fc_recovery_pending, 0"))
+        self.assertIn("!fc_recovery_requested() && ll_cam_start", patched)
         self.assertIn("continue; /* incomplete DMA frame must not be published */", patched)
         self.assertIn("continue; /* wait for a new VSYNC, never replay backlog */", patched)
 
