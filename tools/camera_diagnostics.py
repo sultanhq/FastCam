@@ -395,6 +395,54 @@ static void fc_event_reject(cam_obj_t *cam, int offset, uint32_t enqueued_us,
 ]
 
 
+# EOI records are collected at the existing consumer rejection site, not in
+# the DMA ISR. Keep the first eight; record lengths and queue/counter context,
+# not raw frame content. Queue depths are observations at rejection, not at VSYNC.
+EOI_EVENT_MARKER = "/* FastCam EOI rejection records. */"
+EOI_EVENT_REPLACEMENTS = [
+    ("static uint32_t fc_events[2 + FC_EVENT_RECORDS * FC_EVENT_FIELDS];",
+     """static uint32_t fc_events[2 + FC_EVENT_RECORDS * FC_EVENT_FIELDS];
+/* FastCam EOI rejection records. */
+#define FC_EOI_RECORDS 8
+#define FC_EOI_FIELDS 8
+static uint32_t fc_eoi_events[2 + FC_EOI_RECORDS * FC_EOI_FIELDS];
+void fastcam_driver_eoi_events(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_eoi_events, sizeof(fc_eoi_events));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static void fc_eoi_event_reject(cam_obj_t *cam, size_t length)
+{
+    uint32_t now = (uint32_t)esp_timer_get_time();
+    uint32_t dma_pending = uxQueueMessagesWaiting(cam->event_queue);
+    uint32_t frames_pending = uxQueueMessagesWaiting(cam->frame_buffer_queue);
+    portENTER_CRITICAL(&fc_diag_mux);
+    ++fc_eoi_events[0];
+    if (fc_eoi_events[1] < FC_EOI_RECORDS) {
+        uint32_t *r = &fc_eoi_events[2 + FC_EOI_FIELDS * fc_eoi_events[1]++];
+        r[0] = length; r[1] = now; r[2] = cam->dma_half_buffer_size;
+        r[3] = dma_pending; r[4] = frames_pending;
+        r[5] = fc_diag[0]; r[6] = fc_diag[1]; r[7] = fc_diag[2];
+    }
+    portEXIT_CRITICAL(&fc_diag_mux);
+}""", 1),
+    ("    memset(fc_events, 0, sizeof(fc_events));",
+     "    memset(fc_events, 0, sizeof(fc_events));\n    memset(fc_eoi_events, 0, sizeof(fc_eoi_events));", 1),
+    ("fc_integrity_eoi(dma_buffer->len);",
+     "fc_integrity_eoi(dma_buffer->len);\n            fc_eoi_event_reject(cam_obj, dma_buffer->len);", 1),
+]
+
+
+def eoi_event_transform(source, undo=False):
+    for old, new, count in (reversed(EOI_EVENT_REPLACEMENTS) if undo else EOI_EVENT_REPLACEMENTS):
+        old, new = (new, old) if undo else (old, new)
+        if source.count(old) != count:
+            raise ValueError("Unexpected EOI record site; no changes made")
+        source = source.replace(old, new)
+    return source
+
+
 def event_transform(source, undo=False):
     for old, new, count in (reversed(EVENT_REPLACEMENTS) if undo else EVENT_REPLACEMENTS):
         old, new = (new, old) if undo else (old, new)
@@ -434,6 +482,8 @@ def contention_transform(source, undo=False):
 
 
 def strip_diagnostics(source):
+    if EOI_EVENT_MARKER in source:
+        source = eoi_event_transform(source, undo=True)
     if EVENT_MARKER in source:
         source = event_transform(source, undo=True)
     if DETAIL_MARKER in source:
@@ -489,7 +539,7 @@ def transform(source, undo=False, contention=None, integrity=None, detail=None, 
         stock = integrity_transform(stock)
     if detail:
         stock = detail_transform(stock)
-    return event_transform(stock) if events else stock
+    return eoi_event_transform(event_transform(stock)) if events else stock
 
 
 def main():
@@ -503,7 +553,7 @@ def main():
     contention.add_argument("--no-contention", dest="contention", action="store_false")
     contention.add_argument("--integrity", action="store_true", help="Contention timing plus JPEG rejection diagnostics")
     contention.add_argument("--integrity-detail", action="store_true", help="Integrity plus bounded rejected-prefix and DMA observations")
-    contention.add_argument("--integrity-events", action="store_true", help="Integrity detail plus bounded SOI event correlation")
+    contention.add_argument("--integrity-events", action="store_true", help="Integrity detail plus bounded SOI and EOI rejection records")
     p.add_argument("--driver", type=Path, default=Path("managed_components/espressif__esp32-camera/driver/cam_hal.c"))
     contention.set_defaults(contention=None)
     a = p.parse_args()
@@ -526,7 +576,8 @@ def main():
           "Driver diagnostics verified; contention " + ("on" if CONTENTION_MARKER in updated else "off") +
           "; integrity " + ("on" if INTEGRITY_MARKER in updated else "off") +
           "; reject detail " + ("on" if DETAIL_MARKER in updated else "off") +
-          "; event correlation " + ("on" if EVENT_MARKER in updated else "off"))
+          "; event correlation " + ("on" if EVENT_MARKER in updated else "off") +
+          "; EOI records " + ("on" if EOI_EVENT_MARKER in updated else "off"))
 
 
 if __name__ == "__main__":

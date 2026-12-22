@@ -171,6 +171,25 @@ class MatrixTest(unittest.TestCase):
         row["network_after"] = {}
         self.assertEqual(memory_flags(row), [])
 
+    def test_capture_only_stack_guard_uses_real_metrics(self):
+        # Arrange - no stream, but successful capture metrics and TX diagnostics.
+        row = {"capture_only": True, "network_after": {"tx_diagnostics": True},
+               "metrics_before": {"fastcam_alloc_failures_total": 0},
+               "metrics_after": {"fastcam_control_stack_high_water": 1200,
+                                 "fastcam_video_stack_sampled": 1,
+                                 "fastcam_video_stack_high_water": 2000,
+                                 "fastcam_alloc_failures_total": 0}}
+        # Act / Assert - a healthy measured stack must not stop the matrix.
+        self.assertEqual(memory_flags(row), [])
+        # Act / Assert - low measured and missing control stack still fail closed.
+        row["metrics_after"]["fastcam_control_stack_high_water"] = 767
+        self.assertEqual(memory_flags(row), ["low-control-stack"])
+        del row["metrics_after"]["fastcam_control_stack_high_water"]
+        self.assertEqual(memory_flags(row), ["low-control-stack"])
+        # Act / Assert - the capture-only allocation failure check also works.
+        row["metrics_after"]["fastcam_alloc_failures_total"] = 1
+        self.assertEqual(memory_flags(row), ["allocation-failure", "low-control-stack"])
+
     def test_memory_flags_legacy_and_stale(self):
         # Arrange - missing metrics and an old sample from a stream that sent no frames.
         row = {"stream": {"counter_delta": {"fastcam_frames_total": 0},
@@ -454,6 +473,70 @@ int main(void){
                             "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
+    def test_eoi_record_patch_roundtrip(self):
+        from camera_diagnostics import EOI_EVENT_REPLACEMENTS, eoi_event_transform
+        # Arrange - exact sites in the existing v19 event instrumentation.
+        source = "\n".join(old for old, _, _ in EOI_EVENT_REPLACEMENTS)
+        # Act
+        patched = eoi_event_transform(source)
+        # Assert - bounded records, no ISR work, reversible and fail closed.
+        self.assertIn("fc_eoi_events[1] < FC_EOI_RECORDS", patched)
+        self.assertNotIn("portENTER_CRITICAL_ISR", patched)
+        self.assertEqual(eoi_event_transform(patched, undo=True), source)
+        with self.assertRaises(ValueError):
+            eoi_event_transform(source.replace("fc_integrity_eoi(dma_buffer->len);", ""))
+
+    def test_eoi_records_cap_and_values(self):
+        import shutil
+        import subprocess
+        from camera_diagnostics import EOI_EVENT_REPLACEMENTS, EOI_EVENT_MARKER
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("host C compiler unavailable")
+        # Arrange - compile actual generated helper with host stubs.
+        helper = EOI_EVENT_REPLACEMENTS[0][1].split(EOI_EVENT_MARKER, 1)[1]
+        preamble = r"""
+#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+typedef struct {
+    unsigned *event_queue, *frame_buffer_queue;
+    uint32_t dma_half_buffer_size;
+} cam_obj_t;
+static uint32_t fc_diag[9];
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
+static uint64_t esp_timer_get_time(void){return UINT64_C(4294967305);}
+static unsigned uxQueueMessagesWaiting(unsigned *q){return *q;}
+"""
+        harness = r"""
+int main(void){
+    // Arrange
+    unsigned dma=3, frames=2;
+    cam_obj_t cam={&dma,&frames,2048};uint32_t out[66];
+    fc_diag[0]=4;fc_diag[1]=5;fc_diag[2]=6;
+    // Act
+    for(unsigned i=0;i<10;i++)fc_eoi_event_reject(&cam,8192+i*2048);
+    fastcam_driver_eoi_events(out);
+    // Assert - retain first eight, count every rejection; timestamp wraps.
+    assert(out[0]==10 && out[1]==8);
+    assert(out[2]==8192 && out[3]==9 && out[4]==2048);
+    assert(out[5]==3 && out[6]==2 && out[7]==4 && out[8]==5 && out[9]==6);
+    assert(out[58]==8192+7*2048);
+    memset(fc_eoi_events,0,sizeof(fc_eoi_events));
+    fastcam_driver_eoi_events(out);
+    assert(out[0]==0 && out[1]==0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "eoi.c"
+            binary = Path(folder) / "eoi"
+            source.write_text(preamble + helper + harness)
+            subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", str(source),
+                            "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_fixed_matrix_and_fault_rate(self):
         # Arrange / Act - each of five qualities at both unchanged modes.
         self.assertEqual(len(qm.UXGA_INTEGRITY), 10)
@@ -479,7 +562,8 @@ int main(void){
                         fastcam_uptime_seconds=100, fastcam_frames_total=0,
                         fastcam_failed_frames_total=0, fastcam_jpeg_kib_total=0,
                         fastcam_soi_event_config=1, fastcam_soi_event_total=1,
-                        fastcam_soi_event_0_seq=seq)
+                        fastcam_soi_event_0_seq=seq, fastcam_eoi_event_0_length_bytes=seq*2048,
+                        fastcam_control_stack_high_water=1024)
         with tempfile.TemporaryDirectory() as root, patch.object(qm, "idle"), \
                 patch.object(qm.time, "sleep"), patch.object(qm, "decode") as decode, \
                 patch.object(qm, "request", side_effect=[settings, {}, response, response, {}, settings]) as req, \
@@ -494,6 +578,9 @@ int main(void){
                              ("camera.local:81", "/api/capture-benchmark?seconds=10"))
             self.assertEqual([s["diagnostics"]["fastcam_soi_event_0_seq"]
                               for s in row["capture_sessions"]], [5, 9])
+            self.assertEqual([s["diagnostics"]["fastcam_eoi_event_0_length_bytes"]
+                              for s in row["capture_sessions"]], [10240, 18432])
+            self.assertEqual(row["metrics_after"]["fastcam_control_stack_high_water"], 1024)
             self.assertEqual(qm.integrity_flags(row), ["capture-integrity"])
             self.assertIn("capture_only_completed", qm.summary([row]))
             self.assertIn("1/1 capture-only windows completed", qm.repeat_summary([[row]]))

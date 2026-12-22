@@ -136,6 +136,7 @@ extern void fastcam_driver_contention(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity_detail(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity_events(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -626,7 +627,9 @@ void fc_pace(int64_t start){
     phase_avg(&pace_overshoot_avg,fc_pacing_overshoot_us(deadline,after),count);
     atomic_fetch_add(&pace_samples,1);
 }
-static esp_err_t status(httpd_req_t *r){char s[1024];
+static esp_err_t status(httpd_req_t *r){
+    // Only the serialized control HTTP server registers this handler.
+    static char s[1024];
     esp_err_t e=ESP_OK;
     httpd_resp_set_type(r,"text/plain; version=0.0.4");
     // Each complete metric group is independently bounded and sent synchronously.
@@ -727,7 +730,7 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
     }
     METRIC_CHUNK("fastcam_soi_event_config %u\n",(unsigned)(fastcam_driver_integrity_events!=NULL));
     if(fastcam_driver_integrity_events){
-        uint32_t d[82];fastcam_driver_integrity_events(d);
+        static uint32_t d[82];fastcam_driver_integrity_events(d);
         unsigned stored=d[1]<=8?d[1]:8;
         METRIC_CHUNK("fastcam_soi_event_total %u\nfastcam_soi_event_stored %u\n",
             (unsigned)d[0],stored);
@@ -743,6 +746,22 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
                 i,(unsigned)v[8],i,(unsigned)v[9]);
         }
     }
+    METRIC_CHUNK("fastcam_eoi_event_config %u\n",(unsigned)(fastcam_driver_eoi_events!=NULL));
+    if(fastcam_driver_eoi_events){
+        static uint32_t d[66];fastcam_driver_eoi_events(d);
+        unsigned stored=d[1]<=8?d[1]:8;
+        METRIC_CHUNK("fastcam_eoi_event_total %u\nfastcam_eoi_event_stored %u\n",
+            (unsigned)d[0],stored);
+        for(unsigned i=0;i<stored;i++){
+            const uint32_t *v=&d[2+8*i];
+            METRIC_CHUNK("fastcam_eoi_event_%u_length_bytes %u\nfastcam_eoi_event_%u_time_us_low32 %u\n"
+                "fastcam_eoi_event_%u_dma_block_bytes %u\nfastcam_eoi_event_%u_pending_dma %u\n"
+                "fastcam_eoi_event_%u_pending_frames %u\nfastcam_eoi_event_%u_eof_overflows_total %u\n"
+                "fastcam_eoi_event_%u_vsync_overflows_total %u\nfastcam_eoi_event_%u_fb_overflows_total %u\n",
+                i,(unsigned)v[0],i,(unsigned)v[1],i,(unsigned)v[2],i,(unsigned)v[3],
+                i,(unsigned)v[4],i,(unsigned)v[5],i,(unsigned)v[6],i,(unsigned)v[7]);
+        }
+    }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
     
@@ -756,12 +775,12 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
         atomic_load(&pace_overruns),atomic_load(&pace_fallbacks),(unsigned)atomic_load(&video_stack_sampled),atomic_load(&video_stack_low_water));
     
     METRIC_CHUNK(
-        "fastcam_video_stack_config_bytes %u\nfastcam_control_stack_high_water %u\n"
+        "fastcam_video_stack_config_bytes %u\n"
         "fastcam_telemetry_stack_high_water %u\nfastcam_led_stack_high_water %u\n"
         "fastcam_stream_heap_samples %u\nfastcam_stream_heap_start_bytes %u\n"
         "fastcam_stream_heap_after_init_bytes %u\nfastcam_stream_heap_min_bytes %u\n"
         "fastcam_stream_dma_largest_min_bytes %u\n",
-        (unsigned)CONFIG_FC_VIDEO_STACK_BYTES,atomic_load(&control_stack_low_water),
+        (unsigned)CONFIG_FC_VIDEO_STACK_BYTES,
         atomic_load(&telemetry_stack_low_water),atomic_load(&led_stack_low_water),
         atomic_load(&stream_heap_samples),atomic_load(&stream_heap_start),
         atomic_load(&stream_heap_after_init),atomic_load(&stream_heap_min),atomic_load(&stream_dma_largest_min));
@@ -915,6 +934,10 @@ static esp_err_t status(httpd_req_t *r){char s[1024];
             atomic_load(&raw_partial),atomic_load(&raw_errors));
     }
 #endif
+    // Sample this request after the diagnostic formatting, not the preceding request.
+    atomic_store(&control_stack_low_water,(unsigned)uxTaskGetStackHighWaterMark(NULL));
+    if(e==ESP_OK)METRIC_CHUNK("fastcam_control_stack_high_water %u\n",
+        atomic_load(&control_stack_low_water));
     if(e==ESP_OK)e=httpd_resp_send_chunk(r,NULL,0);
 metrics_done:
 #undef METRIC_CHUNK
@@ -1054,7 +1077,10 @@ static esp_err_t capture_extended(httpd_req_t *r){
     char query[24];unsigned seconds=0;
     if(httpd_req_get_url_query_str(r,query,sizeof query)!=ESP_OK || !fc_capture_duration(query,&seconds))
         return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Expected seconds=10..600");
-    return capture_benchmark_run(r,true,seconds);
+    esp_err_t e=capture_benchmark_run(r,true,seconds);
+    // Extended capture runs on the video HTTP server even without MJPEG.
+    sample_video_stack();
+    return e;
 }
 extern const char settings_html_start[] asm("_binary_settings_html_start");
 static esp_err_t home(httpd_req_t *r){
