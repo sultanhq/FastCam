@@ -2,6 +2,7 @@ name: Camera lifecycle experiment
 on:
   push:
     paths:
+      - 'CMakeLists.txt'
       - 'tools/camera_lifecycle.py'
       - 'tests/test_camera_lifecycle.py'
       - 'tests/test_camera_integrity.py'
@@ -24,11 +25,11 @@ jobs:
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
-          python tests/test_camera_lifecycle.py
           # CI-only placeholders keep app_main from returning at the Wi-Fi
           # credential guard, which would discard the HTTP handlers at link time.
           printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="ci-only"' > sdkconfig.ci.defaults
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults;sdkconfig.ci.defaults' set-target esp32
+          FASTCAM_CAMERA_COMPONENT=managed_components/espressif__esp32-camera python tests/test_camera_lifecycle.py
           grep -qx 'CONFIG_FC_SSID="fastcam-ci"' sdkconfig
           grep -qx 'CONFIG_FC_PASSWORD="fastcam-ci-only"' sdkconfig
           grep -qx 'CONFIG_FC_LED_TOKEN="ci-only"' sdkconfig
@@ -43,6 +44,10 @@ jobs:
           python tools/camera_lifecycle.py lifecycle
           python tools/camera_lifecycle.py check-lifecycle
           idf.py build
+          xtensa-esp32-elf-readelf -Ws build/esp32_fastcam.elf > build/lifecycle-symbols.txt
+          for symbol in fastcam_camera_init_deferred fastcam_camera_start_deferred fastcam_driver_recovery; do
+            awk -v symbol="$symbol" '$4 == "FUNC" && $7 != "UND" && $8 == symbol { found=1 } END { exit !found }' build/lifecycle-symbols.txt
+          done
           python tools/camera_lifecycle.py check-lifecycle
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock
@@ -73,8 +78,8 @@ jobs:
           grep -qx 'CONFIG_LWIP_TCP_RTO_TIME=1500' sdkconfig
           grep -qx 'CONFIG_FC_ADAPTIVE_STARTUP=y' sdkconfig
           python tools/jpeg_buffer.py --percent 200
-          python tools/camera_diagnostics.py --integrity
-          python tools/camera_diagnostics.py --integrity --check
+          python tools/camera_diagnostics.py --integrity-events
+          python tools/camera_diagnostics.py --integrity-events --check
           python tools/dma_ring.py --ring-kib 56 --block-kib 8
           python tools/lwip_newreno.py newreno
           python tools/camera_lifecycle.py check-stock
@@ -93,7 +98,7 @@ jobs:
           python tools/camera_lifecycle.py check-lifecycle
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock
-          python tools/camera_diagnostics.py --integrity --check
+          python tools/camera_diagnostics.py --integrity-events --check
           python tools/jpeg_buffer.py --percent 200 --check
           python tools/dma_ring.py --ring-kib 56 --block-kib 8 --check
           python tools/camera_diagnostics.py --contention
