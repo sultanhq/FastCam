@@ -13,6 +13,7 @@ PINS = {
     "driver/cam_hal.c": "768d93ae87c277b101ba97b28a7da8586c8ea509",
     "driver/esp_camera.c": "6fb7a98024f2f79bebee400d1d3450edbbe97867",
     "target/xclk.c": "b8ae9af0ae4f1fb0267a852b00b5952e033ef61e",
+    "sensors/ov2640.c": "7e3d77174d210675c4e7ffabe2c0e1842e64a14c",
 }
 EDITS = {
     "target/esp32/ll_cam.c": [
@@ -75,7 +76,9 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
 #else
     xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
 #endif""",
-         """    BaseType_t task_created;
+         """    fc_recovery_pending = false;
+    ++fc_recovery_epoch;
+    BaseType_t task_created;
 #if CONFIG_CAMERA_CORE0
     task_created = xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
 #elif CONFIG_CAMERA_CORE1
@@ -138,12 +141,206 @@ static int g_xclk_gpio = -1;"""),
 }
 
 
+# v0.8.21.22: keep sensor configuration and DMA ownership separate.
+EDITS["driver/esp_camera.c"] += [
+    ("esp_err_t esp_camera_init(const camera_config_t *config)",
+     "static esp_err_t fc_camera_init(const camera_config_t *config, bool start_capture)"),
+    ("    s_state->sensor.set_pixformat(&s_state->sensor, pix_format);",
+     """    if (s_state->sensor.set_pixformat(&s_state->sensor, pix_format) != 0) {
+        ESP_LOGE(TAG, "Failed to set pixel format");
+        err = ESP_FAIL;
+        goto fail;
+    }"""),
+    ("        s_state->sensor.set_quality(&s_state->sensor, config->jpeg_quality);",
+     """        if (s_state->sensor.set_quality(&s_state->sensor, config->jpeg_quality) != 0) {
+            ESP_LOGE(TAG, "Failed to set JPEG quality");
+            err = ESP_FAIL;
+            goto fail;
+        }"""),
+    ("    cam_start();\n\n    return ESP_OK;",
+     "    if (start_capture) cam_start();\n\n    return ESP_OK;"),
+    ("esp_err_t esp_camera_deinit()",
+     """esp_err_t esp_camera_init(const camera_config_t *config)
+{
+    return fc_camera_init(config, true);
+}
+
+/* One serialized FastCam owner; cam_deinit also handles unstarted capture. */
+esp_err_t fastcam_camera_init_deferred(const camera_config_t *config)
+{
+    return fc_camera_init(config, false);
+}
+
+void fastcam_camera_start_deferred(void)
+{
+    cam_start();
+}
+
+esp_err_t esp_camera_deinit()"""),
+]
+
+EDITS["sensors/ov2640.c"] = [
+    ("""        reg_bank = bank;
+        res = SCCB_Write(sensor->slv_addr, BANK_SEL, bank);""",
+     """        res = SCCB_Write(sensor->slv_addr, BANK_SEL, bank);
+        /* A NACK leaves the actual bank unknown, not the requested bank. */
+        reg_bank = res == 0 ? bank : BANK_MAX;"""),
+    ("""    WRITE_REG_OR_RETURN(BANK_SENSOR, COM7, COM7_SRST);
+    vTaskDelay(10 / portTICK_PERIOD_MS);""",
+     """    /* The static cache survives power-down and driver deinit. */
+    reg_bank = BANK_MAX;
+    ret = write_reg(sensor, BANK_SENSOR, COM7, COM7_SRST);
+    reg_bank = BANK_MAX; /* software reset also invalidates bank selection */
+    if (ret) return ret;
+    vTaskDelay(10 / portTICK_PERIOD_MS);"""),
+    ("""    WRITE_REG_OR_RETURN(BANK_DSP, R_BYPASS, R_BYPASS_DSP_BYPAS);
+    WRITE_REGS_OR_RETURN(regs);
+    WRITE_REGS_OR_RETURN(win_regs);
+    WRITE_REG_OR_RETURN(BANK_SENSOR, CLKRC, c.clk);
+    WRITE_REG_OR_RETURN(BANK_DSP, R_DVP_SP, c.pclk);
+    WRITE_REG_OR_RETURN(BANK_DSP, R_BYPASS, R_BYPASS_DSP_EN);
+
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+    //required when changing resolution
+    set_pixformat(sensor, sensor->pixformat);
+
+    return ret;""",
+     """    if ((ret = write_reg(sensor, BANK_DSP, R_BYPASS, R_BYPASS_DSP_BYPAS)) ||
+        (ret = write_regs(sensor, regs)) ||
+        (ret = write_regs(sensor, win_regs)) ||
+        (ret = write_reg(sensor, BANK_SENSOR, CLKRC, c.clk)) ||
+        (ret = write_reg(sensor, BANK_DSP, R_DVP_SP, c.pclk)) ||
+        (ret = write_reg(sensor, BANK_DSP, R_BYPASS, R_BYPASS_DSP_EN))) {
+        /* Restore the DSP best-effort, but propagate the original failure.
+           No retry or successful frame can hide an incomplete configuration. */
+        reg_bank = BANK_MAX;
+        (void)write_reg(sensor, BANK_DSP, R_BYPASS, R_BYPASS_DSP_EN);
+        reg_bank = BANK_MAX;
+        return ret;
+    }
+
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+    //required when changing resolution
+    return set_pixformat(sensor, sensor->pixformat);"""),
+    ("    sensor->status.framesize = framesize;\n\n\n\n",
+     "    /* Publish the new frame size only after successful programming. */\n\n"),
+    ("    ret = set_window(sensor, mode, offset_x, offset_y, max_x, max_y, w, h);\n    return ret;",
+     """    ret = set_window(sensor, mode, offset_x, offset_y, max_x, max_y, w, h);
+    if (!ret) sensor->status.framesize = framesize;
+    return ret;"""),
+]
+
+EDITS["target/esp32/ll_cam.c"] += [
+    ("""    I2S0.conf.rx_start = 0;
+    I2S_ISR_DISABLE(in_suc_eof);
+    I2S0.in_link.stop = 1;""",
+     """    I2S_ISR_DISABLE(in_suc_eof);
+    I2S0.conf.rx_start = 0;
+    I2S0.in_link.stop = 1;
+    I2S0.int_clr.in_suc_eof = 1;"""),
+    ("    I2S_ISR_ENABLE(in_suc_eof);\n\n    I2S0.conf.rx_reset = 1;",
+     "    I2S_ISR_DISABLE(in_suc_eof);\n\n    I2S0.conf.rx_reset = 1;"),
+    ("    I2S0.in_link.start = 1;\n    I2S0.conf.rx_start = 1;",
+     """    /* Reset/repoint the ring before unmasking its new EOF. */
+    I2S_ISR_ENABLE(in_suc_eof);
+    I2S0.in_link.start = 1;
+    I2S0.conf.rx_start = 1;"""),
+]
+
+EDITS["driver/cam_hal.c"] += [
+    ("static bool cam_start_frame(int * frame_pos)",
+     """/* Serialize the ISR queue producer with fault recovery. The camera
+       task owns state and framebuffer publication, never the ISR. */
+static portMUX_TYPE fc_recovery_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool fc_recovery_pending;
+static volatile uint32_t fc_recovery_epoch;
+static uint32_t fc_recovery_stats[3];
+
+void fastcam_driver_recovery(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_recovery_mux);
+    memcpy(out, fc_recovery_stats, sizeof(fc_recovery_stats));
+    portEXIT_CRITICAL(&fc_recovery_mux);
+}
+
+static void fc_abort_frame(cam_obj_t *cam)
+{
+    portENTER_CRITICAL(&fc_recovery_mux);
+    ll_cam_stop(cam);
+    ++fc_recovery_stats[0];
+    fc_recovery_stats[1] += uxQueueMessagesWaiting(cam->event_queue);
+    xQueueReset(cam->event_queue);
+    cam->state = CAM_STATE_IDLE;
+    ++fc_recovery_epoch;
+    fc_recovery_pending = false;
+    portEXIT_CRITICAL(&fc_recovery_mux);
+}
+
+static bool cam_start_frame(int * frame_pos)"""),
+    ("        if(ll_cam_start(cam_obj, *frame_pos)){",
+     """        portENTER_CRITICAL(&fc_recovery_mux);
+        bool started = !fc_recovery_pending && ll_cam_start(cam_obj, *frame_pos);
+        portEXIT_CRITICAL(&fc_recovery_mux);
+        if(started){"""),
+    ("void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)\n{",
+     """void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
+{
+    uint32_t epoch = fc_recovery_epoch;
+    portENTER_CRITICAL_ISR(&fc_recovery_mux);
+    if (fc_recovery_pending || epoch != fc_recovery_epoch) {
+        ++fc_recovery_stats[2];
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+        return;
+    }"""),
+    ("        ll_cam_stop(cam);\n        cam->state = CAM_STATE_IDLE;\n#if CAM_LOG_SPAM_EVERY_FRAME",
+     """        ll_cam_stop(cam);
+        fc_recovery_pending = true;
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+#if CAM_LOG_SPAM_EVERY_FRAME"""),
+    ("#endif\n    }\n}\n\n//Copy fram from DMA dma_buffer to fram dma_buffer",
+     """#endif
+    } else {
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+    }
+}
+
+//Copy fram from DMA dma_buffer to fram dma_buffer"""),
+    ("        DBG_PIN_SET(1);\n        switch (cam_obj->state)",
+     """        if (fc_recovery_pending) {
+            fc_abort_frame(cam_obj);
+            cnt = 0;
+            continue; /* wait for a new VSYNC, never replay backlog */
+        }
+        DBG_PIN_SET(1);
+        switch (cam_obj->state)"""),
+    ("                            ll_cam_stop(cam_obj);\n                            continue;",
+     "                            fc_abort_frame(cam_obj); /* framebuffer full */\n                            continue;"),
+    ("                            ll_cam_stop(cam_obj);\n                            cam_obj->state = CAM_STATE_IDLE;\n                            continue;",
+     "                            fc_abort_frame(cam_obj); /* DMA slot full */\n                            continue;"),
+    # The two identical SOI rejection branches are handled by a counted edit below.
+    ("                        cam_obj->frames[frame_pos].en = 0;",
+     """                        if (fc_recovery_pending) {
+                            fc_abort_frame(cam_obj);
+                            cnt = 0;
+                            continue; /* incomplete DMA frame must not be published */
+                        }
+                        cam_obj->frames[frame_pos].en = 0;"""),
+]
+# Both PSRAM/non-PSRAM SOI failure paths discard the partial frame and
+# any queued events from it. Do not modify marker validation.
+EDITS["driver/cam_hal.c"].append((
+    "                                ll_cam_stop(cam_obj);\n                                cam_obj->state = CAM_STATE_IDLE;\n                                continue;",
+    "                                fc_abort_frame(cam_obj);\n                                continue;", 2))
+
+
 def transform(path, source, undo=False):
-    for old, new in (reversed(EDITS[path]) if undo else EDITS[path]):
+    for edit in (reversed(EDITS[path]) if undo else EDITS[path]):
+        old, new = edit[:2]
+        count = edit[2] if len(edit) == 3 else 1
         a, b = (new, old) if undo else (old, new)
-        if source.count(a) != 1:
+        if source.count(a) != count:
             raise ValueError(f"Unexpected lifecycle site in {path}; use pristine pinned component")
-        source = source.replace(a, b, 1)
+        source = source.replace(a, b, count)
     return source
 
 
