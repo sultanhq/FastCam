@@ -71,13 +71,16 @@ def wifi_flags(row):
 def memory_flags(row):
     """Conservative warnings, not a guarantee of safe operating headroom."""
     stream = row.get("stream", {})
-    m = stream.get("metrics_after", {})
+    # Capture-only has no stream metrics. Use the actual capture snapshots,
+    # not an empty stream dictionary (which falsely triggered low-control-stack).
+    phase = row if row.get("capture_only") else stream
+    m = phase.get("metrics_after", {})
     flags = []
     for capture in row.get("captures", []):
         if capture.get("heap_samples", 0) > 0 and 0 <= capture.get("heap_min_bytes", 8192) < 8192:
             flags.append("low-capture-heap")
             break
-    before = stream.get("metrics_before", {}).get("fastcam_alloc_failures_total")
+    before = phase.get("metrics_before", {}).get("fastcam_alloc_failures_total")
     after = m.get("fastcam_alloc_failures_total")
     if isinstance(before, (int, float)) and isinstance(after, (int, float)) and after > before:
         flags.append("allocation-failure")
@@ -222,6 +225,7 @@ def run_case(host, token, case, args, folder):
         time.sleep(10)
         row["network_before"] = request(host, "/api/network")
         capture_before = metrics(host)
+        row["metrics_before"] = capture_before
         capture_seconds = getattr(args, "capture_seconds", None)
         if capture_seconds is not None:
             row["capture_sessions"] = []
@@ -247,7 +251,7 @@ def run_case(host, token, case, args, folder):
                                 "counter_delta": counter_delta(session_before, session_after),
                                 "diagnostics": {k: v for k, v in session_after.items()
                                                 if k.startswith(("fastcam_dma_", "fastcam_jpeg_",
-                                                                 "fastcam_soi_event_", "fastcam_frame_queue_"))},
+                                                                 "fastcam_soi_event_", "fastcam_eoi_event_", "fastcam_frame_queue_"))},
                             })
                         except Exception as exc:
                             row["errors"].append(f"capture {i+1} diagnostics: {exc}")
@@ -261,7 +265,8 @@ def run_case(host, token, case, args, folder):
         if row["captures"]:
             row["median_capture_fps"] = statistics.median(c["capture_only_fps"] for c in row["captures"])
         idle(host)
-        row["capture_counters"] = counter_delta(capture_before, metrics(host))
+        row["metrics_after"] = metrics(host)
+        row["capture_counters"] = counter_delta(capture_before, row["metrics_after"])
         if getattr(args, "capture_only", False):
             row["capture_only_completed"] = (len(row["captures"]) == args.captures
                                              and all(c.get("completed") is True for c in row["captures"])
