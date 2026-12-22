@@ -210,6 +210,70 @@ def decode(host, seconds, path):
     return row
 
 
+# Boundary counters are sampled while the camera owner is held. Names describe
+# the intervals, not which driver ISR or sensor register caused a fault.
+PHASE_BOUNDARIES = ("before_init", "after_init", "before_dvp", "after_config", "after_settle",
+                    "capture_start", "capture_end", "before_release", "after_release")
+CAPTURE_PHASES = ("driver_init", "sensor_config", "dvp_config", "settle", "warmup",
+                  "timed_capture", "post_capture", "shutdown")
+PHASE_FAULT_KEYS = ("eof", "vsync", "fb", "soi", "eoi", "timeouts")
+
+
+def capture_phase_deltas(capture):
+    """Return verified per-phase fault deltas; None for older firmware."""
+    if "capture_phase_trace_available" not in capture:
+        return None
+    trace = capture.get("capture_phase_trace")
+    if capture["capture_phase_trace_available"] is not True:
+        raise ValueError("driver phase counters unavailable")
+    if not isinstance(trace, list) or len(trace) != len(PHASE_BOUNDARIES):
+        raise ValueError("incomplete capture phase trace")
+    previous = None
+    result = {}
+    for i, (name, sample) in enumerate(zip(PHASE_BOUNDARIES, trace)):
+        if not isinstance(sample, dict) or sample.get("boundary") != name:
+            raise ValueError("unexpected capture phase boundary")
+        timestamp, counters = sample.get("time_us"), sample.get("counters")
+        if (type(timestamp) is not int or timestamp < 0 or not isinstance(counters, list)
+                or len(counters) != len(PHASE_FAULT_KEYS)
+                or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in counters)):
+            raise ValueError("invalid phase counter or time")
+        if previous is not None:
+            before_time, before_counters = previous
+            if timestamp < before_time or any(a < b for a, b in zip(counters, before_counters)):
+                raise ValueError("phase counters or time regressed")
+            delta = dict(zip(PHASE_FAULT_KEYS, (a-b for a, b in zip(counters, before_counters))))
+            result[CAPTURE_PHASES[i-1]] = {
+                "start_us": before_time, "end_us": timestamp, "faults": delta}
+        previous = timestamp, counters
+    measured = result["timed_capture"]["faults"]
+    if any(capture.get("driver_" + k) != measured[k] for k in PHASE_FAULT_KEYS):
+        raise ValueError("timed capture counter mismatch")
+    return result
+
+
+def eoi_event_phases(phases, metrics_after):
+    """Correlate bounded low-32 timestamps with the nearest phase interval.
+    Boundary sampling is not atomic with the event, so this is diagnostic only.
+    """
+    result = []
+    if not phases:
+        return result
+    first = phases[CAPTURE_PHASES[0]]["start_us"]
+    count = metrics_after.get("fastcam_eoi_event_stored", 0)
+    if not isinstance(count, (int, float)) or count not in range(9):
+        return result
+    for i in range(int(count)):
+        raw = metrics_after.get(f"fastcam_eoi_event_{i}_time_us_low32")
+        if not isinstance(raw, (int, float)) or not 0 <= raw < 2**32 or int(raw) != raw:
+            continue
+        timestamp = first + (int(raw) - first) % (2**32)
+        phase = next((name for name, p in phases.items()
+                      if p["start_us"] <= timestamp < p["end_us"]), "outside_trace")
+        result.append({"index": i, "time_us": timestamp, "phase": phase})
+    return result
+
+
 def run_case(host, token, case, args, folder):
     r, q, clock, fps = case
     label = f"{NAMES[r]}-Q{q}-{clock}MHz-{fps}fps"
@@ -240,6 +304,14 @@ def run_case(host, token, case, args, folder):
                     else:
                         capture = request(host, "/api/benchmark", token)
                     row["captures"].append(capture)
+                    phases = None
+                    if capture_seconds is not None:
+                        try:
+                            phases = capture_phase_deltas(capture)
+                            if phases is not None:
+                                capture["phase_deltas"] = phases
+                        except ValueError as exc:
+                            row["errors"].append(f"capture {i+1} phase trace: {exc}")
                     if capture_seconds is not None:
                         # Preserve this session before the next camera claim resets the
                         # driver gauges. Never retry an already completed capture.
@@ -248,6 +320,7 @@ def run_case(host, token, case, args, folder):
                             session_after = metrics(host)
                             row["capture_sessions"].append({
                                 "capture_index": i + 1,
+                                "eoi_event_phases": eoi_event_phases(phases, session_after),
                                 "counter_delta": counter_delta(session_before, session_after),
                                 "diagnostics": {k: v for k, v in session_after.items()
                                                 if k.startswith(("fastcam_dma_", "fastcam_jpeg_",
@@ -365,6 +438,15 @@ def summary(rows):
         stream_rate = fault_rate(counters, counters.get("fastcam_frames_total"))
         if cap_rate is not None:
             lines.append(f"  Capture fault events/1000 delivered frames: {cap_rate:.2f}")
+        traces = [c["phase_deltas"] for c in row.get("captures", []) if "phase_deltas" in c]
+        if traces:
+            lines.append(f"  Verified phase traces: {len(traces)}/{len(row['captures'])}")
+            for phase in CAPTURE_PHASES:
+                totals = {key: sum(t[phase]["faults"][key] for t in traces)
+                          for key in PHASE_FAULT_KEYS}
+                lines.append("    " + phase + ": " +
+                             ", ".join(f"{key}={value}" for key, value in totals.items()))
+
         if stream_rate is not None:
             lines.append(f"  Stream fault events/1000 server-sent frames: {stream_rate:.2f}")
         startup = startup_detail(row)

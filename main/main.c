@@ -527,7 +527,30 @@ static atomic_uint camera_claims=0,camera_open_ok=0,camera_init_errors=0;
 static atomic_uint camera_xclk_errors=0,camera_sensor_errors=0,camera_config_errors=0;
 static atomic_uint camera_warmup_errors=0,camera_deinit_errors=0,camera_releases=0;
 static atomic_int camera_last_error=0;
-static esp_err_t camera_open(unsigned initial_quality);
+// Extended capture only: retain boot-lifetime counter snapshots at explicit
+// owner-held boundaries. No work in the DMA ISR or per-frame hot path.
+typedef enum {
+    FC_PHASE_BEFORE_INIT, FC_PHASE_AFTER_INIT, FC_PHASE_BEFORE_DVP, FC_PHASE_AFTER_CONFIG,
+    FC_PHASE_AFTER_SETTLE, FC_PHASE_CAPTURE_START, FC_PHASE_CAPTURE_END,
+    FC_PHASE_BEFORE_RELEASE, FC_PHASE_AFTER_RELEASE, FC_PHASE_COUNT
+} fc_capture_phase_t;
+typedef struct {
+    int64_t time_us;
+    uint32_t counters[9];
+} fc_capture_phase_sample_t;
+typedef struct {
+    fc_capture_phase_sample_t samples[FC_PHASE_COUNT];
+} fc_capture_trace_t;
+static const char *const capture_phase_names[FC_PHASE_COUNT]={
+    "before_init","after_init","before_dvp","after_config","after_settle",
+    "capture_start","capture_end","before_release","after_release"
+};
+static void capture_phase_sample(fc_capture_trace_t *trace,fc_capture_phase_t phase){
+    if(!trace)return;
+    trace->samples[phase].time_us=esp_timer_get_time();
+    if(fastcam_driver_stats)fastcam_driver_stats(trace->samples[phase].counters);
+}
+static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace);
 static void camera_close_driver(void){
     esp_err_t e=esp_camera_deinit();
     if(e!=ESP_OK){
@@ -537,7 +560,7 @@ static void camera_close_driver(void){
 }
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
-static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
+static esp_err_t fc_claim_mode(bool mjpeg,fc_capture_trace_t *trace){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
     unsigned initial_quality=(unsigned)active.quality;
 #ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
     initial_quality=fc_adaptive_link_seed(mjpeg,(unsigned)active.resolution,
@@ -556,7 +579,7 @@ static esp_err_t fc_claim_mode(bool mjpeg){bool expected=false;if(!atomic_compar
     (void)mjpeg;
 #endif
     atomic_fetch_add(&camera_claims,1);
-    esp_err_t e=camera_open(initial_quality);
+    esp_err_t e=camera_open(initial_quality,trace);
     if(e!=ESP_OK){
         atomic_store(&camera_last_error,e);
         ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));
@@ -569,11 +592,14 @@ atomic_store(&header_avg,0);atomic_store(&payload_avg,0);atomic_store(&trailer_a
 atomic_store(&pace_wait_avg,0);atomic_store(&pace_overshoot_avg,0);atomic_store(&pace_samples,0);
 atomic_store(&pace_overruns,0);atomic_store(&pace_fallbacks,0);
 return ESP_OK;}
-esp_err_t fc_claim(void){return fc_claim_mode(false);}
-void fc_release(void){
+esp_err_t fc_claim(void){return fc_claim_mode(false,NULL);}
+static void fc_release_traced(fc_capture_trace_t *trace){
+    capture_phase_sample(trace,FC_PHASE_BEFORE_RELEASE);
     camera_close_driver();camera_idle();
+    capture_phase_sample(trace,FC_PHASE_AFTER_RELEASE);
     atomic_fetch_add(&camera_releases,1);atomic_store(&busy,false);
 }
+void fc_release(void){fc_release_traced(NULL);}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
 static void pace_tick(uint32_t left){
     if(left){TickType_t t=pdMS_TO_TICKS((left+999)/1000);vTaskDelay(t?t:1);}
@@ -973,7 +999,7 @@ static esp_err_t claim_error(httpd_req_t *r,esp_err_t e){
     }
     httpd_resp_set_status(r,"503 Service Unavailable");
     char message[96];
-    snprintf(message,sizeof message,"Camera initialization failed: %s",esp_err_to_name(e));
+    snprintf(message,sizeof message,"Camera initialization failed: %s (0x%x)",esp_err_to_name(e),(unsigned)e);
     return httpd_resp_sendstr(r,message);
 }
 static esp_err_t snapshot(httpd_req_t *r){
@@ -989,12 +1015,17 @@ static esp_err_t snapshot(httpd_req_t *r){
 // Capture-only benchmark: no video transport, no JPEG parsing, no payload transmission.
 // Run with all video clients disconnected, under the same scene and settings.
 static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned seconds){
-    esp_err_t claimed=fc_claim();if(claimed!=ESP_OK)return claim_error(r,claimed);
+    // Only the serialized video HTTP server calls the extended handler.
+    // Static scratch avoids consuming the already measured video task stack.
+    // Legacy short captures on the control server never touch this storage.
+    static fc_capture_trace_t extended_trace;
+    fc_capture_trace_t *trace=extended?&extended_trace:NULL;
+    if(trace)memset(trace,0,sizeof(*trace));
+    esp_err_t claimed=fc_claim_mode(false,trace);if(claimed!=ESP_OK)return claim_error(r,claimed);
     unsigned count=0,failed=0;uint64_t bytes=0;
     unsigned heap_min=0,heap_samples=0;
     int64_t next_heap_sample=0;
-    uint32_t driver_start[9]={0},driver_end[9]={0};
-    if(extended && fastcam_driver_stats)fastcam_driver_stats(driver_start);
+    capture_phase_sample(trace,FC_PHASE_CAPTURE_START);
     unsigned width=0,height=0;size_t max_jpeg=0;
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     fc_frame_timing_t timing={0};
@@ -1019,7 +1050,7 @@ static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned sec
     int64_t elapsed=esp_timer_get_time()-start;
     bool completed=extended && !failed && elapsed>=(int64_t)seconds*1000000 &&
         atomic_load(&settings_generation)==active_generation;
-    if(extended && fastcam_driver_stats)fastcam_driver_stats(driver_end);
+    capture_phase_sample(trace,FC_PHASE_CAPTURE_END);
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     // Read only after the timed interval, while the benchmark owns the camera.
     sensor_t *sensor=esp_camera_sensor_get();
@@ -1040,7 +1071,7 @@ static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned sec
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     const fc_settings_t measured=active;
 #endif
-    fc_release();
+    fc_release_traced(trace);
     httpd_resp_set_type(r,"application/json");httpd_resp_set_hdr(r,"Cache-Control","no-store");
     esp_err_t e=ESP_OK;int n;
 #define CAPTURE_CHUNK(...) do { \
@@ -1050,11 +1081,25 @@ static esp_err_t capture_benchmark_run(httpd_req_t *r,bool extended,unsigned sec
 } while(0)
     CAPTURE_CHUNK("{\"frames\":%u,\"failed\":%u,\"seconds\":%.3f,\"capture_only_fps\":%.3f,\"mean_jpeg_bytes\":%u,\"max_jpeg_bytes\":%u,\"width\":%u,\"height\":%u,\"xclk_configured_hz\":%u,\"cpu_mhz\":%d",count,failed,elapsed/1000000.0,elapsed>0?count*1000000.0/elapsed:0.0,count?(unsigned)(bytes/count):0,(unsigned)max_jpeg,width,height,actual_xclk,CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     if(extended){
+        const uint32_t *driver_start=trace->samples[FC_PHASE_CAPTURE_START].counters;
+        const uint32_t *driver_end=trace->samples[FC_PHASE_CAPTURE_END].counters;
         CAPTURE_CHUNK(",\"requested_seconds\":%u,\"completed\":%s,\"heap_samples\":%u,\"heap_min_bytes\":%u,\"driver_counters_available\":%s,\"driver_eof\":%u,\"driver_vsync\":%u,\"driver_fb\":%u,\"driver_soi\":%u,\"driver_eoi\":%u,\"driver_timeouts\":%u",
             seconds,completed?"true":"false",heap_samples,heap_min,fastcam_driver_stats?"true":"false",
             (unsigned)(driver_end[0]-driver_start[0]),(unsigned)(driver_end[1]-driver_start[1]),
             (unsigned)(driver_end[2]-driver_start[2]),(unsigned)(driver_end[3]-driver_start[3]),
             (unsigned)(driver_end[4]-driver_start[4]),(unsigned)(driver_end[5]-driver_start[5]));
+        CAPTURE_CHUNK(",\"capture_phase_trace_available\":%s,\"capture_phase_trace\":[",
+            fastcam_driver_stats?"true":"false");
+        if(fastcam_driver_stats){
+            for(unsigned i=0;i<FC_PHASE_COUNT;i++){
+                const fc_capture_phase_sample_t *v=&trace->samples[i];
+                CAPTURE_CHUNK("%s{\"boundary\":\"%s\",\"time_us\":%" PRId64 ",\"counters\":[%u,%u,%u,%u,%u,%u]}",
+                    i?",":"",capture_phase_names[i],v->time_us,
+                    (unsigned)v->counters[0],(unsigned)v->counters[1],(unsigned)v->counters[2],
+                    (unsigned)v->counters[3],(unsigned)v->counters[4],(unsigned)v->counters[5]);
+            }
+        }
+        CAPTURE_CHUNK("]");
     }
 #ifdef CONFIG_FC_TIMING_DIAGNOSTICS
     CAPTURE_CHUNK(",\"xclk_mhz\":%d,\"fps_cap\":%d,\"buffers\":%d,\"trim_lines_requested\":%d,\"timestamp_intervals\":%u,\"timestamp_invalid\":%u,\"sensor_timestamp_fps\":%.3f,\"frame_interval_min_us\":%" PRId64 ",\"frame_interval_max_us\":%" PRId64 ",\"frame_interval_mean_us\":%.1f,\"registers\":{",(int)measured.xclk,(int)measured.fps,CONFIG_FC_BUFFERS,0,timing.intervals,timing.invalid,timing.total>0?timing.intervals*1000000.0/timing.total:0.0,timing.min,timing.max,timing.intervals?(double)timing.total/timing.intervals:0.0);
@@ -1438,7 +1483,7 @@ static void sample_startup_heap(const fc_adaptive_t *policy,uint64_t now){
 #endif
 static esp_err_t mjpeg(httpd_req_t *r){
     unsigned before_init=internal_free();
-    esp_err_t claimed=fc_claim_mode(true);
+    esp_err_t claimed=fc_claim_mode(true,NULL);
     if(claimed!=ESP_OK){
         esp_err_t e=claim_error(r,claimed);
         sample_video_stack();
@@ -1866,11 +1911,13 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
         ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));
     }
 }
-static esp_err_t camera_open(unsigned initial_quality){
+static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=(int)initial_quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
+    capture_phase_sample(trace,FC_PHASE_BEFORE_INIT);
     esp_err_t err=esp_camera_init(&c);
-    if(err!=ESP_OK){atomic_fetch_add(&camera_init_errors,1);return err;}
+    if(err!=ESP_OK){atomic_fetch_add(&camera_init_errors,1);ESP_LOGE(TAG,"Driver init failed: %s (0x%x)",esp_err_to_name(err),(unsigned)err);return err;}
+    capture_phase_sample(trace,FC_PHASE_AFTER_INIT);
     if(active.xclk>20){
     // LEDC reports the configured average frequency, not measured pulse widths.
     uint32_t actual=ledc_get_freq(LEDC_LOW_SPEED_MODE,LEDC_TIMER_0);
@@ -1897,6 +1944,7 @@ static esp_err_t camera_open(unsigned initial_quality){
     rc |= sensor->set_hmirror(sensor,active.hmirror);
     rc |= sensor->set_vflip(sensor,active.vflip);
     if(rc){atomic_fetch_add(&camera_config_errors,1);ESP_LOGE(TAG,"Sensor colour/exposure configuration failed");camera_close_driver();return ESP_FAIL;}
+    capture_phase_sample(trace,FC_PHASE_BEFORE_DVP);
 #if CONFIG_FC_UXGA_DVP_DIVIDER > 0
     if(active.resolution==4 && active.xclk==24){
         int result=fc_uxga_dvp_divider(sensor,CONFIG_FC_UXGA_DVP_DIVIDER);
@@ -1908,8 +1956,10 @@ static esp_err_t camera_open(unsigned initial_quality){
         ESP_LOGI(TAG,"Experimental UXGA DVP divider: %d",CONFIG_FC_UXGA_DVP_DIVIDER);
     }
 #endif
+    capture_phase_sample(trace,FC_PHASE_AFTER_CONFIG);
     // Allow auto-exposure and white balance to converge and discard buffered startup frames.
     vTaskDelay(pdMS_TO_TICKS(1000));
+    capture_phase_sample(trace,FC_PHASE_AFTER_SETTLE);
     for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
     return ESP_OK;
 }
