@@ -585,6 +585,93 @@ int main(void){
             self.assertIn("capture_only_completed", qm.summary([row]))
             self.assertIn("1/1 capture-only windows completed", qm.repeat_summary([[row]]))
 
+    def test_phase_trace_distinguishes_startup_and_timed_faults(self):
+        # Arrange - an EOI burst during configuration, a SOI during the timed
+        # window, and an additional EOI after timed capture.
+        base = 2**32 - 100
+        cumulative = [
+            [0,0,0,0,0,0], [0,0,0,0,2,0], [0,0,0,0,12,0],
+            [0,0,0,0,12,0], [0,0,0,0,14,0], [0,0,0,0,14,0], [0,0,0,1,14,0],
+            [0,0,0,1,15,0], [0,0,0,1,15,0]]
+        capture = {"capture_phase_trace_available": True,
+                   "capture_phase_trace": [
+                       {"boundary": name, "time_us": base+i*100, "counters": counts}
+                       for i,(name,counts) in enumerate(zip(qm.PHASE_BOUNDARIES,cumulative))],
+                   **{"driver_"+key: value for key,value in
+                      zip(qm.PHASE_FAULT_KEYS,[0,0,0,1,0,0])}}
+        # Act
+        phases = qm.capture_phase_deltas(capture)
+        # Assert - do not silently count startup events as sustained corruption.
+        self.assertEqual(phases["driver_init"]["faults"]["eoi"], 2)
+        self.assertEqual(phases["sensor_config"]["faults"]["eoi"], 10)
+        self.assertEqual(phases["dvp_config"]["faults"]["eoi"], 0)
+        self.assertEqual(phases["settle"]["faults"]["eoi"], 2)
+        self.assertEqual(phases["timed_capture"]["faults"]["eoi"], 0)
+        self.assertEqual(phases["timed_capture"]["faults"]["soi"], 1)
+        self.assertEqual(phases["post_capture"]["faults"]["eoi"], 1)
+        # Act - low-32 event timestamps must map across the wrap.
+        events = qm.eoi_event_phases(phases, {"fastcam_eoi_event_stored": 3.0,
+                  "fastcam_eoi_event_0_time_us_low32": float(2**32-50),
+                  "fastcam_eoi_event_1_time_us_low32": 50.0,
+                  "fastcam_eoi_event_2_time_us_low32": 999.0})
+        # Assert
+        self.assertEqual([e["phase"] for e in events],
+                         ["driver_init", "sensor_config", "outside_trace"])
+        row = {"label":"UXGA", "errors":[], "capture_only":True,
+               "captures":[dict(capture, phase_deltas=phases)]}
+        self.assertIn("Verified phase traces: 1/1", qm.summary([row]))
+        self.assertIn("sensor_config: eof=0, vsync=0, fb=0, soi=0, eoi=10", qm.summary([row]))
+
+    def test_phase_trace_missing_malformed_and_mismatch_fail_closed(self):
+        # Arrange - older firmware has no trace; new firmware must verify it.
+        self.assertIsNone(qm.capture_phase_deltas({}))
+        capture = {"capture_phase_trace_available": True,
+                   "capture_phase_trace": [
+                       {"boundary": name, "time_us": i*100, "counters": [0]*6}
+                       for i,name in enumerate(qm.PHASE_BOUNDARIES)],
+                   **{"driver_"+k:0 for k in qm.PHASE_FAULT_KEYS}}
+        # Act / Assert - counter mismatch, reset, invalid sequence and unavailable
+        # diagnostics all remain unverified, never a synthetic zero.
+        self.assertIsNotNone(qm.capture_phase_deltas(capture))
+        capture["driver_eoi"] = 1
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            qm.capture_phase_deltas(capture)
+        capture["driver_eoi"] = 0
+        capture["capture_phase_trace"][2]["counters"][4] = 1
+        with self.assertRaisesRegex(ValueError, "regressed"):
+            qm.capture_phase_deltas(capture)
+        capture["capture_phase_trace"][2]["counters"][4] = 0
+        capture["capture_phase_trace"][2]["boundary"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            qm.capture_phase_deltas(capture)
+        capture["capture_phase_trace_available"] = False
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            qm.capture_phase_deltas(capture)
+
+    def test_invalid_capture_phase_trace_preserves_capture_and_failure(self):
+        from types import SimpleNamespace
+        # Arrange - camera delivers a timed capture but trace is malformed.
+        case = (4,8,24,15)
+        settings = dict(zip(qm.FIELDS,case))
+        response = {"frames":150, "completed":True, "capture_only_fps":15,
+                    "capture_phase_trace_available":True, "capture_phase_trace":[]}
+        args = SimpleNamespace(captures=1,capture_seconds=10,capture_only=True,seconds=30)
+        metric = dict.fromkeys(qm.DIAG_KEYS,0)
+        metric.update(fastcam_uptime_seconds=100,fastcam_frames_total=0,
+                      fastcam_failed_frames_total=0,fastcam_jpeg_kib_total=0)
+        with tempfile.TemporaryDirectory() as folder, patch.object(qm,"idle"), \
+                patch.object(qm.time,"sleep"), patch.object(qm,"decode") as decode, \
+                patch.object(qm,"request",side_effect=[settings,{},response,{},settings]) as req, \
+                patch.object(qm,"metrics",return_value=metric):
+            # Act
+            row = qm.run_case("camera.local","test",case,args,Path(folder))
+            # Assert - preserve the measurement, no retry or streaming, fail closed.
+            self.assertEqual(len(row["captures"]),1)
+            self.assertEqual(req.call_count,5)
+            self.assertFalse(row["capture_only_completed"])
+            self.assertIn("phase trace: incomplete",row["errors"][0])
+            decode.assert_not_called()
+
     def test_capture_heap_guard(self):
         # Arrange / Act / Assert - timed capture heap is checked without a stream.
         self.assertIn("low-capture-heap", qm.memory_flags(
