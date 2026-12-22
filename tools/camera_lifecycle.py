@@ -76,8 +76,8 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
 #else
     xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
 #endif""",
-         """    fc_recovery_pending = false;
-    ++fc_recovery_epoch;
+         """    __atomic_store_n(&fc_recovery_pending, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&fc_recovery_epoch, fc_epoch() + 1, __ATOMIC_RELAXED);
     BaseType_t task_created;
 #if CONFIG_CAMERA_CORE0
     task_created = xTaskCreatePinnedToCore(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle, 0);
@@ -252,8 +252,18 @@ EDITS["driver/cam_hal.c"] += [
      """/* Serialize the ISR queue producer with fault recovery. The camera
        task owns state and framebuffer publication, never the ISR. */
 static portMUX_TYPE fc_recovery_mux = portMUX_INITIALIZER_UNLOCKED;
-static volatile bool fc_recovery_pending;
-static volatile uint32_t fc_recovery_epoch;
+static uint32_t fc_recovery_pending;
+static uint32_t fc_recovery_epoch;
+/* Aligned relaxed 32-bit loads/stores; the mux serializes transitions.
+   No atomic read-modify-write or library call is needed in the ISR. */
+static inline __attribute__((always_inline)) bool fc_recovery_requested(void)
+{
+    return __atomic_load_n(&fc_recovery_pending, __ATOMIC_RELAXED) != 0;
+}
+static inline __attribute__((always_inline)) uint32_t fc_epoch(void)
+{
+    return __atomic_load_n(&fc_recovery_epoch, __ATOMIC_RELAXED);
+}
 static uint32_t fc_recovery_stats[3];
 
 void fastcam_driver_recovery(uint32_t *out)
@@ -271,30 +281,30 @@ static void fc_abort_frame(cam_obj_t *cam)
     fc_recovery_stats[1] += uxQueueMessagesWaiting(cam->event_queue);
     xQueueReset(cam->event_queue);
     cam->state = CAM_STATE_IDLE;
-    ++fc_recovery_epoch;
-    fc_recovery_pending = false;
+    __atomic_store_n(&fc_recovery_epoch, fc_epoch() + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&fc_recovery_pending, 0, __ATOMIC_RELAXED);
     portEXIT_CRITICAL(&fc_recovery_mux);
 }
 
 static bool cam_start_frame(int * frame_pos)"""),
     ("        if(ll_cam_start(cam_obj, *frame_pos)){",
      """        portENTER_CRITICAL(&fc_recovery_mux);
-        bool started = !fc_recovery_pending && ll_cam_start(cam_obj, *frame_pos);
+        bool started = !fc_recovery_requested() && ll_cam_start(cam_obj, *frame_pos);
         portEXIT_CRITICAL(&fc_recovery_mux);
         if(started){"""),
     ("void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)\n{",
      """void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)
 {
-    uint32_t epoch = fc_recovery_epoch;
+    uint32_t epoch = fc_epoch();
     portENTER_CRITICAL_ISR(&fc_recovery_mux);
-    if (fc_recovery_pending || epoch != fc_recovery_epoch) {
+    if (fc_recovery_requested() || epoch != fc_epoch()) {
         ++fc_recovery_stats[2];
         portEXIT_CRITICAL_ISR(&fc_recovery_mux);
         return;
     }"""),
     ("        ll_cam_stop(cam);\n        cam->state = CAM_STATE_IDLE;\n#if CAM_LOG_SPAM_EVERY_FRAME",
      """        ll_cam_stop(cam);
-        fc_recovery_pending = true;
+        __atomic_store_n(&fc_recovery_pending, 1, __ATOMIC_RELAXED);
         portEXIT_CRITICAL_ISR(&fc_recovery_mux);
 #if CAM_LOG_SPAM_EVERY_FRAME"""),
     ("#endif\n    }\n}\n\n//Copy fram from DMA dma_buffer to fram dma_buffer",
@@ -306,7 +316,7 @@ static bool cam_start_frame(int * frame_pos)"""),
 
 //Copy fram from DMA dma_buffer to fram dma_buffer"""),
     ("        DBG_PIN_SET(1);\n        switch (cam_obj->state)",
-     """        if (fc_recovery_pending) {
+     """        if (fc_recovery_requested()) {
             fc_abort_frame(cam_obj);
             cnt = 0;
             continue; /* wait for a new VSYNC, never replay backlog */
@@ -319,7 +329,7 @@ static bool cam_start_frame(int * frame_pos)"""),
      "                            fc_abort_frame(cam_obj); /* DMA slot full */\n                            continue;"),
     # The two identical SOI rejection branches are handled by a counted edit below.
     ("                        cam_obj->frames[frame_pos].en = 0;",
-     """                        if (fc_recovery_pending) {
+     """                        if (fc_recovery_requested()) {
                             fc_abort_frame(cam_obj);
                             cnt = 0;
                             continue; /* incomplete DMA frame must not be published */
