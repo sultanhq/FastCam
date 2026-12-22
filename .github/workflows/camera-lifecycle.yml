@@ -2,6 +2,7 @@ name: Camera lifecycle experiment
 on:
   push:
     paths:
+      - 'CMakeLists.txt'
       - 'tools/camera_lifecycle.py'
       - 'tests/test_camera_lifecycle.py'
       - 'tests/test_camera_integrity.py'
