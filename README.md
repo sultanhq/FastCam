@@ -22,6 +22,8 @@ The undo command is only necessary if the local driver was modified. Keep the kn
 
 ## Home Assistant / Frigate
 
+The current firmware is the standalone ESP-IDF target. Native ESPHome support (external component, YAML, native API/entities and OTA) is tracked separately in [dual-target Epic #30](https://github.com/sultanhq/FastCam/issues/30); it is not yet a buildable firmware target. The existing HACS integration and HA YAML controls below are not an ESPHome port. See [v23 boundary experiment](docs/CAMERA_BOUNDARY.md) for the ongoing standalone hardware qualification work.
+
 See [HA setup](homeassistant/README.md). Video uses native HTTP MJPEG, not a second stream. Frigate can ingest with HTTP MJPEG input preset; recording compatibility may require encoding on the Frigate host. FastCam does not do that encoding, and no Nimbus gateway is needed. When Frigate owns video, HA controls still work; HA direct live view requires releasing the single active stream first.
 
 ## Performance
