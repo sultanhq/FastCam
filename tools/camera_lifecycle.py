@@ -344,6 +344,9 @@ EDITS["driver/cam_hal.c"].append((
 
 
 def transform(path, source, undo=False):
+    from camera_boundary import MARKER, EVENT_MARKER, transform as boundary
+    if path == "driver/cam_hal.c" and undo and MARKER in source:
+        source = boundary(source, undo=True)
     for edit in (reversed(EDITS[path]) if undo else EDITS[path]):
         old, new = edit[:2]
         count = edit[2] if len(edit) == 3 else 1
@@ -351,6 +354,8 @@ def transform(path, source, undo=False):
         if source.count(a) != count:
             raise ValueError(f"Unexpected lifecycle site in {path}; use pristine pinned component")
         source = source.replace(a, b, count)
+    if path == "driver/cam_hal.c" and not undo and EVENT_MARKER in source:
+        source = boundary(source)
     return source
 
 
@@ -370,7 +375,14 @@ def inspect(root):
     states, changes = set(), {}
     for path, expected in PINS.items():
         current = (root / path).read_bytes().decode("utf-8")
-        if git_blob_sha(normalize(path, current)) == expected:
+        # The optional boundary layer deliberately changes diagnostic anchors.
+        # Test stock form first; if normalization refuses, only an exact
+        # reversible lifecycle transformation and upstream hash can authorize it.
+        try:
+            is_stock = git_blob_sha(normalize(path, current)) == expected
+        except ValueError:
+            is_stock = False
+        if is_stock:
             original = current
             states.add("stock")
         else:
