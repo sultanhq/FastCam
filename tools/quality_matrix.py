@@ -36,6 +36,8 @@ DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_tot
              "fastcam_stream_capture_failures_total", "fastcam_stream_write_failures_total")
 
 
+BOUNDARY_COUNTER = "fastcam_dma_stale_boundary_events_total"
+
 WIFI_COUNTERS = ("fastcam_wifi_associations_total", "fastcam_wifi_reconnections_total",
                  "fastcam_wifi_disconnects_total", "fastcam_wifi_ap_changes_total",
                  "fastcam_wifi_connect_errors_total")
@@ -154,7 +156,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -364,9 +366,12 @@ def integrity_flags(row):
         phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
     for phase, counters in phases:
         driver = DIAG_KEYS[:6]
-        if any(counters.get(k, 0) > 0 for k in driver):
+        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER,)):
             flags.append(phase + "-integrity")
-        if any(k not in counters for k in driver):
+        evidence = row if phase == "capture" else row.get("stream", {})
+        boundary_expected = any(evidence.get(side, {}).get("fastcam_dma_boundary_config") == 1
+                                for side in ("metrics_before", "metrics_after"))
+        if any(k not in counters for k in driver) or (boundary_expected and BOUNDARY_COUNTER not in counters):
             flags.append(phase + "-integrity-unverified")
     return flags
 
@@ -376,7 +381,7 @@ def fault_rate(counters, frames):
     driver = DIAG_KEYS[:6]
     if not isinstance(frames, (int, float)) or frames <= 0 or any(k not in counters for k in driver):
         return None
-    return 1000 * sum(counters[k] for k in driver) / frames
+    return 1000 * (sum(counters[k] for k in driver) + counters.get(BOUNDARY_COUNTER, 0)) / frames
 
 
 def startup_detail(row):
@@ -434,6 +439,10 @@ def summary(rows):
         capture_diag = ", ".join(f"{k.removeprefix('fastcam_').removesuffix('_total')}={capture.get(k, '-')}"
                                  for k in DIAG_KEYS[:6])
         lines.append("  Capture-only: " + capture_diag)
+        if BOUNDARY_COUNTER in capture:
+            lines.append(f"  Stale DMA boundary events rejected: {capture[BOUNDARY_COUNTER]}")
+        if BOUNDARY_COUNTER in counters:
+            lines.append(f"  Stream stale DMA boundary events rejected: {counters[BOUNDARY_COUNTER]}")
         cap_rate = fault_rate(capture, sum(c.get("frames", 0) for c in row.get("captures", [])))
         stream_rate = fault_rate(counters, counters.get("fastcam_frames_total"))
         if cap_rate is not None:
@@ -591,3 +600,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
