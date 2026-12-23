@@ -620,7 +620,26 @@ int main(void){
         row = {"label":"UXGA", "errors":[], "capture_only":True,
                "captures":[dict(capture, phase_deltas=phases)]}
         self.assertIn("Verified phase traces: 1/1", qm.summary([row]))
+        self.assertEqual(qm.phase_fault_summary(row["captures"]),
+                         {"startup": 14, "timed": 1, "after_timed": 1})
+        self.assertIsNone(qm.phase_fault_summary([row["captures"][0], {}]))
+
         self.assertIn("sensor_config: eof=0, vsync=0, fb=0, soi=0, eoi=10", qm.summary([row]))
+
+    def test_arm_summary_rejects_incomplete_or_inconsistent_histogram(self):
+        # Arrange
+        fields = {"config":1,"samples":3,"le250_us":1,"250_to_500_us":0,
+                  "500_to_1000_us":0,"1000_to_2000_us":0,"2000_to_3000_us":2,
+                  "gt3000_us":0,"peak_us":2300,"sender_to_dequeue_peak_us":100,
+                  "dequeue_to_lock_peak_us":2200,"lock_wait_peak_us":1,
+                  "start_peak_us":3,"tail_copy_peak_us":40}
+        session = {"diagnostics":{"fastcam_dma_arm_"+k:v for k,v in fields.items()}}
+        # Act / Assert - sums per claim, not boot deltas
+        self.assertIn("6 samples, >2ms=4", qm.arm_summary([session, session]))
+        self.assertIn("incomplete", qm.arm_summary([session, {}]))
+        session["diagnostics"]["fastcam_dma_arm_samples"] = 4
+        self.assertIn("invalid", qm.arm_summary([session]))
+        self.assertIsNone(qm.arm_summary([{}]))
 
     def test_phase_trace_missing_malformed_and_mismatch_fail_closed(self):
         # Arrange - older firmware has no trace; new firmware must verify it.

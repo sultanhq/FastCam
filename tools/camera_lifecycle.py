@@ -241,7 +241,9 @@ EDITS["target/esp32/ll_cam.c"] += [
     ("    I2S_ISR_ENABLE(in_suc_eof);\n\n    I2S0.conf.rx_reset = 1;",
      "    I2S_ISR_DISABLE(in_suc_eof);\n\n    I2S0.conf.rx_reset = 1;"),
     ("    I2S0.in_link.start = 1;\n    I2S0.conf.rx_start = 1;",
-     """    /* Reset/repoint the ring before unmasking its new EOF. */
+     """    /* Reset/repoint the ring before unmasking its new EOF.
+       Discard any EOF latched during reset while RX is still stopped. */
+    I2S0.int_clr.in_suc_eof = 1;
     I2S_ISR_ENABLE(in_suc_eof);
     I2S0.in_link.start = 1;
     I2S0.conf.rx_start = 1;"""),

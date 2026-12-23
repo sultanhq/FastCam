@@ -71,3 +71,69 @@ Inspect all capture session metrics and exact firmware identity, compare
 boundary samples and old error totals (new stale events are separate). Run
 single-client streaming and decode tests only after the capture-only
 comparison. No qualification or physical fix claim from source tests alone.
+
+## v0.8.21.24 — shorten the DMA restart critical path
+
+The v23 controlled Q8 UXGA 3 x 60 s per mode lit/dark evidence completed
+12/12 sessions. At 24 MHz: lit 4 SOI, 52 EOI, 0 stale; dark 33 SOI, 16 EOI,
+1 VSYNC overflow, 2 stale (14.980 and 14.764 capture FPS). At 20 MHz both
+lighting runs were fault-free (12.507 FPS). 67 of 68 EOI rejects were in
+warmup. Sampled dark SOI failures armed 2308–2387 us after sender VSYNC;
+good references armed at 60–736 us, with first EOF 2095–2767 us after arm
+versus 712–876 us for SOI failures. These observations support late arming,
+but do not prove physical sensor timing. Short sampled EOI rejects had
+normal ~66.7 ms VSYNC spans, no pending DMA and ~10–14 KiB assembled bytes
+versus ~210–220 KiB good frames in that session.
+
+The previous task path stopped DMA, unpacked the final DMA block directly
+to PSRAM, then published the frame and potentially evicted another queued
+frame, before arming. v24 detaches the last 8 KiB raw block into a 2 KiB
+internal static JPEG tail (same unpack filter), freezes metadata and arms
+a different free framebuffer before copying the detached bytes to old PSRAM
+and publishing. If no other slot is free, the existing queue eviction and
+post-publication restart are retained. Other DMA geometry uses the old direct
+copy; no ring/block/framebuffer count, clocks, JPEG Q, DVP, network, pacing
+or sensor register changes. The camera task remains the sole owner of the
+ring and publication. Stop/reset/recovery and strict SOI/EOI validation stay
+in place; pending recovery before a new successful arm prevents publication.
+EOF latched during peripheral reset is cleared while RX is still stopped
+before unmasking, to reduce the chance of an obsolete hardware interrupt.
+
+The final tail scratch consumes 2048 B of internal BSS, with a small
+additional diagnostic footprint. The PSRAM transfer now occurs during the
+next frame; check first-EOF queue latency/overflow and memory floor for
+regressions. The change cannot eliminate scheduler/ISR delay or earlier
+EOF-copy stalls by itself. No ISR affinity, task priorities or clock changes.
+
+New metrics:
+- `fastcam_dma_arm_config=1`; per-claim `fastcam_dma_arm_samples` and six
+  mutually exclusive buckets (<=250, 250–500, 500–1000, 1000–2000, 2000–3000,
+  >3000 us). Upper endpoints included in preceding buckets.
+- Peaks: sender to arm, sender to dequeue, dequeue to recovery-lock attempt,
+  lock wait, actual arm call and final tail copy. Individual maxima are not
+  necessarily from the same frame. Timings start before the ISR recovery mux
+  (v23 sampled inside it); actual physical edge timing is still unknown.
+- Early/fallback/no-restart path counts; idle starts count in histogram
+  but not these path counts. Diagnostic snapshots reset each claim.
+- Boundary records add field 14, last EOF to ending VSYNC in microseconds
+  (valid when both EOF and ending VSYNC flags are set). Compare with frame
+  size/EOF blocks to distinguish a long period without data from earlier
+  termination; neither proves sensor vs peripheral causality.
+
+Warmup now requires CONFIG_FC_BUFFERS consecutive accepted frames with
+no observed six driver-counter or stale-counter changes during each get,
+bounded to 2 * CONFIG_FC_BUFFERS + 3 attempts and a six-second deadline for
+starting further gets (a get retains its existing four-second timeout).
+This avoids proceeding immediately after a fault burst; it does NOT hide
+rejected frames, relax JPEG validation, or establish that warmup corruption
+is solved. No sensor register speculation. Phase summaries report startup,
+timed, and post-timed faults separately, including timed faults/1000 frames.
+Stale generation events remain counted separately and qualification still
+fails for ANY positive integrity counter including warmup.
+
+Compare v24 lit/dark against v23 with exactly the same settings, scene and
+BSSID. Require arm config and histogram consistency, zero faults including
+warmup, sustained 15 FPS target at 24 MHz with no memory/stack regression.
+If EOI persists, inspect last-EOF gaps and rejected sizes; if SOI persists,
+use the split delay peaks to choose whether to investigate task scheduling,
+DMA copy or recovery locking. Do not infer root cause from host tests.
