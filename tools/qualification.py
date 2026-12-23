@@ -19,7 +19,8 @@ import subprocess
 import sys
 
 import ota_update
-from quality_matrix import FIELDS, STABILITY, NAMES, DIAG_KEYS, WIFI_COUNTERS, idle, request
+from quality_matrix import (FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
+                            WIFI_COUNTERS, idle, request)
 
 SCHEMA = 1
 FLASH_BYTES = 4 * 1024 * 1024
@@ -178,7 +179,21 @@ def measure_row(row,mode,params,results,tag,meta):
     # only for a completed bounded stream, where FFmpeg intentionally closes.
     needed=DIAG_KEYS+("fastcam_failed_frames_total","fastcam_frames_total")
     missing=[k for k in needed if not (numeric(counters.get(k)) and numeric(captures.get(k)))]
-    if missing:
+    # An optional counter on old firmware, but mandatory evidence for both
+    # measured phases once the boundary hook or counter is observed. A
+    # positive delta is a real integrity fault even if other evidence is absent.
+    snapshots=(row.get("metrics_before",{}),row.get("metrics_after",{}),before,m)
+    boundary_expected=(any(s.get("fastcam_dma_boundary_config")==1 or BOUNDARY_COUNTER in s
+                           for s in snapshots)
+                       or any(BOUNDARY_COUNTER in phase for phase in (captures,counters)))
+    boundary_values=[phase.get(BOUNDARY_COUNTER) for phase in (captures,counters)]
+    boundary_bad=any(numeric(v) and v>0 for v in boundary_values)
+    if boundary_expected and not all(numeric(v) and v>=0 for v in boundary_values):
+        missing.append(BOUNDARY_COUNTER+" (missing/invalid phase delta)")
+    if boundary_bad:
+        require(results,tag+"/integrity",False,"stale DMA boundary events rejected: "
+                +str(boundary_values)+" (capture, stream)")
+    elif missing:
         require(results,tag+"/integrity",None,"missing counters: "+", ".join(missing))
     else:
         bad=[k for k in DIAG_KEYS[:-1] if counters[k]!=0 or captures[k]!=0]
