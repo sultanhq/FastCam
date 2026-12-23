@@ -314,6 +314,196 @@ EDITS += [
                     cnt = 0;"""),
 ]
 
+# v25: retain a hardware observation from the ending generation, not the
+# replacement DMA transfer. Recovery is requested by the JPEG consumer but
+# applied only by the producer at a subsequent VSYNC.
+EDITS += [
+    ("    uint32_t end_vsync, end_wait, blocks, bytes, last_eof;",
+     "    uint32_t end_vsync, end_wait, blocks, bytes, last_eof;\n    uint32_t irq_raw, irq_enabled, rx_running, end_pending;\n    uint32_t tail_nodes, tail_owned, tail_empty, tail_invalid;"),
+    ("static unsigned fc_boundary_good_count;",
+     """extern void fastcam_dma_end_snapshot(uint32_t *raw, uint32_t *enabled, uint32_t *running);
+static uint32_t fc_v25[20];
+static unsigned fc_v25_eoi_run;
+static bool fc_v25_resync;
+void fastcam_driver_v25(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_v25, sizeof(fc_v25));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static bool fc_v25_take_resync(void)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    bool take = fc_v25_resync;
+    if (take) {
+        fc_v25_resync = false;
+        ++fc_v25[2];
+    }
+    portEXIT_CRITICAL(&fc_diag_mux);
+    return take;
+}
+static void fc_v25_tail_nodes(cam_obj_t *cam, fc_boundary_frame_t *f, unsigned cnt)
+{
+    /* Inspect only the ending DMA block after stop, before ring rearm.
+       Descriptors can retain previous contents: observations, not proof
+       that the sensor transmitted these bytes in this generation. */
+    if (cam->psram_mode || !cam->dma || !cam->dma_node_buffer_size ||
+        !cam->dma_half_buffer_cnt) return;
+    size_t count = cam->dma_half_buffer_size / cam->dma_node_buffer_size;
+    size_t first = (cnt % cam->dma_half_buffer_cnt) * count;
+    for (size_t i = 0; i < count && i < 4 && first+i < cam->dma_node_cnt; ++i) {
+        const volatile lldesc_t *d = &cam->dma[first+i];
+        unsigned length=d->length, size=d->size;
+        ++f->tail_nodes;
+        f->tail_owned += d->owner != 0;
+        f->tail_empty += length == 0;
+        f->tail_invalid += length > size;
+    }
+}
+static void fc_v25_eoi(const fc_boundary_frame_t *f)
+{
+    /* A long quiet interval alone is not a fault: short valid JPEGs are
+       legal. Ask for a fresh boundary only after three actual EOI rejects. */
+    uint32_t gap = f->end_vsync - f->last_eof;
+    uint32_t span = f->end_vsync - f->start_vsync;
+    bool long_gap = (f->flags & 7) == 7 && gap > 20000 && gap > span / 2 && gap <= span;
+    portENTER_CRITICAL(&fc_diag_mux);
+    if ((f->flags & 16) && fc_v25[5]++ == 0) {
+        fc_v25[6] = f->generation;
+        fc_v25[7] = f->irq_raw;
+        fc_v25[8] = f->irq_enabled;
+        fc_v25[9] = f->rx_running;
+        fc_v25[10] = gap;
+        fc_v25[11] = span;
+        fc_v25[12] = f->bytes;
+        fc_v25[13] = f->blocks;
+        fc_v25[14] = f->end_pending;
+        fc_v25[15] = f->arm_begin - f->start_vsync;
+        fc_v25[16] = f->tail_nodes;
+        fc_v25[17] = f->tail_owned;
+        fc_v25[18] = f->tail_empty;
+        fc_v25[19] = f->tail_invalid;
+    }
+    if (long_gap) {
+        ++fc_v25[0];
+        if (++fc_v25_eoi_run >= 3 && !fc_v25_resync && fc_v25[1] < 3) {
+            fc_v25_resync = true;
+            ++fc_v25[1];
+            fc_v25_eoi_run = 0;
+        }
+    } else {
+        fc_v25_eoi_run = 0;
+    }
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
+static unsigned fc_boundary_good_count;"""),
+    ("            fc_boundary_record(kind, &fc_boundary_slots[i],",
+     """            if (kind == FC_BOUNDARY_EOI) fc_v25_eoi(&fc_boundary_slots[i]);
+            fc_boundary_record(kind, &fc_boundary_slots[i],"""),
+    ("    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));",
+     """    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));
+    memset(fc_v25, 0, sizeof(fc_v25));
+    fc_v25_eoi_run = 0;
+    fc_v25_resync = false;"""),
+    ("        DBG_PIN_SET(1);\n        switch (cam_obj->state)",
+     """        if (cam_event == CAM_VSYNC_EVENT && fc_v25_take_resync()) {
+            fc_abort_frame(cam_obj);
+            cnt = 0;
+            continue; /* discard backlog and wait for a genuinely new VSYNC */
+        }
+        DBG_PIN_SET(1);
+        switch (cam_obj->state)"""),
+    ("            fc_arm_record(fc_boundary_vsync, fc_arm_dequeued, lock_begin,",
+     """            if (fc_boundary_active.arm_begin - fc_boundary_vsync > 2000) {
+                portENTER_CRITICAL(&fc_diag_mux);
+                ++fc_v25[4];
+                portEXIT_CRITICAL(&fc_diag_mux);
+            }
+            fc_arm_record(fc_boundary_vsync, fc_arm_dequeued, lock_begin,"""),
+    ("                    fc_abort_frame(cam_obj);\n                    cnt = 0;\n                    continue;\n                }\n                if (cam_event == CAM_IN_SUC_EOF_EVENT)",
+     """                    /* An old EOF whose sender timestamp precedes the
+                       new arm cannot be a completion of the new DMA ring.
+                       Count it, but do not stop that otherwise valid frame.
+                       Ambiguous EOF and all stale VSYNC still force recovery. */
+                    if (cam_event == CAM_IN_SUC_EOF_EVENT &&
+                        (int32_t)(queued.enqueued_us - fc_boundary_active.arm_begin) < 0) {
+                        portENTER_CRITICAL(&fc_diag_mux);
+                        ++fc_v25[3];
+                        portEXIT_CRITICAL(&fc_diag_mux);
+                        continue;
+                    }
+                    fc_abort_frame(cam_obj);
+                    cnt = 0;
+                    continue;
+                }
+                if (cam_event == CAM_IN_SUC_EOF_EVENT)"""),
+    ("                    //DBG_PIN_SET(1);\n                    ll_cam_stop(cam_obj);\n                    fc_boundary_active.end_vsync",
+     """                    //DBG_PIN_SET(1);
+                    portENTER_CRITICAL(&fc_recovery_mux);
+                    /* Only sample registers for unusual EOF silence, before
+                       stop/reset changes them. No extra GPIO or SCCB polling. */
+                    if ((fc_boundary_active.flags & 2) &&
+                        queued.enqueued_us - fc_boundary_active.last_eof > 20000) {
+                        fastcam_dma_end_snapshot(&fc_boundary_active.irq_raw,
+                            &fc_boundary_active.irq_enabled, &fc_boundary_active.rx_running);
+                        fc_boundary_active.flags |= 16;
+                        fc_boundary_active.end_pending = uxQueueMessagesWaiting(cam_obj->event_queue);
+                    }
+                    ll_cam_stop(cam_obj);
+                    portEXIT_CRITICAL(&fc_recovery_mux);
+                    if (fc_boundary_active.flags & 16)
+                        fc_v25_tail_nodes(cam_obj, &fc_boundary_active, cnt);
+                    fc_boundary_active.end_vsync"""),
+    ("                        if (!armed && fc_recovery_requested()) {",
+     """                        if (fc_recovery_requested()) { /* even after early arm */"""),
+    ("                        //send frame\n                        if(!cam_obj->frames[completed_pos].en",
+     """                        /* The replacement may have overflowed during
+                           tail publication. Do not publish either candidate
+                           if recovery is already pending. */
+                        if (fc_recovery_requested()) {
+                            cam_obj->frames[completed_pos].en = 1;
+                            fc_abort_frame(cam_obj);
+                            cnt = 0;
+                            continue;
+                        }
+                        //send frame
+                        if(!cam_obj->frames[completed_pos].en"""),
+    ("            if (offset_e >= 0) {\n                /* Only one camera consumer.",
+     """            if (offset_e >= 0) {
+                fc_v25_eoi_run = 0; /* consecutive rejected JPEGs only */
+                /* Only one camera consumer."""),
+    ("void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)\n{\n    uint32_t epoch = fc_epoch();",
+     """/* Stamp before the low-level ISR reads/clears the DMA interrupt.
+       A previously entered ISR must not relabel its EOF after rearm. */
+uint32_t IRAM_ATTR fastcam_dma_generation(void)
+{
+    portENTER_CRITICAL_ISR(&fc_recovery_mux);
+    return fc_boundary_gen();
+}
+void IRAM_ATTR fastcam_dma_snapshot_done(void)
+{
+    portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+}
+static void IRAM_ATTR fc_send_stamped(cam_obj_t *cam, cam_event_t cam_event,
+                                      BaseType_t *HPTaskAwoken, uint32_t generation)
+{
+    uint32_t epoch = fc_epoch();"""),
+    ("    uint32_t generation = fc_boundary_gen();\n    uint32_t sender_us = (uint32_t)esp_timer_get_time();",
+     "    uint32_t sender_us = (uint32_t)esp_timer_get_time();"),
+    ("//Copy fram from DMA dma_buffer to fram dma_buffer",
+     """void IRAM_ATTR fastcam_dma_send_stamped(cam_obj_t *cam, BaseType_t *awoken, uint32_t generation)
+{
+    fc_send_stamped(cam, CAM_IN_SUC_EOF_EVENT, awoken, generation);
+}
+void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *awoken)
+{
+    fc_send_stamped(cam, event, awoken, fc_boundary_gen());
+}
+
+//Copy fram from DMA dma_buffer to fram dma_buffer"""),
+
+]
+
 
 def transform(source, undo=False):
     """Caller verifies the exact normalized upstream hash."""

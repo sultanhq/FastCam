@@ -585,6 +585,51 @@ int main(void){
             self.assertIn("capture_only_completed", qm.summary([row]))
             self.assertIn("1/1 capture-only windows completed", qm.repeat_summary([[row]]))
 
+    def test_v25_reports_failed_attempt_and_partial_session(self):
+        from types import SimpleNamespace
+        # Arrange - same failure pattern as v24 (one failed claim, one short
+        # response, then one completed capture).
+        case = (4,8,24,15)
+        settings = dict(zip(qm.FIELDS, case))
+        args = SimpleNamespace(captures=2,capture_seconds=60,capture_only=True,seconds=60)
+        partial = {"frames":100,"seconds":14,"completed":False,"capture_only_fps":7}
+        complete = {"frames":900,"seconds":60,"completed":True,"capture_only_fps":15}
+        def sample(errors):
+            return dict.fromkeys(qm.DIAG_KEYS + qm.INIT_COUNTERS,0) | {
+                "fastcam_camera_driver_init_errors_total":errors,
+                "fastcam_uptime_seconds":100,"fastcam_frames_total":0,
+                "fastcam_failed_frames_total":0,"fastcam_jpeg_kib_total":0}
+        with tempfile.TemporaryDirectory() as root, patch.object(qm,"idle"), \
+                patch.object(qm.time,"sleep"), patch.object(qm,"request",side_effect=[
+                    settings,{},RuntimeError("HTTP 503: 0x20002"),partial,complete,{},settings]), \
+                patch.object(qm,"metrics",side_effect=[sample(0),sample(0),sample(1),sample(1),
+                    sample(1),sample(1),sample(1),sample(1)]):
+            # Act
+            row = qm.run_case("camera.local","test",case,args,Path(root))
+            # Assert - failure stays attributable and partial FPS cannot masquerade as complete.
+            self.assertEqual(row["completed_captures"],1)
+            self.assertEqual(row["median_capture_fps"],15)
+            self.assertFalse(row["capture_only_completed"])
+            self.assertEqual([a["outcome"] for a in row["capture_attempts"]],
+                             ["request_failed","incomplete","completed"])
+            self.assertEqual(row["capture_attempts"][0]["counter_delta"][qm.INIT_COUNTERS[0]],1)
+            self.assertEqual(row["capture_sessions"][0]["attempt"],2)
+            self.assertIn("Completed sessions: 1/2; HTTP attempts: 3",qm.summary([row]))
+            self.assertIn("capture-integrity",qm.integrity_flags(row))
+
+    def test_v25_recovered_init_failure_is_not_integrity_pass(self):
+        # Arrange - the internal retry succeeded, but the initial attempt failed.
+        before = dict.fromkeys(qm.DIAG_KEYS+qm.INIT_COUNTERS,0)
+        before.update(fastcam_uptime_seconds=10,fastcam_frames_total=0,
+                      fastcam_failed_frames_total=0,fastcam_jpeg_kib_total=0)
+        after = dict(before,fastcam_camera_driver_init_errors_total=1,
+                     fastcam_camera_framesize_retries_total=1, fastcam_camera_framesize_retry_ok_total=1)
+        # Act
+        delta = qm.counter_delta(before,after)
+        # Assert
+        self.assertEqual(delta[qm.INIT_COUNTERS[0]],1)
+        self.assertIn("capture-integrity",qm.integrity_flags({"capture_only":True,"capture_counters":delta}))
+
     def test_phase_trace_distinguishes_startup_and_timed_faults(self):
         # Arrange - an EOI burst during configuration, a SOI during the timed
         # window, and an additional EOI after timed capture.

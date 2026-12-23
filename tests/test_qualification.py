@@ -196,6 +196,21 @@ class GateTests(unittest.TestCase):
         # Assert
         self.assertEqual(q.overall(checks),"FAIL")
 
+    def test_v25_initialization_failure_gates_qualification(self):
+        for value, expected in ((1,"FAIL"), (None,"BLOCKED"), (0,"PASS")):
+            with self.subTest(value=value):
+                # Arrange - lifecycle endpoint may look clean despite a recovered claim.
+                m,rows=fixture();row=next(iter(rows["round-01"].values()))
+                row["metrics_before"]={"fastcam_dma_v25_config":1}
+                key=q.INIT_COUNTERS[0]
+                if value is not None:
+                    row["capture_counters"][key]=value
+                row["stream"]["counter_delta"][key]=0
+                # Act
+                checks,_=q.assess(m,rows,"reference")
+                # Assert - positive or missing per-phase evidence cannot pass.
+                self.assertEqual(q.overall(checks),expected)
+
     def test_missing_stack_and_round_block(self):
         # Arrange
         m,rows=fixture()

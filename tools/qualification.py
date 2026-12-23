@@ -20,7 +20,7 @@ import sys
 
 import ota_update
 from quality_matrix import (FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
-                            WIFI_COUNTERS, idle, request)
+                            WIFI_COUNTERS, INIT_COUNTERS, idle, request)
 
 SCHEMA = 1
 FLASH_BYTES = 4 * 1024 * 1024
@@ -190,7 +190,14 @@ def measure_row(row,mode,params,results,tag,meta):
     boundary_bad=any(numeric(v) and v>0 for v in boundary_values)
     if boundary_expected and not all(numeric(v) and v>=0 for v in boundary_values):
         missing.append(BOUNDARY_COUNTER+" (missing/invalid phase delta)")
-    if boundary_bad:
+    init_key=INIT_COUNTERS[0]
+    init_values=[phase.get(init_key) for phase in (captures,counters)]
+    init_expected=any(s.get("fastcam_dma_v25_config")==1 or init_key in s for s in snapshots) or any(init_key in phase for phase in (captures,counters))
+    if init_expected and not all(numeric(v) and v>=0 for v in init_values):
+        missing.append(init_key+" (missing/invalid phase delta)")
+    if any(numeric(v) and v>0 for v in init_values):
+        require(results,tag+"/integrity",False,"driver init errors (even if recovered): "+str(init_values))
+    elif boundary_bad:
         require(results,tag+"/integrity",False,"stale DMA boundary events rejected: "
                 +str(boundary_values)+" (capture, stream)")
     elif missing:
