@@ -4,6 +4,8 @@ on:
     paths:
       - 'CMakeLists.txt'
       - 'tools/camera_lifecycle.py'
+      - 'tools/camera_boundary.py'
+      - 'tools/quality_matrix.py'
       - 'tests/test_camera_lifecycle.py'
       - 'tests/test_camera_integrity.py'
       - 'tests/test_timing.c'
@@ -95,6 +97,7 @@ jobs:
             xtensa-esp32-elf-nm build/esp-idf/espressif__esp32-camera/libespressif__esp32-camera.a | grep -E 'fastcam_driver_|fc_integrity' || true
             exit 1
           }
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_boundary" { found=1 } END { exit !found }' build/integrity-symbols.txt
           python tools/camera_lifecycle.py check-lifecycle
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock

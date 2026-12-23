@@ -140,6 +140,7 @@ extern void fastcam_driver_integrity(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity_detail(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_integrity_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_boundary(uint32_t *out) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -794,6 +795,37 @@ static esp_err_t status(httpd_req_t *r){
                 "fastcam_eoi_event_%u_vsync_overflows_total %u\nfastcam_eoi_event_%u_fb_overflows_total %u\n",
                 i,(unsigned)v[0],i,(unsigned)v[1],i,(unsigned)v[2],i,(unsigned)v[3],
                 i,(unsigned)v[4],i,(unsigned)v[5],i,(unsigned)v[6],i,(unsigned)v[7]);
+        }
+    }
+    METRIC_CHUNK("fastcam_dma_boundary_config %u\n",(unsigned)(fastcam_driver_boundary!=NULL));
+    if(fastcam_driver_boundary){
+        /* Version 23: 5 groups, 4 records each, 13 fields per record. */
+        static uint32_t d[271];fastcam_driver_boundary(d);
+        static const char *const kinds[]={"soi","eoi","stale","good","overflow"};
+        static const char *const fields[]={
+            "generation","flags","vsync_to_arm_us","arm_us",
+            "arm_to_first_eof_us","vsync_span_us","end_queue_wait_us",
+            "eof_blocks","length_bytes","event_time_us_low32",
+            "observed_generation","start_vsync_us_low32","pending_events"
+        };
+        METRIC_CHUNK("fastcam_dma_stale_boundary_events_total %u\n",(unsigned)d[0]);
+        for(unsigned g=0;g<5;g++){
+            const uint32_t *group=&d[1+54*g];
+            unsigned stored=group[1]<=4?group[1]:4;
+            METRIC_CHUNK("fastcam_dma_boundary_%s_total %u\nfastcam_dma_boundary_%s_stored %u\n",
+                         kinds[g],(unsigned)group[0],kinds[g],stored);
+            for(unsigned i=0;i<stored;i++){
+                const uint32_t *v=&group[2+13*i];
+                for(unsigned f=0;f<12;f+=3){
+                    METRIC_CHUNK("fastcam_dma_boundary_%s_%u_%s %u\n"
+                                 "fastcam_dma_boundary_%s_%u_%s %u\n"
+                                 "fastcam_dma_boundary_%s_%u_%s %u\n",
+                                 kinds[g],i,fields[f],(unsigned)v[f],
+                                 kinds[g],i,fields[f+1],(unsigned)v[f+1],
+                                 kinds[g],i,fields[f+2],(unsigned)v[f+2]);
+                }
+                METRIC_CHUNK("fastcam_dma_boundary_%s_%u_%s %u\n",kinds[g],i,fields[12],(unsigned)v[12]);
+            }
         }
     }
     unsigned connections=atomic_load(&wifi_connects);

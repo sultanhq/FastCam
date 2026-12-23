@@ -131,6 +131,71 @@ class GateTests(unittest.TestCase):
         self.assertEqual(q.overall(checks),"FAIL")
         self.assertTrue(any(r["status"]=="FAIL" and r["check"].endswith("/integrity") for r in checks))
         self.assertTrue(any(r["status"]=="FAIL" and r["check"].endswith("/headroom") for r in checks))
+    def test_stale_boundary_faults_fail_in_either_phase(self):
+        for phase in ("capture", "stream"):
+            for other_missing in (False, True):
+                with self.subTest(phase=phase, other_missing=other_missing):
+                    # Arrange - otherwise passing evidence, one stale abort.
+                    m,rows=fixture();row=next(iter(rows["round-01"].values()))
+                    row["stream"]["metrics_after"]["fastcam_dma_boundary_config"]=1
+                    deltas={"capture":row["capture_counters"],"stream":row["stream"]["counter_delta"]}
+                    deltas[phase][q.BOUNDARY_COUNTER]=100
+                    other="stream" if phase=="capture" else "capture"
+                    if not other_missing:
+                        deltas[other][q.BOUNDARY_COUNTER]=0
+                    # Act
+                    checks,_=q.assess(m,rows,"reference")
+                    # Assert - positive evidence fails even if the other counter is absent.
+                    self.assertEqual(q.overall(checks),"FAIL")
+                    self.assertTrue(any(r["status"]=="FAIL" and r["check"].endswith("/integrity")
+                                        and "stale DMA boundary" in r["detail"] for r in checks))
+
+    def test_boundary_enabled_missing_or_invalid_delta_blocks(self):
+        for phase in ("capture", "stream"):
+            for invalid in (None, "0", -1, float("nan")):
+                with self.subTest(phase=phase, invalid=invalid):
+                    # Arrange - instrumentation is observed even in capture-only evidence.
+                    m,rows=fixture();row=next(iter(rows["round-01"].values()))
+                    row["metrics_before"]={"fastcam_dma_boundary_config":1}
+                    deltas={"capture":row["capture_counters"],"stream":row["stream"]["counter_delta"]}
+                    for name in deltas:
+                        deltas[name][q.BOUNDARY_COUNTER]=0
+                    if invalid is None:
+                        del deltas[phase][q.BOUNDARY_COUNTER]
+                    else:
+                        deltas[phase][q.BOUNDARY_COUNTER]=invalid
+                    # Act
+                    checks,_=q.assess(m,rows,"reference")
+                    # Assert - absent, malformed or reset evidence cannot qualify.
+                    self.assertEqual(q.overall(checks),"BLOCKED")
+                    self.assertTrue(any(r["status"]=="BLOCKED" and r["check"].endswith("/integrity")
+                                        and q.BOUNDARY_COUNTER in r["detail"] for r in checks))
+
+    def test_zero_boundary_deltas_and_legacy_evidence_pass(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                # Arrange - new instrumented clean run, or valid older firmware.
+                m,rows=fixture()
+                if enabled:
+                    for group in rows.values():
+                        for row in group.values():
+                            row["stream"]["metrics_before"]["fastcam_dma_boundary_config"]=1
+                            row["capture_counters"][q.BOUNDARY_COUNTER]=0
+                            row["stream"]["counter_delta"][q.BOUNDARY_COUNTER]=0
+                # Act
+                checks,_=q.assess(m,rows,"reference")
+                # Assert
+                self.assertEqual(q.overall(checks),"PASS")
+
+    def test_boundary_counter_without_config_is_still_evidence(self):
+        # Arrange - config absent, but the stale event counter itself is observed.
+        m,rows=fixture();row=next(iter(rows["round-01"].values()))
+        row["capture_counters"][q.BOUNDARY_COUNTER]=1
+        # Act
+        checks,_=q.assess(m,rows,"reference")
+        # Assert
+        self.assertEqual(q.overall(checks),"FAIL")
+
     def test_missing_stack_and_round_block(self):
         # Arrange
         m,rows=fixture()
