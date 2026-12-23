@@ -142,6 +142,7 @@ extern void fastcam_driver_integrity_events(uint32_t *out) __attribute__((weak))
 extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_boundary(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_arm(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_v25(uint32_t *out) __attribute__((weak));
 extern uint32_t fastcam_driver_stale_boundary(void) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
@@ -533,6 +534,8 @@ static atomic_uint camera_claims=0,camera_open_ok=0,camera_init_errors=0;
 static atomic_uint camera_xclk_errors=0,camera_sensor_errors=0,camera_config_errors=0;
 static atomic_uint camera_warmup_errors=0,camera_deinit_errors=0,camera_releases=0;
 static atomic_int camera_last_error=0;
+static atomic_uint camera_framesize_retries=0,camera_framesize_retry_ok=0;
+static atomic_uint camera_last_driver_init_error=0;
 // Extended capture only: retain boot-lifetime counter snapshots at explicit
 // owner-held boundaries. No work in the DMA ISR or per-frame hot path.
 typedef enum {
@@ -842,6 +845,22 @@ static esp_err_t status(httpd_req_t *r){
         };
         for(unsigned i=0;i<16;i++)
             METRIC_CHUNK("fastcam_dma_arm_%s %u\n",names[i],(unsigned)d[i]);
+    }
+    METRIC_CHUNK("fastcam_camera_driver_init_errors_total %u\nfastcam_camera_framesize_retries_total %u\nfastcam_camera_framesize_retry_ok_total %u\nfastcam_camera_last_driver_init_error %u\n",
+        atomic_load(&camera_init_errors),atomic_load(&camera_framesize_retries),
+        atomic_load(&camera_framesize_retry_ok),atomic_load(&camera_last_driver_init_error));
+    METRIC_CHUNK("fastcam_dma_v25_config %u\n",(unsigned)(fastcam_driver_v25!=NULL));
+    if(fastcam_driver_v25){
+        uint32_t d[20];fastcam_driver_v25(d);
+        static const char *const names[]={
+            "long_eoi","resync_requested","resync_applied","stale_prearm_eof",
+            "late_vsync","eoi_snapshot_count","eoi_generation","eoi_irq_raw",
+            "eoi_irq_enabled","eoi_rx_running","eoi_last_gap_us","eoi_span_us",
+            "eoi_length_bytes","eoi_blocks","eoi_pending","eoi_arm_us",
+            "eoi_tail_nodes","eoi_tail_owned","eoi_tail_empty","eoi_tail_invalid"
+        };
+        for(unsigned i=0;i<20;i++)
+            METRIC_CHUNK("fastcam_dma_v25_%s %u\n",names[i],(unsigned)d[i]);
     }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
@@ -1972,7 +1991,27 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
     capture_phase_sample(trace,FC_PHASE_BEFORE_INIT);
     const bool deferred=fastcam_camera_init_deferred && fastcam_camera_start_deferred;
     esp_err_t err=deferred?fastcam_camera_init_deferred(&c):esp_camera_init(&c);
-    if(err!=ESP_OK){atomic_fetch_add(&camera_init_errors,1);ESP_LOGE(TAG,"Driver init failed: %s (0x%x)",esp_err_to_name(err),(unsigned)err);return err;}
+    if(err!=ESP_OK){
+        atomic_fetch_add(&camera_init_errors,1);
+        atomic_store(&camera_last_driver_init_error,(unsigned)err);
+        ESP_LOGE(TAG,"Driver init failed: %s (0x%x)",esp_err_to_name(err),(unsigned)err);
+        // The pinned driver has already deinitialized on a frame-size error.
+        // Retry the entire claim once, with a powered-down sensor, not a
+        // partially programmed register sequence. Keep the failed attempt visible.
+        if(err==ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE && deferred){
+            atomic_fetch_add(&camera_framesize_retries,1);
+            camera_idle();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            err=fastcam_camera_init_deferred(&c);
+            if(err==ESP_OK)atomic_fetch_add(&camera_framesize_retry_ok,1);
+            else{
+                atomic_fetch_add(&camera_init_errors,1);
+                atomic_store(&camera_last_driver_init_error,(unsigned)err);
+                ESP_LOGE(TAG,"Driver init retry failed: %s (0x%x)",esp_err_to_name(err),(unsigned)err);
+            }
+        }
+        if(err!=ESP_OK)return err;
+    }
     capture_phase_sample(trace,FC_PHASE_AFTER_INIT);
     if(active.xclk>20){
     // LEDC reports the configured average frequency, not measured pulse widths.

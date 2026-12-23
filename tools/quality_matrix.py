@@ -37,6 +37,9 @@ DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_tot
 
 
 BOUNDARY_COUNTER = "fastcam_dma_stale_boundary_events_total"
+INIT_COUNTERS = ("fastcam_camera_driver_init_errors_total",
+                 "fastcam_camera_framesize_retries_total",
+                 "fastcam_camera_framesize_retry_ok_total")
 
 WIFI_COUNTERS = ("fastcam_wifi_associations_total", "fastcam_wifi_reconnections_total",
                  "fastcam_wifi_disconnects_total", "fastcam_wifi_ap_changes_total",
@@ -156,7 +159,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -333,8 +336,14 @@ def run_case(host, token, case, args, folder):
         capture_seconds = getattr(args, "capture_seconds", None)
         if capture_seconds is not None:
             row["capture_sessions"] = []
+            row["capture_attempts"] = []
+            row["requested_captures"] = args.captures
         for i in range(args.captures):
             for attempt in range(2):
+                attempt_row = {"capture_index": i+1, "attempt": attempt+1}
+                session_before = None
+                if capture_seconds is not None:
+                    row["capture_attempts"].append(attempt_row)
                 try:
                     idle(host)
                     if capture_seconds is not None:
@@ -344,6 +353,9 @@ def run_case(host, token, case, args, folder):
                     else:
                         capture = request(host, "/api/benchmark", token)
                     row["captures"].append(capture)
+                    attempt_row["outcome"] = "completed" if capture.get("completed") is True else "incomplete"
+                    attempt_row["frames"] = capture.get("frames")
+                    attempt_row["seconds"] = capture.get("seconds")
                     phases = None
                     if capture_seconds is not None:
                         try:
@@ -360,30 +372,48 @@ def run_case(host, token, case, args, folder):
                             session_after = metrics(host)
                             row["capture_sessions"].append({
                                 "capture_index": i + 1,
+                                "attempt": attempt+1,
+                                "completed": capture.get("completed") is True,
                                 "eoi_event_phases": eoi_event_phases(phases, session_after),
                                 "counter_delta": counter_delta(session_before, session_after),
                                 "diagnostics": {k: v for k, v in session_after.items()
                                                 if k.startswith(("fastcam_dma_", "fastcam_jpeg_",
-                                                                 "fastcam_soi_event_", "fastcam_eoi_event_", "fastcam_frame_queue_"))},
+                                                                 "fastcam_soi_event_", "fastcam_eoi_event_", "fastcam_frame_queue_",
+                                                                 "fastcam_camera_"))},
                             })
                         except Exception as exc:
+                            attempt_row["diagnostics_error"] = str(exc)
                             row["errors"].append(f"capture {i+1} diagnostics: {exc}")
                         if capture.get("completed") is not True:
                             row["errors"].append(f"capture {i+1} incomplete")
                     break
                 except Exception as exc:
+                    attempt_row.update(outcome="request_failed", error=str(exc))
                     row["errors"].append(f"capture {i+1} attempt {attempt+1}: {exc}")
+                    # The failed claim may have reset the per-claim gauges, or
+                    # they may still describe the previous claim. Preserve only
+                    # boot-lifetime deltas as attributed evidence.
+                    if capture_seconds is not None and session_before is not None:
+                        try:
+                            idle(host)
+                            attempt_row["counter_delta"] = counter_delta(session_before, metrics(host))
+                        except Exception as diagnostic_error:
+                            attempt_row["diagnostics_error"] = str(diagnostic_error)
                     if attempt == 0:
                         time.sleep(3)
-        if row["captures"]:
-            row["median_capture_fps"] = statistics.median(c["capture_only_fps"] for c in row["captures"])
+        measured = [c for c in row["captures"] if capture_seconds is None or c.get("completed") is True]
+        if measured:
+            row["median_capture_fps"] = statistics.median(c["capture_only_fps"] for c in measured)
+        if capture_seconds is not None:
+            row["completed_captures"] = len(measured)
         idle(host)
         row["metrics_after"] = metrics(host)
         row["capture_counters"] = counter_delta(capture_before, row["metrics_after"])
         if getattr(args, "capture_only", False):
             row["capture_only_completed"] = (len(row["captures"]) == args.captures
                                              and all(c.get("completed") is True for c in row["captures"])
-                                             and not row["errors"])
+                                             and not row["errors"]
+                                             and not row["capture_counters"].get(INIT_COUNTERS[0], 0))
         else:
             row["stream"] = decode(host, args.seconds, folder / (label + "-ffmpeg.log"))
         row["network_after"] = request(host, "/api/network")
@@ -404,12 +434,15 @@ def integrity_flags(row):
         phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
     for phase, counters in phases:
         driver = DIAG_KEYS[:6]
-        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER,)):
+        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0])):
             flags.append(phase + "-integrity")
         evidence = row if phase == "capture" else row.get("stream", {})
         boundary_expected = any(evidence.get(side, {}).get("fastcam_dma_boundary_config") == 1
                                 for side in ("metrics_before", "metrics_after"))
-        if any(k not in counters for k in driver) or (boundary_expected and BOUNDARY_COUNTER not in counters):
+        init_expected = any(evidence.get(side, {}).get("fastcam_dma_v25_config") == 1
+                            for side in ("metrics_before", "metrics_after"))
+        if (any(k not in counters for k in driver) or (boundary_expected and BOUNDARY_COUNTER not in counters)
+                or (init_expected and INIT_COUNTERS[0] not in counters)):
             flags.append(phase + "-integrity-unverified")
     return flags
 
@@ -449,6 +482,11 @@ def summary(rows):
         status = ("capture_only_completed" if row.get("capture_only_completed") else "capture_only_failed") if row.get("capture_only") else stream.get("status", "failed")
         if row["errors"] or stream.get("counter_error"):
             status += "/errors"
+        if row.get("requested_captures") is not None:
+            if row.get("completed_captures", 0) != row["requested_captures"]:
+                status += "/incomplete-sessions"
+            if row.get("capture_counters", {}).get(INIT_COUNTERS[0], 0):
+                status += "/camera-init-error"
         if stream.get("warning_lines"):
             status += "/warnings"
         counters = stream.get("counter_delta", {})
@@ -502,6 +540,22 @@ def summary(rows):
             if delivered > 0:
                 lines.append(f"  Timed capture faults/1000 delivered frames (six counters): "
                              f"{1000*phase_totals['timed']/delivered:.2f}")
+        if row.get("requested_captures") is not None:
+            attempts = row.get("capture_attempts", [])
+            lines.append(f"  Completed sessions: {row.get('completed_captures', 0)}/{row['requested_captures']}; "
+                         f"HTTP attempts: {len(attempts)}; failed requests: "
+                         f"{sum(a.get('outcome') == 'request_failed' for a in attempts)} "
+                         "(capture FPS median excludes incomplete sessions)")
+            for attempt in attempts:
+                if attempt.get("outcome") != "completed":
+                    lines.append(f"    Capture {attempt['capture_index']} attempt {attempt['attempt']}: "
+                                 f"{attempt.get('outcome', 'unknown')} "
+                                 f"{attempt.get('error', '') or str(attempt.get('seconds', '-')) + 's'}")
+            init = row.get("capture_counters", {})
+            if INIT_COUNTERS[0] in init:
+                lines.append(f"  Driver init failures: {init[INIT_COUNTERS[0]]}; "
+                             f"frame-size retries: {init.get(INIT_COUNTERS[1], '-')}; "
+                             f"recovered: {init.get(INIT_COUNTERS[2], '-')}")
         arm = arm_summary(row.get("capture_sessions", []))
         if arm is not None:
             lines.append("  " + arm)

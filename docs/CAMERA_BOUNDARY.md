@@ -137,3 +137,87 @@ warmup, sustained 15 FPS target at 24 MHz with no memory/stack regression.
 If EOI persists, inspect last-EOF gaps and rejected sizes; if SOI persists,
 use the split delay peaks to choose whether to investigate task scheduling,
 DMA copy or recovery locking. Do not infer root cause from host tests.
+
+## v0.8.21.25 — distinguish initialization, EOF cessation and late rearm
+
+Controlled v24 Q8 UXGA evidence (23 December): 11/12 timed sessions completed.
+The lit 24 MHz mode captured 900 frames per 60.013 s, with zero driver or
+stale faults; both 20 MHz modes completed 3/3 at 12.507 FPS, zero faults.
+The dark 24 MHz mode had an initial HTTP 503, error 0x20002 (the pinned
+camera driver's frame-size programming error); a subsequent session ended
+after 14.333 s / 108 frames with 104 missing EOI, two SOI and one timeout.
+Two later 60.013 s sessions returned 892 and 889 frames, eight and ten SOI
+respectively; the last included one stale EOF. The first three returned
+phase traces cannot account for the failed HTTP claim. Do not treat the
+median of those three FPS values as a successful three-session test.
+
+Dark SOI samples armed ~2.1–2.6 ms after sender VSYNC, and first EOF
+~0.4–0.7 ms after arm (good reference ~2.5–2.7 ms). Of 2027 arm samples,
+33 exceeded 2 ms; sender-to-dequeue peak 2547 us, lock wait peak 9 us.
+The 104 EOI failures are a separate signature: sampled frames had normal
+~66.3 ms VSYNC span, ~59 ms between last EOF and ending VSYNC, 11–12
+completed blocks and ~24–26 KiB assembled, versus ~234 KiB good JPEGs.
+No sampled pending event backlog; this is evidence of premature EOF
+cessation, not proof of sensor versus I2S/DMA fault. One stale EOF sender
+timestamp preceded the replacement arm; it must not drive that ring.
+
+Changes (all existing profile values unchanged):
+
+* Retry only the exact frame-size init error, once, after the pinned
+  driver's failed-init teardown and 100 ms PWDN assertion. Full init is
+  repeated, not a partially failed SCCB sequence. SCCB failures log bank,
+  register/table index and return code and invalidate the bank cache.
+  Every error remains a boot-lifetime fault even after a successful retry.
+* Use the pinned packed JPEG copy path for aligned destination stores,
+  with unaligned and remainder fallback. This is an experimental software
+  throughput change to reduce camera-task copy pressure; no instruction
+  scheduling or measured latency improvement is assumed.
+* Serialize the DMA ISR register observation with task stop/rearm/recovery;
+  stamp its generation before reading/clearing status. Count all stale
+  events. Only a mismatched-generation EOF with a wrap-safe sender timestamp
+  strictly before current arm can be discarded without aborting the
+  replacement; ambiguous EOF and stale VSYNC still abort. No old event
+  advances the new DMA ring.
+* Recheck recovery after successful early rearm and after the staged-tail
+  copy; release old unpublished slot and abort replacement if pending.
+  Preserve old metadata and guard against queue publication of a candidate
+  already known to require recovery.
+* For unusually long EOF gaps, snapshot raw/enabled interrupt status and
+  RX-running before stop (flag bit 4), then inspect at most four descriptors
+  from the final DMA block before rearm. The first sampled EOI rejection
+  retains the old generation, span, final gap, length, blocks, pending and
+  arm delay, plus descriptor counts. Descriptors may retain older contents;
+  neither register snapshots nor descriptor fields prove sensor output.
+* Three consecutive consumer-rejected EOI frames with a last-EOF gap
+  >20 ms and >half the frame span request a producer-owned queue/ring
+  resync on the next VSYNC. Maximum three requests per claim. A valid EOI
+  resets the consecutive rejection streak, and a new claim resets the
+  local evidence. No forced EOI insertion, shorter marker scan, dropped
+  fault counters or new hardware clock/sensor register values.
+* Timed benchmark records every HTTP attempt separately, attributes failed
+  claims only via boot-lifetime counter deltas, distinguishes returned
+  incomplete sessions from complete sessions and excludes partial sessions
+  from the reported capture FPS median. A recovered init failure is still
+  an integrity failure in both the matrix and standalone qualification.
+
+New metrics: `fastcam_camera_driver_init_errors_total`,
+`fastcam_camera_framesize_retries_total`,
+`fastcam_camera_framesize_retry_ok_total`,
+`fastcam_camera_last_driver_init_error` (retains most recent failure);
+`fastcam_dma_v25_config` and per-claim `fastcam_dma_v25_*` gauges,
+including long EOI, resync requested/applied, stale pre-arm EOF,
+late VSYNC (>2 ms sender-to-arm), snapshot count and first snapshot fields.
+These are software observations, not a logic-analyzer trace. The v24
+boundary and arm metric ABI remains intact. A positive stale/init/marker
+fault is still a qualification failure.
+
+Physical gate: repeat the same fixed Q8 lit and dark 24/20 MHz captures
+3 x 60 s, with identical camera position, BSSID, room scene and LED setting.
+Require all 12 windows complete, no init retries/errors, no driver or stale
+faults across all phases, no allocation failures or stack/heap regressions,
+and maintained capture rates. Repeat if clean; then single-client 60 s
+streaming with strict decoding and longer soak/standalone qualification.
+If the 24 MHz dark mode still fails, preserve all per-session JSON and serial
+SCCB logs (if accessible), compare sensor/DMA observations, and instrument
+physical HREF/PCLK/VSYNC if necessary. Do not merge on host tests alone;
+ESPHome extraction stays deferred until standalone qualification.

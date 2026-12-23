@@ -240,6 +240,179 @@ int main(void) {
                             str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_v25_init_retry_host_c(self):
+        # Arrange - extract the actual retry path from the app.
+        root = Path(__file__).resolve().parents[1]
+        app = (root / "main/main.c").read_text()
+        retry = app.split("esp_err_t err=deferred?fastcam_camera_init_deferred(&c):esp_camera_init(&c);",1)[1]
+        retry = retry.split("    capture_phase_sample(trace,FC_PHASE_AFTER_INIT);",1)[0]
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#define ESP_OK 0
+#define ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE 0x20002
+#define ESP_LOGE(...) ((void)0)
+#define atomic_fetch_add(p,v) (*(p)+=(v))
+#define atomic_store(p,v) (*(p)=(v))
+#define pdMS_TO_TICKS(x) (x)
+static unsigned camera_init_errors,camera_last_driver_init_error,camera_framesize_retries,camera_framesize_retry_ok;
+static int retry_result, calls, idle, delay;
+static int fastcam_camera_init_deferred(int *c){(void)c;assert(idle==1 && delay==100);calls++;return retry_result;}
+static void camera_idle(void){idle++;}
+static void vTaskDelay(int t){delay=t;}
+static int run(int err,bool deferred){int c=0;
+"""
+        cases = r"""
+    return 0;
+}
+int main(void){
+    // Arrange
+    retry_result=ESP_OK;
+    // Act
+    assert(run(0x20002,true)==0);
+    // Assert - exact original error remains visible after recovery.
+    assert(calls==1 && camera_init_errors==1 && camera_framesize_retries==1 &&
+           camera_framesize_retry_ok==1 && camera_last_driver_init_error==0x20002);
+    // Arrange - another failed claim, then a failed retry.
+    idle=delay=0;retry_result=99;
+    // Act
+    assert(run(0x20002,true)==99);
+    // Assert - one retry only, both failures counted.
+    assert(calls==2 && camera_init_errors==3 && camera_framesize_retry_ok==1);
+    // Arrange / Act - unrelated error and non-deferred firmware.
+    assert(run(42,true)==42 && run(0x20002,false)==0x20002);
+    // Assert - neither retried.
+    assert(calls==2 && camera_init_errors==5);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "init.c"
+            exe = Path(temp) / "init"
+            src.write_text(harness + retry + cases)
+            # Act / Assert
+            subprocess.run([shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_v25_long_eof_recovery_host_c(self):
+        # Arrange - compile the actual v25 producer/consumer bookkeeping.
+        root = os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("set FASTCAM_CAMERA_COMPONENT to exact v2.1.3 source")
+        source = transform("driver/cam_hal.c", diagnostics(jpeg(
+            (Path(root) / "driver/cam_hal.c").read_text(), percent=200), events=True))
+        frame = source.split("typedef struct {\n    uint32_t generation, flags", 1)[1].split("} fc_boundary_frame_t;", 1)[0]
+        helpers = source.split("static uint32_t fc_v25[20];", 1)[1].split("static unsigned fc_boundary_good_count;", 1)[0]
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+static int fc_diag_mux;
+#define portENTER_CRITICAL(x) ((void)(x))
+#define portEXIT_CRITICAL(x) ((void)(x))
+typedef struct { unsigned length, size, owner; } lldesc_t;
+typedef struct { bool psram_mode; lldesc_t *dma; unsigned dma_node_buffer_size,
+    dma_node_cnt, dma_half_buffer_cnt, dma_half_buffer_size; } cam_obj_t;
+"""
+        cases = r"""
+int main(void) {
+    // Arrange - v24-like 59 ms silence within a 66 ms frame.
+    fc_boundary_frame_t f = {.generation=8,.flags=23,.start_vsync=1000,.arm_begin=1200,
+        .last_eof=8000,.end_vsync=67000,.bytes=24576,.blocks=11,.irq_raw=17,
+        .irq_enabled=16,.rx_running=1};
+    uint32_t out[20];
+    lldesc_t dma[4]={{0,2048,1},{10,2048,0},{2049,2048,1},{2048,2048,1}};
+    cam_obj_t cam={false,dma,2048,4,1,8192};
+    // Act
+    fc_v25_tail_nodes(&cam,&f,0);
+    fc_v25_eoi(&f);fc_v25_eoi(&f);
+    // Assert - no premature request.
+    assert(!fc_v25_take_resync());
+    // Act
+    fc_v25_eoi(&f);
+    // Assert - exactly one task-owned recovery and original frame evidence.
+    assert(fc_v25_take_resync() && !fc_v25_take_resync());
+    fastcam_driver_v25(out);
+    assert(out[0]==3 && out[1]==1 && out[2]==1 && out[5]==3);
+    assert(out[6]==8 && out[7]==17 && out[10]==59000 && out[11]==66000);
+    assert(out[12]==24576 && out[13]==11 && out[15]==200);
+    assert(out[16]==4 && out[17]==3 && out[18]==1 && out[19]==1);
+    // Arrange - persistent corruption must not trigger unbounded restarts.
+    // Act
+    for (int i=0;i<100;i++) { f.generation++; fc_v25_eoi(&f);fc_v25_take_resync(); }
+    fastcam_driver_v25(out);
+    // Assert - all faults counted, only three requests, first snapshot retained.
+    assert(out[0]==103 && out[1]==3 && out[2]==3 && out[6]==8);
+    // Arrange - a brief EOF gap is not the long-silence syndrome.
+    f.last_eof=66000;
+    // Act
+    fc_v25_eoi(&f);fastcam_driver_v25(out);
+    // Assert
+    assert(out[0]==103 && !fc_v25_take_resync());
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "recovery.c"
+            exe = Path(temp) / "recovery"
+            src.write_text(harness + "typedef struct {\n    uint32_t generation, flags" + frame
+                           + "} fc_boundary_frame_t;\nstatic uint32_t fc_v25[20];" + helpers + cases)
+            # Act / Assert - actual C arithmetic, bounded recovery and frozen snapshot.
+            subprocess.run([shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_v25_irq_snapshot_and_packed_copy(self):
+        # Arrange - actual pinned low-level source.
+        root = os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("set FASTCAM_CAMERA_COMPONENT to exact v2.1.3 source")
+        raw = (Path(root) / "target/esp32/ll_cam.c").read_text()
+        # Act
+        patched = transform("target/esp32/ll_cam.c", raw)
+        # Assert - lock stamp before register read; unlock both branches.
+        irq = patched.split("static void IRAM_ATTR ll_cam_dma_isr", 1)[1].split("void fastcam_dma_end_snapshot", 1)[0]
+        self.assertLess(irq.index("fastcam_dma_generation()"), irq.index("I2S0.int_st;"))
+        self.assertEqual(irq.count("fastcam_dma_snapshot_done();"), 2)
+        self.assertLess(irq.index("I2S0.int_clr.val"), irq.rindex("fastcam_dma_snapshot_done();"))
+        # Arrange - compile real packed copy and exercise aligned/unaligned destinations.
+        fn = patched.split("static size_t IRAM_ATTR ll_cam_dma_filter_jpeg(", 1)[1].split("\n}", 1)[0]
+        harness = r"""
+#include <stdint.h>
+#include <stddef.h>
+#include <assert.h>
+#define IRAM_ATTR
+typedef struct { uint8_t unused0, sample1, unused2, unused3; } dma_elem_t;
+"""
+        cases = r"""
+int main(void) {
+    // Arrange - representative marker bytes, uneven length and guard bytes.
+    dma_elem_t in[19]={0};
+    _Alignas(4) uint8_t out[24];
+    for(unsigned i=0;i<19;i++) in[i].sample1=(uint8_t)(255-i*17);
+    for(unsigned offset=0; offset<4; offset++) {
+        for(unsigned i=0;i<24;i++) out[i]=0x42;
+        // Act
+        size_t n=ll_cam_dma_filter_jpeg(out+offset,(const uint8_t*)in,sizeof(in));
+        // Assert - byte-for-byte, no overwritten trailing bytes.
+        assert(n==19);
+        for(unsigned i=0;i<19;i++) assert(out[offset+i]==in[i].sample1);
+        assert(out[offset+19]==0x42);
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "packed.c"
+            exe = Path(temp) / "packed"
+            src.write_text(harness + "static size_t IRAM_ATTR ll_cam_dma_filter_jpeg(" + fn + "\n}\n" + cases)
+            # Act / Assert
+            subprocess.run([shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_v24_tail_handoff_host_c(self):
         # Arrange - extract the actual patched VSYNC branch, mock DMA reset
         # overwriting the ring and queue ownership, then compile/run on host.
@@ -262,6 +435,8 @@ int main(void) {
 #define pdTRUE 1
 #define ESP_CAMERA_ETS_PRINTF(...) ((void)0)
 #define DRAM_STR(x) x
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) ((void)0)
 typedef struct { unsigned len; uint8_t *buf; } camera_fb_t;
 typedef struct { camera_fb_t fb; int en; } frame_t;
 typedef struct {
@@ -269,15 +444,17 @@ typedef struct {
     unsigned fb_size, dma_half_buffer_cnt, dma_half_buffer_size, recv_size, state;
     uint8_t *dma_buffer; void *frame_buffer_queue, *event_queue;
 } cam_t;
-typedef struct { unsigned end_vsync, end_wait, blocks, flags, bytes; } boundary_t;
+typedef struct { unsigned end_vsync, end_wait, blocks, flags, bytes, last_eof, irq_raw, irq_enabled, rx_running, end_pending; } boundary_t;
 static boundary_t fc_boundary_active, fc_boundary_slots[8];
+static void fc_v25_tail_nodes(cam_t *c,boundary_t *f,unsigned n){(void)c;(void)f;(void)n;}
 static uint32_t fc_arm_tail_us;
 static cam_t cam, *cam_obj=&cam;
 static uint8_t ring[16384], old[4096], other[4096], third[4096], fc_tail[2048];
-static unsigned path, published, starts, attempts, pending, aborts, full, recover_on_arm;
+static unsigned path, published, starts, attempts, pending, aborts, full, recover_on_arm,recover_after_arm;
 static unsigned clock_us;
 static unsigned esp_timer_get_time(void){return ++clock_us;}
 static void ll_cam_stop(cam_t *c){(void)c;}
+static void fastcam_dma_end_snapshot(uint32_t *a,uint32_t *b,uint32_t *c){*a=1;*b=2;*c=1;}
 static void fc_integrity_inc(unsigned i){(void)i;}
 static void fc_diag_inc(unsigned i){(void)i;}
 static bool fc_recovery_requested(void){return pending;}
@@ -293,7 +470,7 @@ static bool cam_start_frame(int *pos){
     ++attempts;
     if(recover_on_arm){pending=1;return false;}
     for(int i=0;i<3;i++)if(cam.frames[i].en){
-        *pos=i;++starts;memset(ring,0xee,sizeof(ring));return true;
+        *pos=i;++starts;memset(ring,0xee,sizeof(ring));if(recover_after_arm)pending=1;return true;
     }
     return false;
 }
@@ -330,7 +507,7 @@ static void setup(void){
     cam.frames[2]=(frame_t){{123,third},0};
     cam.jpeg_mode=true;cam.fb_size=4096;cam.dma_half_buffer_cnt=2;
     cam.dma_half_buffer_size=8192;cam.dma_buffer=ring;cam.state=1;
-    path=published=starts=attempts=pending=aborts=full=recover_on_arm=0;
+    path=published=starts=attempts=pending=aborts=full=recover_on_arm=recover_after_arm=0;
 }
 int main(void){
     // Arrange
@@ -346,6 +523,13 @@ int main(void){
     setup();recover_on_arm=1;
     // Act / Assert - incomplete old frame never published; its slot released.
     assert(run()==0 && aborts==1 && published==0 && starts==0 && cam.frames[0].en==1);
+    // Arrange - overflow races a successful replacement arm.
+    setup();recover_after_arm=1;
+    // Act
+    int slot = run();
+    // Assert - release the completed slot, abort replacement, no publication.
+    assert(slot==0 && aborts==1 && published==0 && starts==1);
+    assert(cam.frames[0].en==1 && cam.frames[1].en==1 && cam.state==CAM_STATE_IDLE);
     return 0;
 }
 """

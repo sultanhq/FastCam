@@ -345,6 +345,79 @@ EDITS["driver/cam_hal.c"].append((
     "                                fc_abort_frame(cam_obj);\n                                continue;", 2))
 
 
+# v25: reduce PSRAM byte-store pressure on the camera task, without altering
+# sampling, ring geometry, JPEG quality or marker validation. The same pinned
+# packed-filter transform has an explicit unaligned fallback.
+from packed_dma import OLD as PACKED_OLD, NEW as PACKED_NEW
+EDITS["target/esp32/ll_cam.c"] += [
+    ("static void IRAM_ATTR ll_cam_dma_isr(void *arg)",
+     """/* Weak for non-event diagnostic builds. Both hooks live in IRAM. */
+extern uint32_t fastcam_dma_generation(void) __attribute__((weak));
+extern void fastcam_dma_snapshot_done(void) __attribute__((weak));
+extern void fastcam_dma_send_stamped(cam_obj_t *, BaseType_t *, uint32_t) __attribute__((weak));
+static void IRAM_ATTR ll_cam_dma_isr(void *arg)"""),
+    ("    typeof(I2S0.int_st) status = I2S0.int_st;",
+     """    bool stamped = fastcam_dma_generation && fastcam_dma_snapshot_done && fastcam_dma_send_stamped;
+    uint32_t generation = stamped ? fastcam_dma_generation() : 0;
+    typeof(I2S0.int_st) status = I2S0.int_st;"""),
+    ("""    if (status.val == 0) {
+        return;
+    }
+
+    I2S0.int_clr.val = status.val;""",
+     """    if (status.val == 0) {
+        if (stamped) fastcam_dma_snapshot_done();
+        return;
+    }
+
+    I2S0.int_clr.val = status.val;
+    if (stamped) fastcam_dma_snapshot_done();"""),
+    ("        ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);",
+     """        if (stamped)
+            fastcam_dma_send_stamped(cam, &HPTaskAwoken, generation);
+        else
+            ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);"""),
+    (PACKED_OLD, PACKED_NEW),
+    ("bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)",
+     """/* Read-only peripheral snapshot at the task-observed end boundary.
+       No descriptor addresses, payload bytes or extra interrupt clears. */
+void fastcam_dma_end_snapshot(uint32_t *raw, uint32_t *enabled, uint32_t *running)
+{
+    *raw = I2S0.int_raw.val;
+    *enabled = I2S0.int_ena.val;
+    *running = I2S0.conf.rx_start;
+}
+
+bool IRAM_ATTR ll_cam_stop(cam_obj_t *cam)"""),
+]
+# Preserve the precise SCCB failure in the serial log, including the bank
+# before invalidation. No additional SCCB reads on the normal path.
+EDITS["sensors/ov2640.c"] += [
+    ("""        if (res) {
+            return res;
+        }
+        i++;""",
+     """        if (res) {
+            ESP_LOGE(TAG, "SCCB table write failed: bank=%d reg=0x%02x index=%d rc=%d",
+                     (int)reg_bank, regs[i][0], i, res);
+            reg_bank = BANK_MAX;
+            return res;
+        }
+        i++;"""),
+    ("""    if(!ret) {
+        ret = SCCB_Write(sensor->slv_addr, reg, value);
+    }
+    return ret;""",
+     """    if(!ret) {
+        ret = SCCB_Write(sensor->slv_addr, reg, value);
+    }
+    if (ret) {
+        ESP_LOGE(TAG, "SCCB write failed: bank=%d reg=0x%02x rc=%d", (int)bank, reg, ret);
+        reg_bank = BANK_MAX;
+    }
+    return ret;"""),
+]
+
 def transform(path, source, undo=False):
     from camera_boundary import MARKER, EVENT_MARKER, transform as boundary
     if path == "driver/cam_hal.c" and undo and MARKER in source:
