@@ -63,9 +63,23 @@ class LifecyclePatchTests(unittest.TestCase):
                             task = patched.split("static void cam_task(void *arg)", 1)[1]
                             guard = task.index("queued.generation != fc_boundary_active.generation")
                             self.assertLess(guard, task.index("fc_timed_copy"))
-                            self.assertLess(task.index("fc_boundary_slots[frame_pos] = fc_boundary_active"),
+                            self.assertLess(task.index("fc_boundary_slots[completed_pos] = fc_boundary_active"),
                                             task.index("xQueueSend(cam_obj->frame_buffer_queue"))
                             self.assertIn("fc_boundary_fb(cam_obj, dma_buffer, FC_BOUNDARY_EOI);", patched)
+                            # Assert - the old DMA tail must be detached before restarting;
+                            # old buffer ownership/length survives new DMA, and publication
+                            # happens only after the staged tail is copied back.
+                            close = task[task.index("const int completed_pos"):]
+                            self.assertLess(close.index("staged = fc_timed_copy"), close.index("armed = cam_start_frame(&next_pos)"))
+                            self.assertLess(close.index("armed = cam_start_frame(&next_pos)"), close.index("memcpy(frame_buffer_event->buf"))
+                            self.assertLess(close.index("memcpy(frame_buffer_event->buf"), close.index("xQueueSend(cam_obj->frame_buffer_queue"))
+                            self.assertIn("cam_obj->frames[completed_pos].en = 1;", close)
+                            self.assertIn("else if (!cam_start_frame(&frame_pos))", close)
+                    elif path == "target/esp32/ll_cam.c":
+                        arm = patched.split("bool ll_cam_start(", 1)[1].split("esp_err_t ll_cam_config", 1)[0]
+                        self.assertLess(arm.index("I2S0.int_clr.in_suc_eof = 1;"), arm.index("I2S_ISR_ENABLE(in_suc_eof)"))
+                        self.assertLess(arm.index("I2S0.lc_conf.ahbm_rst = 0;"), arm.index("I2S0.int_clr.in_suc_eof = 1;"))
+
 
     def test_sensor_cache_and_failed_resolution(self):
         # Arrange
@@ -163,9 +177,22 @@ int main(void) {
     fc_boundary_active = (fc_boundary_frame_t){
         .generation=2, .flags=7, .start_vsync=UINT32_MAX-9,
         .arm_begin=UINT32_MAX-4, .arm_end=1, .first_eof=5,
-        .end_vsync=99, .end_wait=13, .blocks=9, .bytes=20480
+        .end_vsync=99, .end_wait=13, .blocks=9, .bytes=20480, .last_eof=70
     };
     fc_boundary_vsync = fc_boundary_active.start_vsync;
+    // Arrange - sender wraps around, including queue and final copy delays.
+    fc_arm_dequeued = 100;
+    fc_arm_tail_us = 40;
+    // Act
+    fc_arm_record(UINT32_MAX-99, fc_arm_dequeued, 1800, 2100, 2103, fc_arm_tail_us);
+    fc_arm_record(100, 110, 120, 130, 133, 4);
+    fc_arm_path(13);
+    uint32_t arm[16];
+    fastcam_driver_arm(arm);
+    // Assert - exact histogram and separate queue/work/lock peaks.
+    assert(arm[0] == 2 && arm[1] == 1 && arm[5] == 1);
+    assert(arm[7] == 2200 && arm[8] == 200 && arm[9] == 1700);
+    assert(arm[10] == 300 && arm[11] == 3 && arm[12] == 40 && arm[13] == 1);
     assert(fc_boundary_vsync == UINT32_MAX-9);
     fc_boundary_generation = 2;
     assert(fc_boundary_gen() == 2);
@@ -183,14 +210,14 @@ int main(void) {
     fastcam_driver_boundary(out);
     // Assert - exact ABI, no lost totals, bounded first four records,
     // unsigned wrap-safe intervals and actual old generation.
-    assert(sizeof(out)/sizeof(out[0]) == 271);
-    assert(out[0] == 1);
+    assert(sizeof(out)/sizeof(out[0]) == 291);
+    assert(out[0] == 1 && fastcam_driver_stale_boundary() == 1);
     const uint32_t *eoi = out+1+FC_BOUNDARY_EOI*FC_BOUNDARY_GROUP_WORDS;
     assert(eoi[0] == 6 && eoi[1] == 4);
     const uint32_t *r = eoi+2;
     assert(r[0] == 2 && r[1] == 7 && r[2] == 5 && r[3] == 6);
     assert(r[4] == 10 && r[5] == 109 && r[6] == 13);
-    assert(r[7] == 9 && r[8] == 20480 && r[9] == 140 && r[12] == 2);
+    assert(r[7] == 9 && r[8] == 20480 && r[9] == 140 && r[12] == 2 && r[13] == 29);
     const uint32_t *stale = out+1+FC_BOUNDARY_STALE*FC_BOUNDARY_GROUP_WORDS;
     assert(stale[0] == 1 && stale[1] == 1 && stale[2+10] == 1);
     const uint32_t *good = out+1+FC_BOUNDARY_GOOD*FC_BOUNDARY_GROUP_WORDS;
@@ -210,6 +237,124 @@ int main(void) {
             src.write_text(harness + helpers + main)
             # Act / Assert - run the actual embedded C on the host.
             subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_v24_tail_handoff_host_c(self):
+        # Arrange - extract the actual patched VSYNC branch, mock DMA reset
+        # overwriting the ring and queue ownership, then compile/run on host.
+        root = os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("set FASTCAM_CAMERA_COMPONENT to exact v2.1.3 source")
+        raw = (Path(root) / "driver/cam_hal.c").read_text()
+        source = transform("driver/cam_hal.c", diagnostics(jpeg(raw, percent=200), events=True))
+        branch = source.split("} else if (cam_event == CAM_VSYNC_EVENT) {", 1)[1]
+        branch = branch.split("\n                }\n            }\n            break;", 1)[0]
+        stub = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#define FC_BOUNDARY_SLOTS 8
+#define FC_BOUNDARY_OVERFLOW 4
+#define CAM_STATE_IDLE 0
+#define pdTRUE 1
+#define ESP_CAMERA_ETS_PRINTF(...) ((void)0)
+#define DRAM_STR(x) x
+typedef struct { unsigned len; uint8_t *buf; } camera_fb_t;
+typedef struct { camera_fb_t fb; int en; } frame_t;
+typedef struct {
+    frame_t frames[3]; bool jpeg_mode, psram_mode;
+    unsigned fb_size, dma_half_buffer_cnt, dma_half_buffer_size, recv_size, state;
+    uint8_t *dma_buffer; void *frame_buffer_queue, *event_queue;
+} cam_t;
+typedef struct { unsigned end_vsync, end_wait, blocks, flags, bytes; } boundary_t;
+static boundary_t fc_boundary_active, fc_boundary_slots[8];
+static uint32_t fc_arm_tail_us;
+static cam_t cam, *cam_obj=&cam;
+static uint8_t ring[16384], old[4096], other[4096], third[4096], fc_tail[2048];
+static unsigned path, published, starts, attempts, pending, aborts, full, recover_on_arm;
+static unsigned clock_us;
+static unsigned esp_timer_get_time(void){return ++clock_us;}
+static void ll_cam_stop(cam_t *c){(void)c;}
+static void fc_integrity_inc(unsigned i){(void)i;}
+static void fc_diag_inc(unsigned i){(void)i;}
+static bool fc_recovery_requested(void){return pending;}
+static void fc_abort_frame(cam_t *c){++aborts;c->state=CAM_STATE_IDLE;pending=0;}
+static unsigned uxQueueMessagesWaiting(void *q){(void)q;return 0;}
+static void fc_boundary_record(unsigned k,boundary_t *f,unsigned g,unsigned t,unsigned p){
+    (void)k;(void)f;(void)g;(void)t;(void)p;
+}
+static size_t fc_timed_copy(cam_t *c,uint8_t *out,const uint8_t *in,size_t n,bool s,bool final){
+    (void)c;(void)s;(void)final;for(size_t i=0;i<n/4;i++)out[i]=in[4*i];return n/4;
+}
+static bool cam_start_frame(int *pos){
+    ++attempts;
+    if(recover_on_arm){pending=1;return false;}
+    for(int i=0;i<3;i++)if(cam.frames[i].en){
+        *pos=i;++starts;memset(ring,0xee,sizeof(ring));return true;
+    }
+    return false;
+}
+static int xQueueSend(void *q,void *ptr,int wait){
+    (void)q;(void)wait;
+    camera_fb_t *frame=*(camera_fb_t **)ptr;
+    assert(frame==&cam.frames[0].fb && frame->len==4096);
+    assert(frame->buf[2048]==0x5a && frame->buf[4095]==0x5a);
+    assert(fc_boundary_slots[0].bytes==4096 && cam.frames[0].en==0);
+    if(full){full=0;return 0;}
+    ++published;return pdTRUE;
+}
+static int xQueueReceive(void *q,void *ptr,int wait){
+    (void)q;(void)wait;*(camera_fb_t **)ptr=&cam.frames[1].fb;return pdTRUE;
+}
+static void cam_give(camera_fb_t *fb){assert(fb==&cam.frames[1].fb);cam.frames[1].en=1;}
+static void fc_arm_path(unsigned p){path=p;}
+static int run(void){
+    int frame_pos=0,cnt=1;
+    camera_fb_t *frame_buffer_event=&cam.frames[0].fb;
+    size_t pixels_per_dma=2048;
+    unsigned fc_sample_start=0,fc_dequeued_us=20;
+    struct {unsigned enqueued_us,generation;} queued={10,1};
+    do {
+"""
+        cases = r"""
+    } while(0);
+    return frame_pos;
+}
+static void setup(void){
+    memset(&cam,0,sizeof(cam));memset(ring,0x5a,sizeof(ring));memset(old,0,sizeof(old));
+    cam.frames[0]=(frame_t){{2048,old},1};
+    cam.frames[1]=(frame_t){{123,other},1};
+    cam.frames[2]=(frame_t){{123,third},0};
+    cam.jpeg_mode=true;cam.fb_size=4096;cam.dma_half_buffer_cnt=2;
+    cam.dma_half_buffer_size=8192;cam.dma_buffer=ring;cam.state=1;
+    path=published=starts=attempts=pending=aborts=full=recover_on_arm=0;
+}
+int main(void){
+    // Arrange
+    setup();
+    // Act / Assert - early restart overwrites ring, but published tail is intact.
+    assert(run()==1 && published==1 && starts==1 && path==13);
+    assert(cam.frames[1].fb.len==0 && cam.frames[0].en==0);
+    // Arrange - no spare buffer until queue eviction returns one.
+    setup();cam.frames[1].en=0;full=1;
+    // Act / Assert - fallback after publication; no double start or wrong slot.
+    assert(run()==1 && published==1 && attempts==2 && starts==1 && path==14);
+    // Arrange - overflow occurs at the early-restart recovery guard.
+    setup();recover_on_arm=1;
+    // Act / Assert - incomplete old frame never published; its slot released.
+    assert(run()==0 && aborts==1 && published==0 && starts==0 && cam.frames[0].en==1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src = Path(temp) / "tail.c"
+            exe = Path(temp) / "tail"
+            src.write_text(stub + branch + cases)
+            # Act / Assert - execute actual source branch, not a Python model.
+            subprocess.run([shutil.which("cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                             str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 

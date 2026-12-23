@@ -98,6 +98,8 @@ jobs:
             exit 1
           }
           awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_boundary" { found=1 } END { exit !found }' build/integrity-symbols.txt
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_arm" { found=1 } END { exit !found }' build/integrity-symbols.txt
+          awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_stale_boundary" { found=1 } END { exit !found }' build/integrity-symbols.txt
           python tools/camera_lifecycle.py check-lifecycle
           python tools/lwip_newreno.py check-newreno
           python tools/camera_lifecycle.py stock

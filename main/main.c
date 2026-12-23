@@ -141,6 +141,8 @@ extern void fastcam_driver_integrity_detail(uint32_t *out) __attribute__((weak))
 extern void fastcam_driver_integrity_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_boundary(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_arm(uint32_t *out) __attribute__((weak));
+extern uint32_t fastcam_driver_stale_boundary(void) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
 // comparisons, but separately classify completed frame writes.
@@ -799,23 +801,23 @@ static esp_err_t status(httpd_req_t *r){
     }
     METRIC_CHUNK("fastcam_dma_boundary_config %u\n",(unsigned)(fastcam_driver_boundary!=NULL));
     if(fastcam_driver_boundary){
-        /* Version 23: 5 groups, 4 records each, 13 fields per record. */
-        static uint32_t d[271];fastcam_driver_boundary(d);
+        /* Version 24: 5 groups, 4 records each, 14 fields per record. */
+        static uint32_t d[291];fastcam_driver_boundary(d);
         static const char *const kinds[]={"soi","eoi","stale","good","overflow"};
         static const char *const fields[]={
             "generation","flags","vsync_to_arm_us","arm_us",
             "arm_to_first_eof_us","vsync_span_us","end_queue_wait_us",
             "eof_blocks","length_bytes","event_time_us_low32",
-            "observed_generation","start_vsync_us_low32","pending_events"
+            "observed_generation","start_vsync_us_low32","pending_events","last_eof_to_vsync_us"
         };
         METRIC_CHUNK("fastcam_dma_stale_boundary_events_total %u\n",(unsigned)d[0]);
         for(unsigned g=0;g<5;g++){
-            const uint32_t *group=&d[1+54*g];
+            const uint32_t *group=&d[1+58*g];
             unsigned stored=group[1]<=4?group[1]:4;
             METRIC_CHUNK("fastcam_dma_boundary_%s_total %u\nfastcam_dma_boundary_%s_stored %u\n",
                          kinds[g],(unsigned)group[0],kinds[g],stored);
             for(unsigned i=0;i<stored;i++){
-                const uint32_t *v=&group[2+13*i];
+                const uint32_t *v=&group[2+14*i];
                 for(unsigned f=0;f<12;f+=3){
                     METRIC_CHUNK("fastcam_dma_boundary_%s_%u_%s %u\n"
                                  "fastcam_dma_boundary_%s_%u_%s %u\n"
@@ -824,9 +826,22 @@ static esp_err_t status(httpd_req_t *r){
                                  kinds[g],i,fields[f+1],(unsigned)v[f+1],
                                  kinds[g],i,fields[f+2],(unsigned)v[f+2]);
                 }
-                METRIC_CHUNK("fastcam_dma_boundary_%s_%u_%s %u\n",kinds[g],i,fields[12],(unsigned)v[12]);
+                METRIC_CHUNK("fastcam_dma_boundary_%s_%u_%s %u\nfastcam_dma_boundary_%s_%u_%s %u\n",
+                             kinds[g],i,fields[12],(unsigned)v[12],kinds[g],i,fields[13],(unsigned)v[13]);
             }
         }
+    }
+    METRIC_CHUNK("fastcam_dma_arm_config %u\n",(unsigned)(fastcam_driver_arm!=NULL));
+    if(fastcam_driver_arm){
+        uint32_t d[16];fastcam_driver_arm(d);
+        static const char *const names[]={
+            "samples","le250_us","250_to_500_us","500_to_1000_us","1000_to_2000_us",
+            "2000_to_3000_us","gt3000_us","peak_us","sender_to_dequeue_peak_us",
+            "dequeue_to_lock_peak_us","lock_wait_peak_us","start_peak_us","tail_copy_peak_us",
+            "early_restart","fallback_restart","no_restart"
+        };
+        for(unsigned i=0;i<16;i++)
+            METRIC_CHUNK("fastcam_dma_arm_%s %u\n",names[i],(unsigned)d[i]);
     }
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
@@ -2003,7 +2018,38 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
     vTaskDelay(pdMS_TO_TICKS(1000));
     capture_phase_sample(trace,FC_PHASE_AFTER_SETTLE);
     if(deferred)fastcam_camera_start_deferred();
-    for(unsigned i=0;i<CONFIG_FC_BUFFERS;i++){camera_fb_t *fb=esp_camera_fb_get();if(!fb){atomic_fetch_add(&camera_warmup_errors,1);ESP_LOGE(TAG,"Camera warmup frame unavailable (%u)",i);camera_close_driver();return ESP_FAIL;}esp_camera_fb_return(fb);}
+    // v24: require a consecutive clean warmup, not just N returned buffers.
+    // Rejected marker/overflow events remain counted; no extra settling delay
+    // or sensor register changes. The deadline bounds starting additional gets;
+    // a single driver fb_get has its existing 4-second timeout.
+    unsigned clean=0;
+    const bool verified_warmup=fastcam_driver_arm && fastcam_driver_stats && fastcam_driver_stale_boundary;
+    const unsigned attempts=verified_warmup?CONFIG_FC_BUFFERS*2+3:CONFIG_FC_BUFFERS;
+    const int64_t deadline=esp_timer_get_time()+6000000;
+    for(unsigned i=0;i<attempts && clean<CONFIG_FC_BUFFERS;i++){
+        if(verified_warmup && esp_timer_get_time()>=deadline)break;
+        uint32_t before[9],after[9];
+        uint32_t stale_before=0;
+        if(verified_warmup){
+            fastcam_driver_stats(before);
+            stale_before=fastcam_driver_stale_boundary();
+        }
+        camera_fb_t *fb=esp_camera_fb_get();
+        if(!fb)break;
+        esp_camera_fb_return(fb);
+        bool fault=false;
+        if(verified_warmup){
+            fastcam_driver_stats(after);
+            for(unsigned k=0;k<6;k++)if(after[k]!=before[k])fault=true;
+            if(fastcam_driver_stale_boundary()!=stale_before)fault=true;
+        }
+        clean=fault?0:clean+1;
+    }
+    if(clean<CONFIG_FC_BUFFERS){
+        atomic_fetch_add(&camera_warmup_errors,1);
+        ESP_LOGE(TAG,"Camera warmup did not produce a clean frame run (%u)",clean);
+        camera_close_driver();return ESP_FAIL;
+    }
     return ESP_OK;
 }
 void app_main(void){

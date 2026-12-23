@@ -254,6 +254,44 @@ def capture_phase_deltas(capture):
     return result
 
 
+def phase_fault_summary(captures):
+    """Separate startup and measured faults without concealing incomplete evidence."""
+    traces = [c.get("phase_deltas") for c in captures]
+    if not traces or any(t is None for t in traces):
+        return None
+    startup = CAPTURE_PHASES[:CAPTURE_PHASES.index("timed_capture")]
+    shutdown = CAPTURE_PHASES[CAPTURE_PHASES.index("timed_capture")+1:]
+    groups = {"startup": startup, "timed": ("timed_capture",), "after_timed": shutdown}
+    return {name: sum(t[p]["faults"][k] for t in traces for p in phases
+                      for k in PHASE_FAULT_KEYS) for name, phases in groups.items()}
+
+
+def arm_summary(sessions):
+    """Per-claim histogram counts are gauges, not boot-lifetime counter deltas."""
+    prefix = "fastcam_dma_arm_"
+    keys = ("le250_us", "250_to_500_us", "500_to_1000_us", "1000_to_2000_us",
+            "2000_to_3000_us", "gt3000_us")
+    samples = [s.get("diagnostics", {}) for s in sessions]
+    if not samples or not any(s.get(prefix+"config") == 1 for s in samples):
+        return None
+    totals = [0] * len(keys)
+    peaks = {k: 0 for k in ("peak_us", "sender_to_dequeue_peak_us",
+                            "dequeue_to_lock_peak_us", "lock_wait_peak_us",
+                            "start_peak_us", "tail_copy_peak_us")}
+    for s in samples:
+        values = [s.get(prefix+k) for k in (*keys, "samples", *peaks)]
+        if (s.get(prefix+"config") != 1 or
+                any(not isinstance(v, (int, float)) or not 0 <= v <= 0xffffffff
+                    or int(v) != v for v in values) or sum(values[:6]) != values[6]
+                or not values[6]):
+            return "DMA arm latency: incomplete or invalid per-claim evidence"
+        totals = [a+int(b) for a,b in zip(totals, values[:6])]
+        peaks = {k:max(v,int(s[prefix+k])) for k,v in peaks.items()}
+    return (f"DMA arm latency: {sum(totals)} samples, >2ms={sum(totals[4:])}, "
+            + " / ".join(f"{k}={v}" for k,v in peaks.items())
+            + "; buckets=" + str(totals))
+
+
 def eoi_event_phases(phases, metrics_after):
     """Correlate bounded low-32 timestamps with the nearest phase interval.
     Boundary sampling is not atomic with the event, so this is diagnostic only.
@@ -455,6 +493,18 @@ def summary(rows):
                           for key in PHASE_FAULT_KEYS}
                 lines.append("    " + phase + ": " +
                              ", ".join(f"{key}={value}" for key, value in totals.items()))
+
+        phase_totals = phase_fault_summary(row.get("captures", []))
+        if phase_totals is not None:
+            lines.append("  Phase fault totals (six driver counters; stale events separate): "
+                         + ", ".join(f"{k}={v}" for k,v in phase_totals.items()))
+            delivered = sum(c.get("frames", 0) for c in row["captures"])
+            if delivered > 0:
+                lines.append(f"  Timed capture faults/1000 delivered frames (six counters): "
+                             f"{1000*phase_totals['timed']/delivered:.2f}")
+        arm = arm_summary(row.get("capture_sessions", []))
+        if arm is not None:
+            lines.append("  " + arm)
 
         if stream_rate is not None:
             lines.append(f"  Stream fault events/1000 server-sent frames: {stream_rate:.2f}")
