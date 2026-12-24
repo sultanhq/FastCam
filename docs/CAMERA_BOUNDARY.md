@@ -221,3 +221,84 @@ If the 24 MHz dark mode still fails, preserve all per-session JSON and serial
 SCCB logs (if accessible), compare sensor/DMA observations, and instrument
 physical HREF/PCLK/VSYNC if necessary. Do not merge on host tests alone;
 ESPHome extraction stays deferred until standalone qualification.
+
+## v0.8.21.26 — standalone qualification candidate
+
+Based on merged PR #41 (v25, 0d8171a5), main 8ea9b098. v25 capture-only
+was substantially improved (18 completed controlled sessions, one SOI,
+no missing EOI); streaming remains the blocker. Five-minute Q8 lit
+24/20 MHz runs decoded 9.804/11.035 FPS with 160/63 EOF overflows.
+Q16 dark 24/20 MHz decoded 13.047/11.888 with 110/0 EOF overflows.
+Q16 lit 24/20 MHz decoded 14.822/11.897 with 7/0 EOF overflows,
+5/1 SOI and 11/1 stale events; neither FFmpeg log contained warnings.
+At Q16 lit 24 MHz the arm peak was 6981 us and sender/dequeue peak
+6864 us; capture-only arm peak was 864 us. This is evidence of a
+stream-load interaction, not proof that Wi-Fi throughput or a particular
+scheduler lock is the root cause. Boot low-water as low as 10691 B
+on Q16 dark; the Q16 lit boot floor was 22395 B. These are cumulative
+per-region minima, not simultaneous or session-local free heap.
+
+Changes, without changing clocks, FPS, requested JPEG Q, DVP14,
+56 KiB/8 KiB ring, framebuffer count/size, TCP window, Wi-Fi TX/BA,
+task priorities or flash/PSRAM configuration:
+
+* Keep the generation mux from hardware IRQ read/clear through enqueue;
+  at observed VSYNC stop RX/link before submitting the close, flush any
+  latched EOF before the VSYNC, and retain pre-stop registers in the
+  queued event. The producer still owns arm, copy, publication and recovery.
+  This prevents an old IRQ snapshot from being delivered after a new arm
+  and narrows the time during which the next sensor frame could overwrite
+  the stopped frame's tail. No GPIO ISR service relocation; the ESP-IDF
+  GPIO installation internally uses IPC. Allocate only the I2S EOF IRQ on
+  the configured camera core via existing SDK IPC, without a new task.
+* The classic ESP32 IRQ checks ring-relative I2S IN_EOF_DES_ADDR against
+  the expected last descriptor of each block and refuses skipped or
+  repeated completion identities. Reserve one block for the DMA writer,
+  counting the copy in progress as outstanding until the task finishes;
+  any mismatch/backlog forces existing recovery and increments the legacy
+  EOF counter. The pinned IDF 5.4.2 I2S structure exposes the address as
+  uint32_t. Correct hardware address/descriptor correspondence and IRQ
+  timing must be proven by the first physical trial; no bypass on mismatch.
+* Drop a full-buffer tail rather than publish a truncated candidate.
+  Non-PSRAM OV2640 JPEG consumer validates baseline frame dimensions,
+  length-delimited markers and scan structure (including FF00 and ordered
+  restart markers), selecting the first genuine EOI rather than the last
+  stale one in a padded block. No new frame buffer or full IDCT/Huffman
+  decode, so legal entropy corruption remains possible; FFmpeg and
+  controlled visual/service evidence are still required.
+* Quiesce IRQs and require task shutdown acknowledgement before deallocating
+  queue/ring/framebuffers. A timeout is an error, not permission to free
+  still-owned memory. Longer bounded PWDN/wake dwell and deferred OV2640
+  sensor programming before DMA/task allocation reduce startup concurrency
+  and failure-path allocation churn; the exact 0x20002 retry is retained
+  and still counted. The underlying SCCB/NACK cause is not yet proven.
+* Direct-stream writes use bounded 16 KiB segments (4 KiB under measured
+  live heap pressure) and a bounded 50 ms drain wait below 32 KiB, closing
+  rather than replaying a partial multipart frame if live free remains
+  under 16 KiB. TCP/BA allocation configuration is unchanged; this guard
+  cannot guarantee against transient allocations inside a socket write.
+  Measure throughput and memory impact. Hold exclusive camera ownership
+  until session teardown and final heap/stack counters are frozen.
+* New lifetime descriptor/ring/structure rejection counters are required
+  for v26 qualification; they overlap legacy EOF/EOI counters and must
+  not be summed as independent corrupt-frame counts. Stream-local ID,
+  elapsed time, end reason and TX heap guard counters distinguish a
+  runner-correlated terminal write (reason 2) from other failures
+  (reason 3) or pressure termination (reason 4). A matching window and
+  SIGINT are correlation, not proof of TCP causality.
+  Align matrix stop guard with existing 16 KiB qualification floor,
+  including fine sampled stream minimum and TX guard termination.
+
+First gate: trial OTA, real video and successful short FFmpeg decode,
+zero descriptor/ring/structure rejects and allocation failures, ready
+and comfortable heap/stack. Confirm explicitly only if clean. Run Q8 and
+Q16 at both clocks, lights off then on, three 60-second capture windows
+and 300 seconds streaming per case with fixed Q and stable scene/BSSID.
+All sessions must complete, zero driver/init/retry/stale/structure faults,
+zero decoder warnings, 16 KiB boot/fine/live heap and existing stack
+thresholds; only a runner-correlated final write is permissible.
+Require at least 95% of the matched capture and decoded FPS baseline
+without accepting a previously corrupt baseline as qualified; assess
+throughput limits of high-Q JPEG independently. Then repeat stability,
+adaptive priority sweeps, Frigate soak and settings/OTA recovery evidence
+under Epic #30. Do not extract ESPHome or merge before validation.

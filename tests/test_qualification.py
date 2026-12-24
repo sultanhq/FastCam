@@ -196,6 +196,35 @@ class GateTests(unittest.TestCase):
         # Assert
         self.assertEqual(q.overall(checks),"FAIL")
 
+    def test_v26_requires_structure_and_terminal_evidence(self):
+        # Arrange - complete legacy-shaped row with v26 counters and session.
+        m,rows=fixture()
+        row=next(iter(rows["round-01"].values()))
+        stream=row["stream"]; after=stream["metrics_after"]
+        after.update({"fastcam_dma_v26_config":1,"fastcam_stream_session_id":2,
+                      "fastcam_stream_end_reason":2,"fastcam_stream_elapsed_ms":120100,
+                      "fastcam_stream_tx_heap_stops":0,"fastcam_stream_fine_heap_samples":100,
+                      "fastcam_stream_fine_heap_min_bytes":20000})
+        stream["metrics_before"]["fastcam_stream_session_id"]=1
+        stream.update({"exit_code":255,"runner_sigint":True})
+        for phase in (row["capture_counters"],stream["counter_delta"]):
+            phase.update({k:0 for k in q.V26_COUNTERS})
+        # Act / Assert - v26 evidence present and terminal write correlated.
+        results=[]
+        q.measure_row(row,row["label"],m["params"],results,"v26",m)
+        self.assertEqual(q.overall(results),"PASS")
+        # Arrange - marker-valid malformed structure reported by the driver.
+        stream["counter_delta"][q.V26_COUNTERS[2]]=1
+        # Act / Assert
+        results=[];q.measure_row(row,row["label"],m["params"],results,"v26",m)
+        self.assertEqual(q.overall(results),"FAIL")
+        # Arrange - remove fault but no proof of terminal write.
+        stream["counter_delta"][q.V26_COUNTERS[2]]=0
+        stream["runner_sigint"]=False
+        # Act / Assert
+        results=[];q.measure_row(row,row["label"],m["params"],results,"v26",m)
+        self.assertEqual(q.overall(results),"FAIL")
+
     def test_v25_initialization_failure_gates_qualification(self):
         for value, expected in ((1,"FAIL"), (None,"BLOCKED"), (0,"PASS")):
             with self.subTest(value=value):

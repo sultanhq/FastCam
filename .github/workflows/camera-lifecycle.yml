@@ -6,6 +6,9 @@ on:
       - 'tools/camera_lifecycle.py'
       - 'tools/camera_boundary.py'
       - 'tools/quality_matrix.py'
+      - 'tools/qualification.py'
+      - 'tests/test_quality_matrix.py'
+      - 'tests/test_qualification.py'
       - 'tests/test_camera_lifecycle.py'
       - 'tests/test_camera_integrity.py'
       - 'tests/test_timing.c'
@@ -32,6 +35,8 @@ jobs:
           printf '%s\n' 'CONFIG_FC_SSID="fastcam-ci"' 'CONFIG_FC_PASSWORD="fastcam-ci-only"' 'CONFIG_FC_LED_TOKEN="ci-only"' > sdkconfig.ci.defaults
           idf.py -D SDKCONFIG_DEFAULTS='sdkconfig.defaults;profiles/mjpeg.defaults;profiles/net-preferred.defaults;profiles/net-stall.defaults;profiles/cam-adaptive-startup.defaults;profiles/net-timer50.defaults;sdkconfig.ci.defaults' set-target esp32
           FASTCAM_CAMERA_COMPONENT=managed_components/espressif__esp32-camera python tests/test_camera_lifecycle.py
+          python tests/test_quality_matrix.py
+          python tests/test_qualification.py
           grep -qx 'CONFIG_FC_SSID="fastcam-ci"' sdkconfig
           grep -qx 'CONFIG_FC_PASSWORD="fastcam-ci-only"' sdkconfig
           grep -qx 'CONFIG_FC_LED_TOKEN="ci-only"' sdkconfig
