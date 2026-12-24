@@ -435,6 +435,11 @@ int main(void) {
         self.assertLess(eof.index("fastcam_dma_send_stamped(cam"),eof.rindex("fastcam_dma_snapshot_done();"))
         self.assertIn("addr & 0xfffffu",hal)
         self.assertIn("fc_v26_produced, fc_v26_consumed",hal)
+        close=hal.split("esp_err_t cam_deinit(void)",1)[1].split("void cam_stop(void)",1)[0]
+        self.assertLess(close.index("fc_shutdown, 1"),close.index("ll_cam_deinit(cam_obj)"))
+        self.assertLess(close.index("fc_shutdown_ack"),close.index("vTaskDelete"))
+        self.assertLess(close.index("vTaskDelete"),close.index("vQueueDelete"))
+        self.assertIn("if (cam_obj) return ESP_ERR_INVALID_STATE;",hal)
         fn=hal.split("static inline __attribute__((always_inline)) bool fc_v26_room",1)[1].split("\n}",1)[0]
         with tempfile.TemporaryDirectory() as temp:
             src=Path(temp)/"ring.c";exe=Path(temp)/"ring"
@@ -452,6 +457,64 @@ int main(void){
     return 0;
 }
 """)
+            subprocess.run([shutil.which("cc"),"-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
+    def test_v26_bounded_stream_heap_guard_host_c(self):
+        # Arrange - actual firmware send helper, controlled heap and send stub.
+        app=(Path(__file__).resolve().parents[1]/"main/main.c").read_text()
+        guard=app.split("#define FC_TX_HEAP_RESERVE",1)[1].split("static esp_err_t video_write",1)[0]
+        harness=r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <assert.h>
+#define CONFIG_FC_TX_SEGMENT_BYTES 0
+#define atomic_fetch_add(p,v) (*(p)+=(v))
+typedef struct { int unused; } httpd_req_t;
+static unsigned stream_tx_heap_waits,stream_tx_heap_stops,free_now=60000;
+static unsigned writes,sent,peak,recover_at,fail_at,ticks;
+static int64_t now;
+static unsigned sample_fine_heap(void){return free_now;}
+static int64_t esp_timer_get_time(void){return now;}
+static void vTaskDelay(int t){(void)t;now+=10000;if(++ticks==recover_at)free_now=60000;}
+static int stream_http_write(void *r,const char *p,size_t n){(void)r;(void)p;(void)n;return 0;}
+typedef int (*writer)(void *,const char *,size_t);
+static bool fc_write_all(writer fn,void *r,const char *p,size_t n){
+    (void)fn;(void)r;
+    assert(p && n>0 && n<=16384);
+    if(++writes==fail_at)return false;
+    sent+=n;if(n>peak)peak=n;return true;
+}
+"""
+        cases=r"""
+int main(void){
+    httpd_req_t req={0};static char payload[40000];
+    // Arrange - healthy memory.
+    // Act / Assert - bounded sends, all original bytes, no pressure delay.
+    assert(stream_payload_guarded(&req,payload,sizeof payload));
+    assert(sent==sizeof payload && peak==16384 && writes==3 && !stream_tx_heap_waits);
+    // Arrange - pressure recovers.
+    free_now=20000;recover_at=2;writes=sent=0;
+    // Act / Assert - drain wait resumes original payload once.
+    assert(stream_payload_guarded(&req,payload,sizeof payload));
+    assert(ticks==2 && sent==sizeof payload && stream_tx_heap_waits==1);
+    // Arrange - persistent memory starvation.
+    free_now=10000;recover_at=0;writes=sent=0;
+    // Act / Assert - no write, bounded stop, no replay.
+    assert(!stream_payload_guarded(&req,payload,sizeof payload));
+    assert(!writes && !sent && stream_tx_heap_stops==1 && ticks==7);
+    // Arrange - peer fails on second segment.
+    free_now=60000;writes=sent=0;fail_at=2;
+    // Act / Assert - do not retry a partially sent frame.
+    assert(!stream_payload_guarded(&req,payload,sizeof payload));
+    assert(writes==2 && sent==16384);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src=Path(temp)/"tx.c";exe=Path(temp)/"tx"
+            src.write_text(harness+"#define FC_TX_HEAP_RESERVE"+guard+cases)
             subprocess.run([shutil.which("cc"),"-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
 

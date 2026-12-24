@@ -513,6 +513,14 @@ static void fc_dma_install_on_core(void *arg)
 # quiesce the camera producer before its task/queue can be deleted, including
 # an early-restart in flight. Interrupt handlers are removed before queue free.
 EDITS["driver/cam_hal.c"] += [
+    ("    CAM_CHECK(NULL != config, \"config pointer is invalid\", ESP_ERR_INVALID_ARG);\n\n    esp_err_t ret = ESP_OK;\n    cam_obj = (cam_obj_t *)heap_caps_calloc",
+     """    CAM_CHECK(NULL != config, "config pointer is invalid", ESP_ERR_INVALID_ARG);
+    /* A timed-out shutdown retains its object; never replace it until
+       producer acknowledgement and cleanup (or a controlled reboot). */
+    if (cam_obj) return ESP_ERR_INVALID_STATE;
+
+    esp_err_t ret = ESP_OK;
+    cam_obj = (cam_obj_t *)heap_caps_calloc"""),
     ("    while (1) {",
      """    while (1) {
         if (__atomic_load_n(&fc_shutdown, __ATOMIC_ACQUIRE)) {
