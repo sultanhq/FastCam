@@ -20,12 +20,11 @@ import sys
 
 import ota_update
 from quality_matrix import (FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
-                            WIFI_COUNTERS, INIT_COUNTERS, idle, request)
+                            WIFI_COUNTERS, INIT_COUNTERS, V26_COUNTERS, terminal_write_verified, MIN_HEAP, idle, request)
 
 SCHEMA = 1
 FLASH_BYTES = 4 * 1024 * 1024
 SLOT_BYTES = ota_update.SLOT_BYTES
-MIN_HEAP = 16 * 1024
 MIN_VIDEO_STACK = 1536
 MIN_OTHER_STACK = 768
 MIN_MEDIAN_RATIO = .95
@@ -195,7 +194,15 @@ def measure_row(row,mode,params,results,tag,meta):
     init_expected=any(s.get("fastcam_dma_v25_config")==1 or init_key in s for s in snapshots) or any(init_key in phase for phase in (captures,counters))
     if init_expected and not all(numeric(v) and v>=0 for v in init_values):
         missing.append(init_key+" (missing/invalid phase delta)")
-    if any(numeric(v) and v>0 for v in init_values):
+    v26_expected=meta.get("artifact",{}).get("version")=="0.8.21.26" or any(s.get("fastcam_dma_v26_config")==1 for s in snapshots) or any(
+        k in phase for phase in (captures,counters) for k in V26_COUNTERS)
+    v26_bad=[k for k in V26_COUNTERS for phase in (captures,counters)
+             if numeric(phase.get(k)) and phase[k]>0]
+    if v26_expected:
+        missing.extend(k for k in V26_COUNTERS if not all(numeric(p.get(k)) and p[k]>=0 for p in (captures,counters)))
+    if v26_bad:
+        require(results,tag+"/integrity",False,"v26 integrity faults: "+str(v26_bad))
+    elif any(numeric(v) and v>0 for v in init_values):
         require(results,tag+"/integrity",False,"driver init errors (even if recovered): "+str(init_values))
     elif boundary_bad:
         require(results,tag+"/integrity",False,"stale DMA boundary events rejected: "
@@ -205,7 +212,8 @@ def measure_row(row,mode,params,results,tag,meta):
     else:
         bad=[k for k in DIAG_KEYS[:-1] if counters[k]!=0 or captures[k]!=0]
         writes=counters[DIAG_KEYS[-1]]
-        ok=(not bad and captures[DIAG_KEYS[-1]]==0 and captures["fastcam_failed_frames_total"]==0
+        end_ok = writes==0 or (writes==1 and (terminal_write_verified(stream) if v26_expected else stream.get("status")=="completed_window"))
+        ok=(not bad and end_ok and captures[DIAG_KEYS[-1]]==0 and captures["fastcam_failed_frames_total"]==0
             and 0<=writes<=1 and 0<=counters["fastcam_failed_frames_total"]<=writes
             and counters["fastcam_frames_total"]>0)
         require(results,tag+"/integrity",ok,"zero camera errors; at most one end-of-window write; "+str(bad))
@@ -221,6 +229,8 @@ def measure_row(row,mode,params,results,tag,meta):
     keys={"fastcam_min_free_internal_heap_bytes":MIN_HEAP,
           "fastcam_stream_heap_min_bytes":MIN_HEAP,"fastcam_video_stack_high_water":MIN_VIDEO_STACK,
           "fastcam_control_stack_high_water":MIN_OTHER_STACK}
+    if v26_expected:
+        keys["fastcam_stream_fine_heap_min_bytes"]=MIN_HEAP
     if meta.get("target")=="esphome":
         # Native ESPHome loop/API may share a task; report measured actual
         # task headroom under both names if so, never synthetic placeholders.
@@ -234,7 +244,9 @@ def measure_row(row,mode,params,results,tag,meta):
     alloc_before=before.get("fastcam_alloc_failures_total")
     alloc_after=m.get("fastcam_alloc_failures_total")
     sampled=m.get("fastcam_video_stack_sampled")==1 and numeric(m.get("fastcam_stream_heap_samples")) and m["fastcam_stream_heap_samples"]>0
-    if low or (numeric(alloc_after) and numeric(alloc_before) and (alloc_before!=0 or alloc_after!=0)):
+    if v26_expected:
+        sampled=sampled and numeric(m.get("fastcam_stream_fine_heap_samples")) and m["fastcam_stream_fine_heap_samples"]>0
+    if low or (v26_expected and m.get("fastcam_stream_tx_heap_stops",0)>0) or (numeric(alloc_after) and numeric(alloc_before) and (alloc_before!=0 or alloc_after!=0)):
         require(results,tag+"/headroom",False,"low headroom or allocation failures: "+str(low))
     elif unknown or not sampled or not numeric(alloc_before) or not numeric(alloc_after):
         require(results,tag+"/headroom",None,"headroom not sampled: "+str(unknown))

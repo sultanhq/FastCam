@@ -36,6 +36,10 @@ DIAG_KEYS = ("fastcam_dma_eof_overflows_total", "fastcam_dma_vsync_overflows_tot
              "fastcam_stream_capture_failures_total", "fastcam_stream_write_failures_total")
 
 
+MIN_HEAP = 16 * 1024
+V26_COUNTERS = ("fastcam_dma_v26_descriptor_errors_total", "fastcam_dma_v26_ring_guard_total",
+                "fastcam_dma_v26_jpeg_structure_rejects_total")
+
 BOUNDARY_COUNTER = "fastcam_dma_stale_boundary_events_total"
 INIT_COUNTERS = ("fastcam_camera_driver_init_errors_total",
                  "fastcam_camera_framesize_retries_total",
@@ -82,7 +86,7 @@ def memory_flags(row):
     m = phase.get("metrics_after", {})
     flags = []
     for capture in row.get("captures", []):
-        if capture.get("heap_samples", 0) > 0 and 0 <= capture.get("heap_min_bytes", 8192) < 8192:
+        if capture.get("heap_samples", 0) > 0 and 0 <= capture.get("heap_min_bytes", MIN_HEAP) < MIN_HEAP:
             flags.append("low-capture-heap")
             break
     before = phase.get("metrics_before", {}).get("fastcam_alloc_failures_total")
@@ -90,14 +94,19 @@ def memory_flags(row):
     if isinstance(before, (int, float)) and isinstance(after, (int, float)) and after > before:
         flags.append("allocation-failure")
     boot = m.get("fastcam_min_free_internal_heap_bytes")
-    if isinstance(boot, (int, float)) and 0 <= boot < 8192:
+    if isinstance(boot, (int, float)) and 0 <= boot < MIN_HEAP:
         flags.append("low-boot-heap")
     # Ignore stale session samples on a stream that never sent a frame.
     if (stream.get("counter_delta", {}).get("fastcam_frames_total", 0) > 0
             and m.get("fastcam_stream_heap_samples", 0) > 0):
         active = m.get("fastcam_stream_heap_min_bytes")
-        if isinstance(active, (int, float)) and 0 <= active < 8192:
+        if isinstance(active, (int, float)) and 0 <= active < MIN_HEAP:
             flags.append("low-stream-heap")
+        fine = m.get("fastcam_stream_fine_heap_min_bytes")
+        if m.get("fastcam_stream_fine_heap_samples", 0) > 0 and isinstance(fine, (int, float)) and 0 <= fine < MIN_HEAP:
+            flags.append("low-stream-fine-heap")
+        if m.get("fastcam_stream_tx_heap_stops", 0) > 0:
+            flags.append("tx-heap-stop")
     if m.get("fastcam_video_stack_sampled") == 1:
         stack = m.get("fastcam_video_stack_high_water")
         if isinstance(stack, (int, float)) and 0 <= stack < 1536:
@@ -159,10 +168,24 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS + V26_COUNTERS if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
+
+
+def terminal_write_verified(stream):
+    before, after = stream.get("metrics_before", {}), stream.get("metrics_after", {})
+    previous, current = before.get("fastcam_stream_session_id"), after.get("fastcam_stream_session_id")
+    duration = after.get("fastcam_stream_elapsed_ms")
+    requested = stream.get("requested_seconds")
+    return (stream.get("status") == "completed_window" and stream.get("runner_sigint") is True
+            and stream.get("exit_code") in (0, 255, -signal.SIGINT)
+            and isinstance(previous, (int, float)) and current == previous+1
+            and after.get("fastcam_stream_end_reason") == 2
+            and after.get("fastcam_stream_tx_heap_stops") == 0
+            and isinstance(duration, (int, float)) and isinstance(requested, (int, float))
+            and requested*1000-1500 <= duration <= (requested+5)*1000)
 
 
 def decode(host, seconds, path):
@@ -199,7 +222,7 @@ def decode(host, seconds, path):
     row = {"frames": frames, "wall_seconds": round(elapsed, 3),
            "requested_seconds": seconds, "wall_fps": round(frames / elapsed, 3),
            "status": "completed_window" if timed and not forced and frames else "failed_or_short",
-           "exit_code": code, "warning_lines": len(warnings),
+           "exit_code": code, "runner_sigint": timed and not forced, "warning_lines": len(warnings),
            "metrics_before": before, "ffmpeg_log": path.name}
     try:
         idle(host)
@@ -434,14 +457,16 @@ def integrity_flags(row):
         phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
     for phase, counters in phases:
         driver = DIAG_KEYS[:6]
-        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0])):
+        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0]) + V26_COUNTERS):
             flags.append(phase + "-integrity")
         evidence = row if phase == "capture" else row.get("stream", {})
         boundary_expected = any(evidence.get(side, {}).get("fastcam_dma_boundary_config") == 1
                                 for side in ("metrics_before", "metrics_after"))
         init_expected = any(evidence.get(side, {}).get("fastcam_dma_v25_config") == 1
                             for side in ("metrics_before", "metrics_after"))
-        if (any(k not in counters for k in driver) or (boundary_expected and BOUNDARY_COUNTER not in counters)
+        v26_expected = row.get("settings", {}).get("firmware") == "0.8.21.26" or any(evidence.get(side, {}).get("fastcam_dma_v26_config") == 1
+                            for side in ("metrics_before", "metrics_after"))
+        if (any(k not in counters for k in driver) or (v26_expected and any(k not in counters for k in V26_COUNTERS)) or (boundary_expected and BOUNDARY_COUNTER not in counters)
                 or (init_expected and INIT_COUNTERS[0] not in counters)):
             flags.append(phase + "-integrity-unverified")
     return flags
@@ -491,7 +516,9 @@ def summary(rows):
             status += "/warnings"
         counters = stream.get("counter_delta", {})
         writes = counters.get("fastcam_stream_write_failures_total")
-        if writes == 1 and stream.get("status") == "completed_window":
+        if writes == 1 and terminal_write_verified(stream):
+            status += "/terminal-write-correlated"
+        elif writes == 1 and stream.get("status") == "completed_window" and "fastcam_stream_session_id" not in stream.get("metrics_after", {}):
             status += "/final-write?"
         elif writes:
             status += "/write-fail"

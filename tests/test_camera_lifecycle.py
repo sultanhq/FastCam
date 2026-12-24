@@ -20,7 +20,15 @@ class LifecyclePatchTests(unittest.TestCase):
         for path, edits in EDITS.items():
             with self.subTest(path=path):
                 # Arrange - unique anchors, preserving unrelated bytes.
-                original = "\n/* separator */\n".join(edit[0] for edit in edits for _ in range(edit[2] if len(edit)==3 else 1))
+                if path == "target/esp32/ll_cam.c":
+                    # v26 intentionally revises overlapping v25 sites. A fake
+                    # concatenation duplicates function names; use pinned source.
+                    root = os.environ.get("FASTCAM_CAMERA_COMPONENT")
+                    if not root:
+                        continue  # real-component test covers this in CI
+                    original = (Path(root)/path).read_text()
+                else:
+                    original = "\n/* separator */\n".join(edit[0] for edit in edits for _ in range(edit[2] if len(edit)==3 else 1))
                 # Act
                 patched = transform(path,original)
                 # Assert
@@ -364,6 +372,89 @@ int main(void) {
                             str(src), "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)
 
+    def test_v26_jpeg_structure_and_first_eoi(self):
+        # Arrange - compile the exact scanner, including marker bytes in APP,
+        # stuffed entropy bytes, and a second stale tail EOI.
+        from camera_boundary import V26_JPEG
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+"""
+        cases = r"""
+int main(void) {
+    // Arrange - baseline single-component 8x8, APP contains a fake EOI.
+    uint8_t frame[] = {0xff,0xd8,0xff,0xe0,0,4,0xff,0xd9,
+        0xff,0xc0,0,11,8,0,8,0,8,1,1,0x11,0,
+        0xff,0xda,0,8,1,1,0,0,63,0,
+        0x12,0x34,0xff,0,0x56,0xff,0xd9,0xab,0xff,0xd9};
+    int expected=36;
+    // Act / Assert - accept only first real EOI, all alignments.
+    for (unsigned pad=0;pad<4;pad++) {
+        uint8_t buf[64]={0};
+        memcpy(buf+pad,frame,sizeof(frame));
+        assert(fc_v26_jpeg_end(buf+pad,sizeof(frame),8,8)==expected);
+    }
+    // Arrange / Act - unexpected entropy marker, even with SOI/EOI present.
+    frame[34]=0xd8;
+    // Assert
+    assert(fc_v26_jpeg_end(frame,sizeof(frame),8,8)<0);
+    frame[34]=0;
+    // Act / Assert - truncated scan and wrong expected dimensions.
+    assert(fc_v26_jpeg_end(frame,37,8,8)<0);
+    assert(fc_v26_jpeg_end(frame,sizeof(frame),16,8)<0);
+    // Arrange - impossible segment length.
+    frame[5]=255;
+    // Act / Assert
+    assert(fc_v26_jpeg_end(frame,sizeof(frame),8,8)<0);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            src=Path(temp)/"jpeg.c"; exe=Path(temp)/"jpeg"
+            src.write_text(harness+V26_JPEG+cases)
+            subprocess.run([shutil.which("cc"),"-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
+    def test_v26_irq_order_and_ring_guard(self):
+        # Arrange - actual pinned sources with diagnostic layer.
+        root=os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("requires exact component")
+        ll=transform("target/esp32/ll_cam.c",(Path(root)/"target/esp32/ll_cam.c").read_text())
+        hal=transform("driver/cam_hal.c",diagnostics(jpeg((Path(root)/"driver/cam_hal.c").read_text(),percent=200),events=True))
+        # Act - inspect actual IRQ and guard order, compile the arithmetic helper.
+        vs=ll.split("static void IRAM_ATTR ll_cam_vsync_isr",1)[1].split("static void IRAM_ATTR ll_cam_dma_isr",1)[0]
+        eof=ll.split("static void IRAM_ATTR ll_cam_dma_isr",1)[1].split("void fastcam_dma_end_snapshot",1)[0]
+        # Assert - stop physical RX, flush old EOF, then close and unlock.
+        self.assertLess(vs.index("I2S0.conf.rx_start = 0"),vs.index("fastcam_dma_send_stamped(cam"))
+        self.assertLess(vs.index("fastcam_dma_send_stamped(cam"),vs.index("fastcam_dma_vsync_stamped(cam"))
+        self.assertLess(vs.index("fastcam_dma_vsync_stamped(cam"),vs.index("fastcam_dma_snapshot_done();"))
+        self.assertLess(eof.index("fastcam_dma_send_stamped(cam"),eof.rindex("fastcam_dma_snapshot_done();"))
+        self.assertIn("addr & 0xfffffu",hal)
+        self.assertIn("fc_v26_produced, fc_v26_consumed",hal)
+        fn=hal.split("static inline __attribute__((always_inline)) bool fc_v26_room",1)[1].split("\n}",1)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            src=Path(temp)/"ring.c";exe=Path(temp)/"ring"
+            src.write_text("#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\nstatic inline bool fc_v26_room"+fn+"\n}\n"+r"""
+int main(void){
+    // Arrange - seven blocks, five outstanding including in-flight copy.
+    // Act / Assert - sixth accepted, seventh fails before ring laps.
+    assert(fc_v26_room(5,0,7));
+    assert(!fc_v26_room(6,0,7));
+    // Arrange / Act - consumer completed one copy and uint32 wrap.
+    // Assert
+    assert(fc_v26_room(6,1,7));
+    assert(fc_v26_room(2,UINT32_MAX-2,7));
+    assert(!fc_v26_room(3,UINT32_MAX-2,7));
+    return 0;
+}
+""")
+            subprocess.run([shutil.which("cc"),"-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+
     def test_v25_irq_snapshot_and_packed_copy(self):
         # Arrange - actual pinned low-level source.
         root = os.environ.get("FASTCAM_CAMERA_COMPONENT")
@@ -454,7 +545,6 @@ static unsigned path, published, starts, attempts, pending, aborts, full, recove
 static unsigned clock_us;
 static unsigned esp_timer_get_time(void){return ++clock_us;}
 static void ll_cam_stop(cam_t *c){(void)c;}
-static void fastcam_dma_end_snapshot(uint32_t *a,uint32_t *b,uint32_t *c){*a=1;*b=2;*c=1;}
 static void fc_integrity_inc(unsigned i){(void)i;}
 static void fc_diag_inc(unsigned i){(void)i;}
 static bool fc_recovery_requested(void){return pending;}
@@ -493,7 +583,7 @@ static int run(void){
     camera_fb_t *frame_buffer_event=&cam.frames[0].fb;
     size_t pixels_per_dma=2048;
     unsigned fc_sample_start=0,fc_dequeued_us=20;
-    struct {unsigned enqueued_us,generation;} queued={10,1};
+    struct {unsigned enqueued_us,generation,raw,enabled,running;} queued={10,1,1,2,1};
     do {
 """
         cases = r"""

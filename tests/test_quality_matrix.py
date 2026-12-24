@@ -190,6 +190,28 @@ class MatrixTest(unittest.TestCase):
         row["metrics_after"]["fastcam_alloc_failures_total"] = 1
         self.assertEqual(memory_flags(row), ["allocation-failure", "low-control-stack"])
 
+    def test_v26_heap_floor_and_terminal_write(self):
+        # Arrange - a complete runner window, matching session and late write.
+        stream={"status":"completed_window","requested_seconds":300,"exit_code":255,
+                "runner_sigint":True,"counter_delta":{"fastcam_frames_total":100},
+                "metrics_before":{"fastcam_stream_session_id":5},
+                "metrics_after":{"fastcam_stream_session_id":6,"fastcam_stream_end_reason":2,
+                    "fastcam_stream_elapsed_ms":300123,"fastcam_stream_tx_heap_stops":0,
+                    "fastcam_stream_heap_samples":10,"fastcam_stream_heap_min_bytes":17000,
+                    "fastcam_stream_fine_heap_samples":100,"fastcam_stream_fine_heap_min_bytes":16383,
+                    "fastcam_min_free_internal_heap_bytes":15000}}
+        # Act / Assert - 16 KiB gate and correlated end are independent.
+        self.assertEqual(memory_flags({"stream":stream}),["low-boot-heap","low-stream-fine-heap"])
+        self.assertTrue(qm.terminal_write_verified(stream))
+        # Arrange - premature write or pressure termination.
+        for key,val in (("fastcam_stream_elapsed_ms",10000),("fastcam_stream_end_reason",5),
+                        ("fastcam_stream_session_id",7),("fastcam_stream_tx_heap_stops",1)):
+            before=stream["metrics_after"][key]
+            stream["metrics_after"][key]=val
+            # Act / Assert - never excuse the wrong session or failure reason.
+            self.assertFalse(qm.terminal_write_verified(stream))
+            stream["metrics_after"][key]=before
+
     def test_memory_flags_legacy_and_stale(self):
         # Arrange - missing metrics and an old sample from a stream that sent no frames.
         row = {"stream": {"counter_delta": {"fastcam_frames_total": 0},
@@ -200,7 +222,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(memory_flags(row), [])
         row["stream"]["counter_delta"]["fastcam_frames_total"] = 1
         self.assertEqual(memory_flags(row), ["low-stream-heap"])
-        row["stream"]["metrics_after"]["fastcam_stream_heap_min_bytes"] = 8192
+        row["stream"]["metrics_after"]["fastcam_stream_heap_min_bytes"] = 16384
         self.assertEqual(memory_flags(row), [])
 
     def test_failed_case_summary(self):

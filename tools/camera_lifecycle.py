@@ -60,7 +60,8 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
     ],
     "driver/cam_hal.c": [
         ("    ll_cam_set_pin(cam_obj, config);\n    ret = ll_cam_config(cam_obj, config);",
-         """    ret = ll_cam_set_pin(cam_obj, config);
+         """    __atomic_store_n(&fc_shutdown, 0, __ATOMIC_RELAXED);
+    ret = ll_cam_set_pin(cam_obj, config);
     if (ret != ESP_OK) {
         free(cam_obj);
         cam_obj = NULL;
@@ -76,7 +77,9 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
 #else
     xTaskCreate(cam_task, "cam_task", CAM_TASK_STACK, NULL, configMAX_PRIORITIES - 2, &cam_obj->task_handle);
 #endif""",
-         """    __atomic_store_n(&fc_recovery_pending, 0, __ATOMIC_RELAXED);
+         """    __atomic_store_n(&fc_shutdown, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&fc_shutdown_ack, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&fc_recovery_pending, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&fc_recovery_epoch, fc_epoch() + 1, __ATOMIC_RELAXED);
     BaseType_t task_created;
 #if CONFIG_CAMERA_CORE0
@@ -256,11 +259,13 @@ EDITS["driver/cam_hal.c"] += [
 static portMUX_TYPE fc_recovery_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t fc_recovery_pending;
 static uint32_t fc_recovery_epoch;
+static uint32_t fc_shutdown, fc_shutdown_ack;
 /* Aligned relaxed 32-bit loads/stores; the mux serializes transitions.
    No atomic read-modify-write or library call is needed in the ISR. */
 static inline __attribute__((always_inline)) bool fc_recovery_requested(void)
 {
-    return __atomic_load_n(&fc_recovery_pending, __ATOMIC_RELAXED) != 0;
+    return __atomic_load_n(&fc_recovery_pending, __ATOMIC_RELAXED) != 0 ||
+           __atomic_load_n(&fc_shutdown, __ATOMIC_RELAXED) != 0;
 }
 static inline __attribute__((always_inline)) uint32_t fc_epoch(void)
 {
@@ -416,6 +421,169 @@ EDITS["sensors/ov2640.c"] += [
         reg_bank = BANK_MAX;
     }
     return ret;"""),
+]
+
+# v26: lock observation + enqueue as one ISR operation; close the ending
+# ring in GPIO ISR instead of letting the next sensor frame overwrite its tail.
+EDITS["target/esp32/ll_cam.c"] += [
+    ("static void IRAM_ATTR ll_cam_vsync_isr(void *arg)",
+     """extern uint32_t fastcam_dma_generation(void) __attribute__((weak));
+extern void fastcam_dma_snapshot_done(void) __attribute__((weak));
+extern void fastcam_dma_send_stamped(cam_obj_t *, BaseType_t *, uint32_t, uint32_t) __attribute__((weak));
+extern void fastcam_dma_vsync_stamped(cam_obj_t *, BaseType_t *, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak));
+static void IRAM_ATTR ll_cam_vsync_isr(void *arg)"""),
+    ("        ll_cam_send_event(cam, CAM_VSYNC_EVENT, &HPTaskAwoken);",
+     """        if (cam->jpeg_mode && !cam->psram_mode && fastcam_dma_generation &&
+            fastcam_dma_snapshot_done && fastcam_dma_send_stamped && fastcam_dma_vsync_stamped) {
+            uint32_t generation = fastcam_dma_generation();
+            uint32_t raw=I2S0.int_raw.val, enabled=I2S0.int_ena.val, running=I2S0.conf.rx_start;
+            /* Flush a latched completion before the closing VSYNC.
+               Stop RX first so no subsequent sensor bytes enter this ring. */
+            I2S0.conf.rx_start = 0;
+            I2S0.in_link.stop = 1;
+            if (I2S0.int_st.in_suc_eof) {
+                uint32_t addr = I2S0.in_eof_des_addr;
+                I2S0.int_clr.in_suc_eof = 1;
+                fastcam_dma_send_stamped(cam, &HPTaskAwoken, generation, addr);
+            }
+            ll_cam_stop(cam);
+            fastcam_dma_vsync_stamped(cam, &HPTaskAwoken, generation, raw, enabled, running);
+            fastcam_dma_snapshot_done();
+        } else {
+            ll_cam_send_event(cam, CAM_VSYNC_EVENT, &HPTaskAwoken);
+        }"""),
+    ("""/* Weak for non-event diagnostic builds. Both hooks live in IRAM. */
+extern uint32_t fastcam_dma_generation(void) __attribute__((weak));
+extern void fastcam_dma_snapshot_done(void) __attribute__((weak));
+extern void fastcam_dma_send_stamped(cam_obj_t *, BaseType_t *, uint32_t) __attribute__((weak));
+static void IRAM_ATTR ll_cam_dma_isr(void *arg)""",
+     """/* Weak hooks declared above VSYNC; all enabled callbacks live in IRAM. */
+static void IRAM_ATTR ll_cam_dma_isr(void *arg)"""),
+    ("""    I2S0.int_clr.val = status.val;
+    if (stamped) fastcam_dma_snapshot_done();
+
+    if (status.in_suc_eof) {
+        if (stamped)
+            fastcam_dma_send_stamped(cam, &HPTaskAwoken, generation);
+        else
+            ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);
+    }""",
+     """    uint32_t addr = I2S0.in_eof_des_addr;
+    I2S0.int_clr.val = status.val;
+    if (status.in_suc_eof) {
+        if (stamped)
+            fastcam_dma_send_stamped(cam, &HPTaskAwoken, generation, addr);
+        else
+            ll_cam_send_event(cam, CAM_IN_SUC_EOF_EVENT, &HPTaskAwoken);
+    }
+    if (stamped) fastcam_dma_snapshot_done();"""),
+]
+# v26: use ESP-IDF's existing IPC task for interrupt allocation on the
+# configured producer core, avoiding Wi-Fi-core to camera-core wakeup for
+# each EOF event. GPIO service registration stays on its original core. Driver teardown uses IDF's cross-core esp_intr_free.
+EDITS["target/esp32/ll_cam.c"] += [
+    ('#include "esp_idf_version.h"', '#include "esp_idf_version.h"\n#include "esp_ipc.h"'),
+    ("static bool fc_gpio_service_ready;",
+     """static bool fc_gpio_service_ready;
+static esp_err_t fc_camera_irq_call(void (*fn)(void *), void *arg)
+{
+#if CONFIG_CAMERA_CORE1 && !CONFIG_FREERTOS_UNICORE
+    if (fastcam_dma_vsync_stamped && xPortGetCoreID() != 1)
+        return esp_ipc_call_blocking(1, fn, arg);
+#elif CONFIG_CAMERA_CORE0 && !CONFIG_FREERTOS_UNICORE
+    if (fastcam_dma_vsync_stamped && xPortGetCoreID() != 0)
+        return esp_ipc_call_blocking(0, fn, arg);
+#endif
+    fn(arg);
+    return ESP_OK;
+}
+typedef struct { cam_obj_t *cam; esp_err_t result; } fc_irq_claim_t;
+static void fc_dma_install_on_core(void *arg)
+{
+    fc_irq_claim_t *claim=arg;
+    claim->result=esp_intr_alloc(ETS_I2S0_INTR_SOURCE, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM,
+                               ll_cam_dma_isr, claim->cam, &claim->cam->cam_intr_handle);
+}"""),
+    ("    return esp_intr_alloc(ETS_I2S0_INTR_SOURCE, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM, ll_cam_dma_isr, cam, &cam->cam_intr_handle);",
+     """    fc_irq_claim_t claim={.cam=cam, .result=ESP_FAIL};
+    esp_err_t call=fc_camera_irq_call(fc_dma_install_on_core, &claim);
+    return call == ESP_OK ? claim.result : call;"""),
+]
+
+# quiesce the camera producer before its task/queue can be deleted, including
+# an early-restart in flight. Interrupt handlers are removed before queue free.
+EDITS["driver/cam_hal.c"] += [
+    ("    while (1) {",
+     """    while (1) {
+        if (__atomic_load_n(&fc_shutdown, __ATOMIC_ACQUIRE)) {
+            /* No DMA/framebuffer/queue accesses after acknowledging. */
+            __atomic_store_n(&fc_shutdown_ack, 1, __ATOMIC_RELEASE);
+            vTaskSuspend(NULL);
+        }"""),
+    ("    cam_stop();\n    if (cam_obj->task_handle) {",
+     """    ll_cam_vsync_intr_enable(cam_obj, false);
+    portENTER_CRITICAL(&fc_recovery_mux);
+    __atomic_store_n(&fc_shutdown, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&fc_recovery_pending, 1, __ATOMIC_RELAXED);
+    ll_cam_stop(cam_obj);
+    portEXIT_CRITICAL(&fc_recovery_mux);
+    ll_cam_deinit(cam_obj);
+    if (cam_obj->task_handle) {
+        /* All event variants use at most six uint32_t words. Wake the
+           producer if blocked; full queue already implies runnable work. */
+        uint32_t wake[6] = {0};
+        (void)xQueueSend(cam_obj->event_queue, wake, 0);
+        TickType_t started = xTaskGetTickCount();
+        while (!__atomic_load_n(&fc_shutdown_ack, __ATOMIC_ACQUIRE)) {
+            if (xTaskGetTickCount()-started >= pdMS_TO_TICKS(1000)) {
+                ESP_LOGE(TAG, "Camera producer did not acknowledge shutdown");
+                return ESP_ERR_TIMEOUT; /* never free a running task's memory */
+            }
+            vTaskDelay(1);
+        }"""),
+    ("    ll_cam_deinit(cam_obj);\n\n    if (cam_obj->dma) {",
+     "    if (cam_obj->dma) {"),
+]
+# Program the sensor before the large DMA allocation and task creation. On
+# frame-size errors the original sensor failure remains visible, but retry no
+# longer tears down an allocated ring/task. Pinned OV2640 only.
+EDITS["driver/esp_camera.c"] += [
+    ("""        gpio_set_level(config->pin_pwdn, 1);
+        vTaskDelay(10 / portTICK_PERIOD_MS);
+        gpio_set_level(config->pin_pwdn, 0);
+        vTaskDelay(10 / portTICK_PERIOD_MS);""",
+     """        gpio_set_level(config->pin_pwdn, 1);
+        vTaskDelay(pdMS_TO_TICKS(50) + 1);
+        gpio_set_level(config->pin_pwdn, 0);
+        vTaskDelay(pdMS_TO_TICKS(20) + 1);"""),
+    ("""    err = cam_config(config, frame_size, s_state->sensor.id.PID);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Camera config failed with error 0x%x", err);
+        goto fail;
+    }
+
+    s_state->sensor.status.framesize = frame_size;""",
+     """    const bool configure_late = s_state->sensor.id.PID == OV2640_PID && !start_capture;
+    if (!configure_late) {
+        err = cam_config(config, frame_size, s_state->sensor.id.PID);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Camera config failed with error 0x%x", err);
+            goto fail;
+        }
+    }
+
+    s_state->sensor.status.framesize = frame_size;"""),
+    ("    s_state->sensor.init_status(&s_state->sensor);\n\n    if (start_capture) cam_start();",
+     """    s_state->sensor.init_status(&s_state->sensor);
+    if (configure_late) {
+        err = cam_config(config, frame_size, s_state->sensor.id.PID);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Camera config failed with error 0x%x", err);
+            goto fail;
+        }
+    }
+
+    if (start_capture) cam_start();"""),
 ]
 
 def transform(path, source, undo=False):

@@ -505,6 +505,246 @@ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *
 ]
 
 
+# v26: check producer ownership and stop the physical transfer at the observed
+# VSYNC, before the task wakes. No larger ring, queue, framebuffer or stack.
+V26_JPEG = r"""
+/* OV2640 baseline sequential JPEG: validate marker structure and dimensions,
+ * then find the FIRST unstuffed EOI in entropy data. APP/table payloads are
+ * length-delimited; literal FF00 and ordered restart markers are legal.
+ * A word-at-a-time scan avoids a byte branch on ordinary entropy data.
+ * This is not a Huffman decoder; arbitrary bit errors can still be legal. */
+static int fc_v26_jpeg_end(const uint8_t *p, size_t n, unsigned width, unsigned height)
+{
+    if (n < 4 || p[0] != 0xff || p[1] != 0xd8) return -1;
+    size_t i = 2;
+    bool sof = false, scan = false, entropy = false, restart = false;
+    unsigned components = 0, next_restart = 0;
+    while (i < n) {
+        if (scan) {
+            while (i < n && ((uintptr_t)(p+i) & 3) && p[i] != 0xff) { ++i; entropy = true; }
+            while (n-i >= 4) {
+                uint32_t w;
+                memcpy(&w, p+i, 4);
+                uint32_t x = ~w;
+                if ((x - 0x01010101u) & ~x & 0x80808080u) break;
+                i += 4; entropy = true;
+            }
+            while (i < n && p[i] != 0xff) { ++i; entropy = true; }
+        }
+        if (i >= n || p[i++] != 0xff) return -1;
+        while (i < n && p[i] == 0xff) ++i;
+        if (i >= n) return -1;
+        unsigned marker = p[i++];
+        if (scan) {
+            if (marker == 0) { entropy = true; continue; }
+            if (marker >= 0xd0 && marker <= 0xd7 && restart && entropy &&
+                marker == 0xd0 + next_restart) {
+                next_restart = (next_restart + 1) & 7; entropy = false; continue;
+            }
+            return marker == 0xd9 && entropy ? (int)(i-2) : -1;
+        }
+        if (n-i < 2) return -1;
+        size_t len = ((size_t)p[i] << 8) | p[i+1];
+        if (len < 2 || len > n-i) return -1;
+        switch (marker) {
+        case 0xc0: /* SOF0 */
+            if (sof || len < 11 || p[i+2] != 8 ||
+                (((unsigned)p[i+3]<<8)|p[i+4]) != height ||
+                (((unsigned)p[i+5]<<8)|p[i+6]) != width) return -1;
+            components = p[i+7];
+            if ((components != 1 && components != 3) || len != 8+3*components) return -1;
+            sof = true;
+            break;
+        case 0xda: /* SOS */
+            if (!sof || len != 6+2*components || p[i+2] != components ||
+                p[i+len-3] != 0 || p[i+len-2] != 63 || p[i+len-1] != 0) return -1;
+            scan = true;
+            break;
+        case 0xdd: /* DRI */
+            if (len != 4) return -1;
+            restart = p[i+2] || p[i+3];
+            break;
+        case 0xc4: case 0xdb: case 0xfe: /* DHT, DQT, COM */
+            break;
+        default:
+            if (marker < 0xe0 || marker > 0xef) return -1;
+        }
+        i += len;
+    }
+    return -1;
+}
+"""
+EDITS += [
+    ("typedef struct { cam_event_t event; uint32_t enqueued_us; uint32_t generation; } fc_timed_event_t;",
+     "typedef struct { cam_event_t event; uint32_t enqueued_us; uint32_t generation; uint32_t raw, enabled, running; } fc_timed_event_t;"),
+    ("    fc_timed_event_t queued = {cam_event, sender_us, generation};",
+     """    fc_timed_event_t queued = {.event=cam_event, .enqueued_us=sender_us, .generation=generation};
+    if (cam_event == CAM_VSYNC_EVENT) {
+        queued.raw=fc_v26_end[0]; queued.enabled=fc_v26_end[1]; queued.running=fc_v26_end[2];
+    }"""),
+    ("static uint32_t fc_boundary_generation, fc_boundary_vsync;",
+     """static uint32_t fc_boundary_generation, fc_boundary_vsync;
+/* ISR and task share these fields only under fc_recovery_mux. Count the
+ * in-flight copy as outstanding until the task finishes it. */
+static uint32_t fc_v26_produced, fc_v26_consumed, fc_v26_node, fc_v26_step;
+static bool fc_v26_active;
+static uint32_t fc_v26_end[3]; /* written under mux, copied into VSYNC event */
+static uint32_t fc_v26[3]; /* lifetime: descriptor, ring, structure */
+void fastcam_driver_v26(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_recovery_mux);
+    memcpy(out, fc_v26, sizeof(fc_v26));
+    portEXIT_CRITICAL(&fc_recovery_mux);
+}
+static inline __attribute__((always_inline)) bool fc_v26_room(uint32_t produced, uint32_t consumed, unsigned blocks)
+{
+    /* Leave one block for the DMA writer. Stop before it can lap a copy. */
+    return blocks > 1 && produced-consumed < blocks-1;
+}"""),
+    ("            started = ll_cam_start(cam_obj, *frame_pos);",
+     """            fc_v26_produced = fc_v26_consumed = 0;
+            fc_v26_step = cam_obj->dma_node_buffer_size ?
+                cam_obj->dma_half_buffer_size / cam_obj->dma_node_buffer_size : 0;
+            fc_v26_node = fc_v26_step ? fc_v26_step-1 : 0;
+            fc_v26_active = cam_obj->jpeg_mode && !cam_obj->psram_mode &&
+                fc_v26_step && cam_obj->dma && cam_obj->dma_half_buffer_cnt > 1;
+            started = ll_cam_start(cam_obj, *frame_pos);
+            if (!started) fc_v26_active = false;"""),
+    ("""    uint32_t epoch = fc_epoch();
+    /* Sample before waiting on the recovery mux. An old ISR already in
+       flight or already queued must not advance the replacement DMA ring. */
+    uint32_t sender_us = (uint32_t)esp_timer_get_time();
+    portENTER_CRITICAL_ISR(&fc_recovery_mux);
+    if (fc_recovery_requested() || epoch != fc_epoch()) {
+        ++fc_recovery_stats[2];
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+        return;
+    }""",
+     """    /* Caller holds the same mux from hardware status read through enqueue.
+       Recovery and rearm cannot split observation from publication. */
+    uint32_t sender_us = (uint32_t)esp_timer_get_time();
+    if (fc_recovery_requested() || generation != fc_boundary_gen()) {
+        ++fc_recovery_stats[2];
+        return;
+    }"""),
+    ("""        __atomic_store_n(&fc_recovery_pending, 1, __ATOMIC_RELAXED);
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+#if CAM_LOG_SPAM_EVERY_FRAME""",
+     """        fc_v26_active = false;
+        __atomic_store_n(&fc_recovery_pending, 1, __ATOMIC_RELAXED);
+#if CAM_LOG_SPAM_EVERY_FRAME"""),
+    ("""    } else {
+        portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+    }
+}
+
+void IRAM_ATTR fastcam_dma_send_stamped(cam_obj_t *cam, BaseType_t *awoken, uint32_t generation)
+{
+    fc_send_stamped(cam, CAM_IN_SUC_EOF_EVENT, awoken, generation);
+}
+void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *awoken)
+{
+    fc_send_stamped(cam, event, awoken, fc_boundary_gen());
+}""",
+     """    }
+}
+
+/* EOF address comes from I2S IN_EOF_DES_ADDR while status is locked.
+ * Compare the ring-relative hardware descriptor identity (same 20-bit
+ * address representation used to arm I2S). Missing/coalesced completions
+ * must never silently advance cnt into the wrong DMA block. */
+void IRAM_ATTR fastcam_dma_send_stamped(cam_obj_t *cam, BaseType_t *awoken, uint32_t generation,
+                                      uint32_t addr)
+{
+    if (cam->jpeg_mode && !cam->psram_mode) {
+        if (!fc_v26_active || fc_recovery_requested()) return;
+        bool descriptor_ok = (addr & 0xfffffu) ==
+            ((uintptr_t)&cam->dma[fc_v26_node] & 0xfffffu);
+        bool room = fc_v26_room(fc_v26_produced, fc_v26_consumed, cam->dma_half_buffer_cnt);
+        if (!descriptor_ok || !room) {
+            if (!descriptor_ok) ++fc_v26[0];
+            if (!room) ++fc_v26[1];
+            portENTER_CRITICAL_ISR(&fc_diag_mux);
+            ++fc_diag[0];
+            portEXIT_CRITICAL_ISR(&fc_diag_mux);
+            ll_cam_stop(cam);
+            fc_v26_active = false;
+            __atomic_store_n(&fc_recovery_pending, 1, __ATOMIC_RELAXED);
+            /* Wake a blocked producer even if there is no queued backlog. */
+            fc_timed_event_t wake = {.event=CAM_IN_SUC_EOF_EVENT, .enqueued_us=(uint32_t)esp_timer_get_time(), .generation=generation};
+            (void)xQueueSendFromISR(cam->event_queue, &wake, awoken);
+            return;
+        }
+        ++fc_v26_produced;
+        fc_v26_node += fc_v26_step;
+        if (fc_v26_node >= cam->dma_node_cnt) fc_v26_node = fc_v26_step-1;
+    }
+    fc_send_stamped(cam, CAM_IN_SUC_EOF_EVENT, awoken, generation);
+}
+void IRAM_ATTR fastcam_dma_vsync_stamped(cam_obj_t *cam, BaseType_t *awoken,
+                                       uint32_t generation, uint32_t raw,
+                                       uint32_t enabled, uint32_t running)
+{
+    /* The low-level ISR has already queued any latched EOF and stopped RX.
+     * Preserve the pre-stop register observation for v25 diagnostics. */
+    fc_v26_end[0]=raw; fc_v26_end[1]=enabled; fc_v26_end[2]=running;
+    fc_v26_active = false;
+    fc_send_stamped(cam, CAM_VSYNC_EVENT, awoken, generation);
+}
+void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *awoken)
+{
+    portENTER_CRITICAL_ISR(&fc_recovery_mux);
+    fc_send_stamped(cam, event, awoken, fc_boundary_gen());
+    portEXIT_CRITICAL_ISR(&fc_recovery_mux);
+}"""),
+    ("""                            cam_obj->dma_half_buffer_size, fc_sample_start != 0, false);
+                    } else {""",
+     """                            cam_obj->dma_half_buffer_size, fc_sample_start != 0, false);
+                        portENTER_CRITICAL(&fc_recovery_mux);
+                        ++fc_v26_consumed;
+                        bool copy_fault = fc_recovery_requested();
+                        portEXIT_CRITICAL(&fc_recovery_mux);
+                        if (copy_fault) { fc_abort_frame(cam_obj); cnt = 0; continue; }
+                    } else {"""),
+    ("""                        fastcam_dma_end_snapshot(&fc_boundary_active.irq_raw,
+                            &fc_boundary_active.irq_enabled, &fc_boundary_active.rx_running);""",
+     """                        fc_boundary_active.irq_raw = queued.raw;
+                        fc_boundary_active.irq_enabled = queued.enabled;
+                        fc_boundary_active.rx_running = queued.running;"""),
+    ("""                                    cnt--;
+                                } else {
+                                    uint32_t tail_begin""",
+     """                                    fc_abort_frame(cam_obj); /* never publish truncated full buffer */
+                                    cnt = 0;
+                                    continue;
+                                } else {
+                                    uint32_t tail_begin"""),
+    ("        cam_event = queued.event;",
+     """        if (__atomic_load_n(&fc_shutdown, __ATOMIC_ACQUIRE)) continue;
+        cam_event = queued.event;"""),
+    ("                        fc_integrity_inc(9); /* VSYNC without a complete EOF block */",
+     """                        fc_integrity_inc(9); /* VSYNC without a complete EOF block */
+                        fc_diag_inc(4); /* incomplete JPEG; no candidate to validate */"""),
+    # Guard publication from incomplete/overwritten DMA and malformed JPEG.
+    ("static void cam_task(void *arg)\n{", V26_JPEG+"\nstatic void cam_task(void *arg)\n{"),
+    ("""                offset_e = cam_verify_jpeg_eoi(dma_buffer->buf, dma_buffer->len, false);""",
+     """                offset_e = fc_v26_jpeg_end(dma_buffer->buf, dma_buffer->len,
+                                             cam_obj->width, cam_obj->height);
+                if (offset_e < 0) {
+                    portENTER_CRITICAL(&fc_recovery_mux);
+                    ++fc_v26[2];
+                    portEXIT_CRITICAL(&fc_recovery_mux);
+                }"""),
+    ("""#if CAM_LOG_SPAM_EVERY_FRAME
+        ESP_DRAM_LOGD(TAG, "EV-%s-OVF", cam_event==CAM_IN_SUC_EOF_EVENT ? "EOF" : "VSYNC");
+#else
+        static uint16_t ovf_cnt = 0;
+        CAM_WARN_THROTTLE(ovf_cnt,
+                          cam_event==CAM_IN_SUC_EOF_EVENT ? "EV-EOF-OVF" : "EV-VSYNC-OVF");
+#endif""",
+     "        /* Exact overflow counters replace logging inside the ISR mux. */"),
+]
+
 def transform(source, undo=False):
     """Caller verifies the exact normalized upstream hash."""
     for edit in (reversed(EDITS) if undo else EDITS):

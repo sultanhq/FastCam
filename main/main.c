@@ -130,6 +130,11 @@ static unsigned wifi_connection_age(void){
 }
 static atomic_uint frames=0, failures=0;
 static atomic_uint stream_capture_failures=0, stream_write_failures=0;
+// Stream-local evidence; monotonically increasing claims at boot.
+static atomic_uint stream_session_id=0, stream_end_reason=0, stream_elapsed_ms=0;
+static atomic_uint stream_tx_heap_waits=0, stream_tx_heap_stops=0;
+enum { FC_END_NONE, FC_END_SETTINGS, FC_END_FRAME_WRITE, FC_END_OTHER, FC_END_HEAP };
+
 extern esp_err_t fastcam_camera_init_deferred(const camera_config_t *config) __attribute__((weak));
 extern void fastcam_camera_start_deferred(void) __attribute__((weak));
 extern void fastcam_driver_recovery(uint32_t *out) __attribute__((weak));
@@ -143,6 +148,7 @@ extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_boundary(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_arm(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_v25(uint32_t *out) __attribute__((weak));
+extern void fastcam_driver_v26(uint32_t *out) __attribute__((weak));
 extern uint32_t fastcam_driver_stale_boundary(void) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
 // Legacy all-attempt metrics include the final failed write. Keep them for
@@ -602,11 +608,14 @@ atomic_store(&pace_wait_avg,0);atomic_store(&pace_overshoot_avg,0);atomic_store(
 atomic_store(&pace_overruns,0);atomic_store(&pace_fallbacks,0);
 return ESP_OK;}
 esp_err_t fc_claim(void){return fc_claim_mode(false,NULL);}
-static void fc_release_traced(fc_capture_trace_t *trace){
+static void fc_release_camera(fc_capture_trace_t *trace){
     capture_phase_sample(trace,FC_PHASE_BEFORE_RELEASE);
     camera_close_driver();camera_idle();
     capture_phase_sample(trace,FC_PHASE_AFTER_RELEASE);
-    atomic_fetch_add(&camera_releases,1);atomic_store(&busy,false);
+    atomic_fetch_add(&camera_releases,1);
+}
+static void fc_release_traced(fc_capture_trace_t *trace){
+    fc_release_camera(trace);atomic_store(&busy,false);
 }
 void fc_release(void){fc_release_traced(NULL);}
 void fc_count(size_t n,bool ok){if(ok){atomic_fetch_add(&frames,1);byte_remainder+=n;atomic_fetch_add(&bytes_kib,(unsigned)(byte_remainder/1024));byte_remainder%=1024;}else atomic_fetch_add(&failures,1);}
@@ -862,6 +871,15 @@ static esp_err_t status(httpd_req_t *r){
         for(unsigned i=0;i<20;i++)
             METRIC_CHUNK("fastcam_dma_v25_%s %u\n",names[i],(unsigned)d[i]);
     }
+    METRIC_CHUNK("fastcam_dma_v26_config %u\n",(unsigned)(fastcam_driver_v26!=NULL));
+    if(fastcam_driver_v26){
+        uint32_t d[3];fastcam_driver_v26(d);
+        METRIC_CHUNK("fastcam_dma_v26_descriptor_errors_total %u\nfastcam_dma_v26_ring_guard_total %u\nfastcam_dma_v26_jpeg_structure_rejects_total %u\n",
+                     (unsigned)d[0],(unsigned)d[1],(unsigned)d[2]);
+    }
+    METRIC_CHUNK("fastcam_stream_session_id %u\nfastcam_stream_end_reason %u\nfastcam_stream_elapsed_ms %u\nfastcam_stream_tx_heap_waits %u\nfastcam_stream_tx_heap_stops %u\n",
+        atomic_load(&stream_session_id),atomic_load(&stream_end_reason),atomic_load(&stream_elapsed_ms),
+        atomic_load(&stream_tx_heap_waits),atomic_load(&stream_tx_heap_stops));
     unsigned connections=atomic_load(&wifi_connects);
     METRIC_CHUNK("fastcam_wifi_associations_total %u\nfastcam_wifi_reconnections_total %u\nfastcam_wifi_disconnects_total %u\nfastcam_wifi_ap_changes_total %u\nfastcam_wifi_connect_errors_total %u\nfastcam_wifi_last_disconnect_reason %u\nfastcam_wifi_connection_age_seconds %u\n",connections,connections?connections-1:0,atomic_load(&wifi_disconnects),atomic_load(&wifi_ap_changes),atomic_load(&wifi_connect_errors),atomic_load(&wifi_last_disconnect_reason),wifi_connection_age());
     
@@ -1501,6 +1519,35 @@ static int stream_http_write(void *ctx,const char *buf,size_t len){
 #endif
     return n;
 }
+// Direct MJPEG only. Do not shrink TCP/BA/DMA profile or change JPEG Q.
+#define FC_TX_HEAP_RESERVE (16u*1024u)
+#define FC_TX_HEAP_PRESSURE (32u*1024u)
+static bool stream_payload_guarded(httpd_req_t *r,const char *data,size_t len){
+    while(len){
+        unsigned free_now=sample_fine_heap();
+        if(free_now<FC_TX_HEAP_PRESSURE){
+            atomic_fetch_add(&stream_tx_heap_waits,1);
+            int64_t deadline=esp_timer_get_time()+50000;
+            // Wait for queued TCP/Wi-Fi buffers to drain, not for heap floor
+            // (which is boot-lifetime and can never increase).
+            while(free_now<FC_TX_HEAP_PRESSURE && esp_timer_get_time()<deadline){
+                vTaskDelay(1);
+                free_now=sample_fine_heap();
+            }
+            if(free_now<FC_TX_HEAP_RESERVE){
+                atomic_fetch_add(&stream_tx_heap_stops,1);
+                return false; // partial frame: close socket, never replay
+            }
+        }
+        size_t cap=CONFIG_FC_TX_SEGMENT_BYTES;
+        if(!cap || cap>16384)cap=16384;
+        if(free_now<FC_TX_HEAP_PRESSURE && cap>4096)cap=4096;
+        size_t part=len<cap?len:cap;
+        if(!fc_write_all(stream_http_write,r,data,part))return false;
+        data+=part;len-=part;
+    }
+    return true;
+}
 static esp_err_t video_write(httpd_req_t *r,bool direct,const char *buf,size_t len){
     if(!direct)return httpd_resp_send_chunk(r,buf,len);
     return fc_write_all(stream_http_write,r,buf,len)?ESP_OK:ESP_FAIL;
@@ -1556,6 +1603,7 @@ static void sample_startup_heap(const fc_adaptive_t *policy,uint64_t now){
 #endif
 #endif
 static esp_err_t mjpeg(httpd_req_t *r){
+    int64_t session_start=esp_timer_get_time();
     unsigned before_init=internal_free();
     esp_err_t claimed=fc_claim_mode(true,NULL);
     if(claimed!=ESP_OK){
@@ -1571,6 +1619,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
     int64_t stall_anchor=0;
     uint32_t stall_attempt=0;
 #endif
+    atomic_fetch_add(&stream_session_id,1);
+    atomic_store(&stream_end_reason,FC_END_NONE);atomic_store(&stream_elapsed_ms,0);
+    atomic_store(&stream_tx_heap_waits,0);atomic_store(&stream_tx_heap_stops,0);
     atomic_store(&stream_heap_samples,0);
     atomic_store(&stream_fine_samples,0);atomic_store(&stream_fine_min,0);
     atomic_store(&stream_heap_handler_exit,0);atomic_store(&stream_heap_floor_handler_exit,0);
@@ -1763,8 +1814,8 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #endif
         if(e==ESP_OK){
             if(stage)e=fc_write_staged(stream_http_write,r,(const char *)fb->buf,len,stage,CONFIG_FC_MJPEG_STAGING_BYTES)?ESP_OK:ESP_FAIL;
-            else if(direct && CONFIG_FC_TX_SEGMENT_BYTES)
-                e=fc_write_segmented(stream_http_write,r,(const char *)fb->buf,len,CONFIG_FC_TX_SEGMENT_BYTES)?ESP_OK:ESP_FAIL;
+            else if(direct)
+                e=stream_payload_guarded(r,(const char *)fb->buf,len)?ESP_OK:ESP_FAIL;
             else e=video_write(r,direct,(const char *)fb->buf,len);
         }
         payload_done=esp_timer_get_time();
@@ -1832,7 +1883,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
         sample_startup_heap(&policy,(uint64_t)esp_timer_get_time());
 #endif
-        if(e!=ESP_OK){atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;}
+        if(e!=ESP_OK){
+            atomic_store(&stream_end_reason,atomic_load(&stream_tx_heap_stops)?FC_END_HEAP:FC_END_FRAME_WRITE);
+            atomic_fetch_add(&stream_write_failures,1);fc_count(0,false);break;
+        }
         if(stage)atomic_fetch_add(&staged_frames,1);
         fc_count(len,true);fc_observe(captured-start,0,(writing-captured)+write_us);
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
@@ -1892,6 +1946,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #endif
         fc_pace(start);
     }
+    atomic_store(&stream_elapsed_ms,(unsigned)((esp_timer_get_time()-session_start)/1000));
+    if(atomic_load(&stream_end_reason)==FC_END_NONE)
+        atomic_store(&stream_end_reason,e==ESP_OK?FC_END_SETTINGS:FC_END_OTHER);
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
 #ifdef CONFIG_FC_ADAPTIVE_DIAGNOSTICS
     uint64_t diag_end=(uint64_t)esp_timer_get_time();
@@ -1911,7 +1968,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
     sample_heap_allocated(&stream_allocated_before_release,&stream_blocks_before_release);
     atomic_store(&stream_heap_before_release,internal_free());
     stage_drop(&stage);
-    atomic_store(&streaming,false);fc_release();
+    atomic_store(&streaming,false);fc_release_camera(NULL);
     atomic_store(&stream_heap_after_release,internal_free());
     // A changed configuration terminates the response; reconnect applies it.
     if(e==ESP_OK){
@@ -1934,6 +1991,8 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #ifdef CONFIG_FC_STALL_DIAGNOSTICS
     stall_finish();
 #endif
+    // Publish idle only after all session metrics and closing writes are done.
+    atomic_store(&busy,false);
     // Return an error to HTTPD after ending the multipart response to close
     // the session even if the peer ignores Connection: close.
     return ESP_FAIL;
