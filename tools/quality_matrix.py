@@ -40,6 +40,9 @@ MIN_HEAP = 16 * 1024
 V26_COUNTERS = ("fastcam_dma_v26_descriptor_errors_total", "fastcam_dma_v26_ring_guard_total",
                 "fastcam_dma_v26_jpeg_structure_rejects_total")
 
+V27_FAULTS = ("fastcam_camera_warmup_errors_total", "fastcam_camera_warmup_restarts_total",
+              "fastcam_camera_warmup_recovered_total", "fastcam_stream_open_errors_total")
+V27_ACTIVITY = ("fastcam_dma_v27_detached_total", "fastcam_dma_v27_tx_throttles_total")
 BOUNDARY_COUNTER = "fastcam_dma_stale_boundary_events_total"
 INIT_COUNTERS = ("fastcam_camera_driver_init_errors_total",
                  "fastcam_camera_framesize_retries_total",
@@ -168,7 +171,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS + V26_COUNTERS if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS + V26_COUNTERS + V27_FAULTS + V27_ACTIVITY if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -457,14 +460,21 @@ def integrity_flags(row):
         phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
     for phase, counters in phases:
         driver = DIAG_KEYS[:6]
-        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0]) + V26_COUNTERS):
+        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0]) + V26_COUNTERS + V27_FAULTS):
             flags.append(phase + "-integrity")
         evidence = row if phase == "capture" else row.get("stream", {})
         boundary_expected = any(evidence.get(side, {}).get("fastcam_dma_boundary_config") == 1
                                 for side in ("metrics_before", "metrics_after"))
         init_expected = any(evidence.get(side, {}).get("fastcam_dma_v25_config") == 1
                             for side in ("metrics_before", "metrics_after"))
-        v26_expected = row.get("settings", {}).get("firmware") == "0.8.21.26" or any(evidence.get(side, {}).get("fastcam_dma_v26_config") == 1
+        firmware = row.get("settings", {}).get("firmware")
+        v27 = firmware == "0.8.21.27" or any("fastcam_dma_v27_config" in evidence.get(side, {})
+                                           for side in ("metrics_before", "metrics_after"))
+        if v27 and (any(evidence.get(side, {}).get("fastcam_dma_v27_config") != 1
+                        for side in ("metrics_before", "metrics_after"))
+                    or any(k not in counters for k in V27_FAULTS + V27_ACTIVITY)):
+            flags.append(phase + "-v27-unverified")
+        v26_expected = v27 or firmware == "0.8.21.26" or any(evidence.get(side, {}).get("fastcam_dma_v26_config") == 1
                             for side in ("metrics_before", "metrics_after"))
         if (any(k not in counters for k in driver) or (v26_expected and any(k not in counters for k in V26_COUNTERS)) or (boundary_expected and BOUNDARY_COUNTER not in counters)
                 or (init_expected and INIT_COUNTERS[0] not in counters)):
@@ -542,6 +552,14 @@ def summary(rows):
         capture_diag = ", ".join(f"{k.removeprefix('fastcam_').removesuffix('_total')}={capture.get(k, '-')}"
                                  for k in DIAG_KEYS[:6])
         lines.append("  Capture-only: " + capture_diag)
+        for name, delta in (("Capture", capture), ("Stream", counters)):
+            if any(k in delta for k in V26_COUNTERS + V27_FAULTS):
+                keys = V26_COUNTERS + (V27_FAULTS + V27_ACTIVITY if any(k in delta for k in V27_FAULTS + V27_ACTIVITY) else ())
+                lines.append(f"  {name} detail (overlaps driver totals): " + ", ".join(
+                    f"{k.removeprefix('fastcam_').removesuffix('_total')}={delta.get(k, '-')}" for k in keys))
+        prior_id = stream.get("metrics_before", {}).get("fastcam_stream_session_id")
+        if prior_id is not None and prior_id == stream.get("metrics_after", {}).get("fastcam_stream_session_id"):
+            lines.append("  No new stream session opened. Previous session metrics do not describe this attempt.")
         if BOUNDARY_COUNTER in capture:
             lines.append(f"  Stale DMA boundary events rejected: {capture[BOUNDARY_COUNTER]}")
         if BOUNDARY_COUNTER in counters:

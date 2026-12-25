@@ -478,36 +478,22 @@ static void IRAM_ATTR ll_cam_dma_isr(void *arg)"""),
     }
     if (stamped) fastcam_dma_snapshot_done();"""),
 ]
-# v26: use ESP-IDF's existing IPC task for interrupt allocation on the
-# configured producer core, avoiding Wi-Fi-core to camera-core wakeup for
-# each EOF event. GPIO service registration stays on its original core. Driver teardown uses IDF's cross-core esp_intr_free.
+# v27: allocate EOF on the original camera init path (as in v25).
+# Reset only mutable descriptor fields while the link is reset and stopped.
+# Retain the ring topology, capacity and exact end-descriptor check.
 EDITS["target/esp32/ll_cam.c"] += [
-    ('#include "esp_idf_version.h"', '#include "esp_idf_version.h"\n#include "esp_ipc.h"'),
-    ("static bool fc_gpio_service_ready;",
-     """static bool fc_gpio_service_ready;
-static esp_err_t fc_camera_irq_call(void (*fn)(void *), void *arg)
-{
-#if CONFIG_CAMERA_CORE1 && !CONFIG_FREERTOS_UNICORE
-    if (fastcam_dma_vsync_stamped && xPortGetCoreID() != 1)
-        return esp_ipc_call_blocking(1, fn, arg);
-#elif CONFIG_CAMERA_CORE0 && !CONFIG_FREERTOS_UNICORE
-    if (fastcam_dma_vsync_stamped && xPortGetCoreID() != 0)
-        return esp_ipc_call_blocking(0, fn, arg);
-#endif
-    fn(arg);
-    return ESP_OK;
-}
-typedef struct { cam_obj_t *cam; esp_err_t result; } fc_irq_claim_t;
-static void fc_dma_install_on_core(void *arg)
-{
-    fc_irq_claim_t *claim=arg;
-    claim->result=esp_intr_alloc(ETS_I2S0_INTR_SOURCE, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM,
-                               ll_cam_dma_isr, claim->cam, &claim->cam->cam_intr_handle);
-}"""),
-    ("    return esp_intr_alloc(ETS_I2S0_INTR_SOURCE, ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM, ll_cam_dma_isr, cam, &cam->cam_intr_handle);",
-     """    fc_irq_claim_t claim={.cam=cam, .result=ESP_FAIL};
-    esp_err_t call=fc_camera_irq_call(fc_dma_install_on_core, &claim);
-    return call == ESP_OK ? claim.result : call;"""),
+    ("    I2S0.rx_eof_num = cam->dma_half_buffer_size / sizeof(dma_elem_t);",
+     """    if (cam->jpeg_mode && !cam->psram_mode && cam->dma) {
+        for (size_t i = 0; i < cam->dma_node_cnt; ++i) {
+            volatile lldesc_t *node = &cam->dma[i];
+            node->length = 0;
+            node->eof = 0;
+            node->sosf = 0;
+            node->owner = 1;
+        }
+        __sync_synchronize();
+    }
+    I2S0.rx_eof_num = cam->dma_half_buffer_size / sizeof(dma_elem_t);"""),
 ]
 
 # quiesce the camera producer before its task/queue can be deleted, including
