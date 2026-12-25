@@ -225,6 +225,35 @@ class GateTests(unittest.TestCase):
         results=[];q.measure_row(row,row["label"],m["params"],results,"v26",m)
         self.assertEqual(q.overall(results),"FAIL")
 
+    def test_v27_recovered_startup_cannot_qualify(self):
+        # Arrange - successful stream, matching session, complete v27 phase counters.
+        m,rows=fixture()
+        row=next(iter(rows["round-01"].values()))
+        stream=row["stream"]
+        row["metrics_before"]={};row["metrics_after"]={}
+        for snap in (row["metrics_before"],row["metrics_after"],stream["metrics_before"],stream["metrics_after"]):
+            snap["fastcam_dma_v27_config"]=1
+        stream["metrics_before"]["fastcam_stream_session_id"]=8
+        stream["metrics_after"].update(fastcam_stream_session_id=9,fastcam_stream_tx_heap_stops=0,
+             fastcam_stream_fine_heap_samples=100,fastcam_stream_fine_heap_min_bytes=32000)
+        delta=stream["counter_delta"]
+        delta.update(fastcam_stream_write_failures_total=0,fastcam_failed_frames_total=0)
+        for phase in (row["capture_counters"],delta):
+            phase.update({k:0 for k in q.V26_COUNTERS+q.V27_FAULTS+q.V27_ACTIVITY})
+        delta[q.V27_ACTIVITY[0]]=115
+        def outcome():
+            results=[]
+            q.measure_row(row,row["label"],m["params"],results,"v27",m)
+            return q.overall(results)
+        # Act - compare pressure alone, recovered failed open, missing evidence.
+        clean=outcome()
+        delta[q.V27_FAULTS[2]]=1
+        recovered=outcome()
+        del delta[q.V27_FAULTS[2]]
+        missing=outcome()
+        # Assert
+        self.assertEqual((clean,recovered,missing),("PASS","FAIL","BLOCKED"))
+
     def test_v25_initialization_failure_gates_qualification(self):
         for value, expected in ((1,"FAIL"), (None,"BLOCKED"), (0,"PASS")):
             with self.subTest(value=value):

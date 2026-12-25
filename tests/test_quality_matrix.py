@@ -14,6 +14,22 @@ from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
 
 
 class MatrixTest(unittest.TestCase):
+    def test_v27_failed_open_and_guard_detail(self):
+        # Arrange - replay v26 dark 503 followed by a full window with ring faults.
+        def row(session,guards):
+            return dict(label="UXGA",errors=[],capture_counters={qm.V26_COUNTERS[1]:0},
+                        stream=dict(metrics_before={"fastcam_stream_session_id":1},
+                                    metrics_after={"fastcam_stream_session_id":session},
+                                    counter_delta={qm.V26_COUNTERS[1]:guards}))
+        # Act
+        failed=summary([row(1,0)])
+        completed=summary([row(2,115)])
+        # Assert - stale stream data is identified and capture/stream never conflated.
+        self.assertIn("No new stream session",failed)
+        self.assertNotIn("No new stream session",completed)
+        self.assertIn("dma_v26_ring_guard=115",completed)
+        self.assertIn("dma_v26_ring_guard=0",completed)
+
     def test_adaptive_overrides_restore_after_failure(self):
         # Arrange - v0.8.21.15 camera with a previous priority/cap.
         settings={"resolution":4,"quality":10,"xclk":24,"fps":15,

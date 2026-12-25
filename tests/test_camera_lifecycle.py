@@ -353,12 +353,22 @@ int main(void) {
     fastcam_driver_v25(out);
     // Assert - all faults counted, only three requests, first snapshot retained.
     assert(out[0]==103 && out[1]==3 && out[2]==3 && out[6]==8);
+    // Arrange - first get sees only five long-gap rejects.
+    fastcam_driver_warmup(true);
+    // Act
+    for(int i=0;i<5;i++)fc_v25_eoi(&f);
+    bool early=fastcam_driver_warmup(false);
+    fastcam_driver_warmup(true);
+    for(int i=0;i<6;i++)fc_v25_eoi(&f);
+    bool stalled=fastcam_driver_warmup(false);
+    // Assert - six consecutive rejects enable recovery once. Normal gets never trigger it.
+    assert(!early && stalled && !fastcam_driver_warmup(false));
     // Arrange - a brief EOF gap is not the long-silence syndrome.
     f.last_eof=66000;
     // Act
     fc_v25_eoi(&f);fastcam_driver_v25(out);
     // Assert
-    assert(out[0]==103 && !fc_v25_take_resync());
+    assert(out[0]==114 && !fc_v25_take_resync());
     return 0;
 }
 """
@@ -418,6 +428,132 @@ int main(void) {
             subprocess.run([shutil.which("cc"),"-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
             subprocess.run([str(exe)],check=True)
 
+    def test_v27_reopen_host_c(self):
+        # Arrange - use the app's ownership wrapper with a scripted camera.
+        app=(Path(__file__).resolve().parents[1]/"main/main.c").read_text()
+        fn=app[app.index("static esp_err_t camera_open_owned"):app.index("static esp_err_t fc_claim_mode")]
+        harness=r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef int esp_err_t;
+typedef int fc_capture_trace_t;
+#define ESP_OK 0
+#define pdMS_TO_TICKS(x) (x)
+#define atomic_fetch_add(p,v) (*(p)+=(v))
+static unsigned camera_warmup_restarts,camera_warmup_recovered,calls,idle;
+static bool stall;
+static int retry_result;
+static void camera_idle(void){idle++;}
+static void vTaskDelay(int ticks){assert(idle==1 && ticks==101);}
+static int camera_open(unsigned q,int *trace,bool *stalled){
+    assert(q==8);
+    if(++calls==1){if(stalled)*stalled=stall;return -1;}
+    assert(!trace && !stalled && calls==2);
+    return retry_result;
+}
+"""
+        cases=r"""
+int main(void){
+    // Arrange - same first failure with different ownership/retry conditions.
+    for(int mode=0;mode<5;mode++){
+        int trace=0;calls=idle=camera_warmup_restarts=camera_warmup_recovered=0;
+        stall=mode!=0;retry_result=mode==4?-2:0;
+        // Act
+        int result=camera_open_owned(8,mode!=1,mode==2?&trace:NULL);
+        // Assert - only a proven stream stall reopens once, under original Q.
+        assert(calls==(mode>=3?2u:1u) && idle==camera_warmup_restarts);
+        assert(camera_warmup_restarts==(mode>=3) && camera_warmup_recovered==(mode==3));
+        assert(result==(mode==3?0:mode==4?-2:-1));
+    }
+}
+"""
+        # Act - compile the exact wrapper and run all scenarios.
+        with tempfile.TemporaryDirectory() as temp:
+            src=Path(temp)/"open.c"; exe=Path(temp)/"open"
+            src.write_text(harness+fn+cases)
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            subprocess.run([str(exe)],check=True)
+        # Assert - clean teardown is required before a stall is actionable.
+        self.assertIn("if(long_stall && closed==ESP_OK)*stalled=true;",app)
+
+    def test_v27_slot_and_descriptor_ownership(self):
+        # Arrange - generate both halves of the pinned driver.
+        root=os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("requires pinned camera component")
+        ll=transform("target/esp32/ll_cam.c",(Path(root)/"target/esp32/ll_cam.c").read_text())
+        hal=transform("driver/cam_hal.c",diagnostics(jpeg((Path(root)/"driver/cam_hal.c").read_text(),percent=200),events=True))
+        # Act - isolate rearm and producer copy.
+        arm=ll.split("bool ll_cam_start(",1)[1].split("esp_err_t ll_cam_config",1)[0]
+        copy=hal.split("bool detach =",1)[1].split("frame_buffer_event->len += copied;",1)[0]
+        # Assert - no descriptor edits on a running DMA chain or after start.
+        self.assertNotIn("esp_ipc_call_blocking",ll)
+        self.assertLess(arm.index("ahbm_rst = 0"),arm.index("node->length = 0"))
+        self.assertLess(arm.index("node->owner = 1"),arm.index("I2S0.in_link.start = 1"))
+        self.assertLess(copy.index("fc_timed_copy"),copy.index("++fc_v26_consumed"))
+        self.assertLess(copy.index("++fc_v26_consumed"),copy.index("memcpy(dst, fc_tail"))
+        self.assertLess(copy.index("if (copy_fault)"),copy.index("memcpy(dst, fc_tail"))
+        self.assertLess(hal.index("cam_give(dma_buffer);",hal.index("skip_eoi_check:")),hal.index("if (fc_v27_warming && fc_v27_long_run >= 6)"))
+
+    def test_v27_backlog_copy_host_c(self):
+        # Arrange - compile the exact producer copy against a ring that wraps
+        # as soon as the consumer releases the slot.
+        root=os.environ.get("FASTCAM_CAMERA_COMPONENT")
+        if not root:
+            self.skipTest("requires pinned camera component")
+        hal=transform("driver/cam_hal.c",diagnostics(jpeg((Path(root)/"driver/cam_hal.c").read_text(),percent=200),events=True))
+        block=hal[hal.index("bool detach ="):hal.index("frame_buffer_event->len += copied;")+len("frame_buffer_event->len += copied;")]
+        harness=r"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <assert.h>
+typedef struct { bool jpeg_mode; unsigned dma_half_buffer_size,dma_half_buffer_cnt,event_queue; uint8_t *dma_buffer; } cam_t;
+typedef struct {uint8_t *buf;size_t len;} frame_t;
+static uint8_t ring[8192],fc_tail[2048],output[2050];
+static unsigned fc_v26_consumed,fc_v27_detached,aborted;
+static bool fault;
+#define portENTER_CRITICAL(x) ((void)0)
+#define portEXIT_CRITICAL(x) memset(ring,0,sizeof ring)
+#define uxQueueMessagesWaiting(x) (x)
+#define fc_recovery_requested() fault
+#define fc_abort_frame(x) (++aborted)
+#define fastcam_driver_detached() fc_v27_detached
+#define fc_sample_start 0
+static size_t fc_timed_copy(cam_t *c,uint8_t *dst,uint8_t *src,size_t n,bool sample,bool final){
+    (void)c;(void)sample;(void)final;
+    assert(!fc_v26_consumed);
+    memcpy(dst,src,n/4);return n/4;
+}
+int main(void){
+    for(int mode=0;mode<3;++mode){
+        // Arrange - direct, queued, then queued with a racing abort.
+        cam_t cam={true,8192,1,mode!=0,ring};cam_t *cam_obj=&cam;
+        frame_t frame={output,1};frame_t *frame_buffer_event=&frame;
+        int cnt=0;size_t pixels_per_dma=2048;
+        fault=mode==2;fc_v26_consumed=fc_v27_detached=aborted=0;
+        memset(ring,0x39,sizeof ring);memset(output,0xaa,sizeof output);
+        // Act
+        do {
+"""
+        cases=r"""
+        } while(0);
+        // Assert - no ring reread, no copy from aborted scratch, guard bytes intact.
+        assert(fc_v26_consumed==1 && aborted==fault && fc_v27_detached==(mode==1));
+        assert(frame.len==(fault?1u:2049u) && output[0]==0xaa && output[2049]==0xaa);
+        for(int i=1;i<=2048;i++)assert(output[i]==(fault?0xaa:0x39));
+    }
+}
+"""
+        # Act - compile and run.
+        with tempfile.TemporaryDirectory() as temp:
+            src=Path(temp)/"backlog.c";exe=Path(temp)/"backlog"
+            src.write_text(harness+block+cases)
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(exe)],check=True)
+            # Assert - the harness exits successfully for all three paths.
+            self.assertEqual(subprocess.run([str(exe)]).returncode,0)
+
     def test_v26_irq_order_and_ring_guard(self):
         # Arrange - actual pinned sources with diagnostic layer.
         root=os.environ.get("FASTCAM_CAMERA_COMPONENT")
@@ -472,6 +608,10 @@ int main(void){
 #define CONFIG_FC_TX_SEGMENT_BYTES 0
 #define atomic_fetch_add(p,v) (*(p)+=(v))
 typedef struct { int unused; } httpd_req_t;
+static bool pressure;
+static bool pressure_now(void){return pressure;}
+static bool (*fastcam_driver_pressure)(void)=pressure_now;
+static unsigned stream_dma_throttles;
 static unsigned stream_tx_heap_waits,stream_tx_heap_stops,free_now=60000;
 static unsigned writes,sent,peak,recover_at,fail_at,ticks;
 static int64_t now;
@@ -494,6 +634,13 @@ int main(void){
     // Act / Assert - bounded sends, all original bytes, no pressure delay.
     assert(stream_payload_guarded(&req,payload,sizeof payload));
     assert(sent==sizeof payload && peak==16384 && writes==3 && !stream_tx_heap_waits);
+    // Arrange - camera is behind but heap is healthy.
+    pressure=true;writes=sent=peak=0;
+    // Act
+    bool complete=stream_payload_guarded(&req,payload,sizeof payload);
+    // Assert - segment only, no missing data or heap wait.
+    assert(complete && peak==4096 && stream_dma_throttles==10 && sent==sizeof payload && !ticks);
+    pressure=false;
     // Arrange - pressure recovers.
     free_now=20000;recover_at=2;writes=sent=0;
     // Act / Assert - drain wait resumes original payload once.

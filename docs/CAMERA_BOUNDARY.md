@@ -302,3 +302,38 @@ without accepting a previously corrupt baseline as qualified; assess
 throughput limits of high-Q JPEG independently. Then repeat stability,
 adaptive priority sweeps, Frigate soak and settings/OTA recovery evidence
 under Epic #30. Do not extract ESPHome or merge before validation.
+
+## v0.8.21.27 corrective experiment
+
+In the v26 Q8 dark run the 24 MHz stream received HTTP 503 before the
+session ID advanced. All 53 structural rejects had prolonged EOF silence.
+The first snapshot had five full blocks, a 62.18 ms gap in a 66.68 ms
+frame and 94 us to arm. At 20 MHz the capture phase was clean. Streaming
+recorded 115 ring guard trips counted within the 115 EOF errors, 15
+structural rejects, one VSYNC overflow and no TX heap stops. Do not add
+the detailed counters to the aggregate counts. The saved snapshots do
+not distinguish a sensor stall from a peripheral or interrupt failure.
+
+* Use the original init caller for EOF interrupt allocation. Keep the
+  serialized EOF/VSYNC publication and physical stop at the frame edge.
+  While RX is stopped after reset, restore the DMA descriptor metadata
+  before starting the same ring. Keep address and capacity checks.
+* During MJPEG warmup only, six consecutive long-gap rejects return the
+  rejected buffer and end that get early. After successful teardown the
+  owner may reopen once at the same settings. A failed reopen returns
+  an error. Capture benchmarks keep their original, independent phase
+  traces. Every failed warmup and recovery remains a qualification fault.
+* With a pending event, detach an 8 KiB DMA block into the producer's
+  existing 2 KiB packed tail scratch. Release the slot after reading it,
+  before writing detached bytes to PSRAM. Under two or more outstanding
+  blocks cap new direct payload writes at 4 KiB until pressure falls.
+  Detach and throttle counts measure activity, not dropped frames.
+* Require the v27 hooks, separate phase deltas and one new session for
+  qualification. Keep the v26 JPEG checks and heap guard. Check the
+  per-phase details even if a stream eventually opens after a retry.
+
+Run a short fixed Q8 dark trial at both clocks first. Repeat the full
+v26 gate above on the confirmed ELF if clean. Compare session starts,
+fault deltas, decoded throughput, arm and copy times, heap and BSSID.
+The cold reopen adds startup time when triggered. Measure the cost of
+descriptor preparation and extra copies on hardware before adoption.

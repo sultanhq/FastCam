@@ -148,6 +148,9 @@ extern void fastcam_driver_eoi_events(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_boundary(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_arm(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_v25(uint32_t *out) __attribute__((weak));
+extern bool fastcam_driver_warmup(bool active) __attribute__((weak));
+extern bool fastcam_driver_pressure(void) __attribute__((weak));
+extern uint32_t fastcam_driver_detached(void) __attribute__((weak));
 extern void fastcam_driver_v26(uint32_t *out) __attribute__((weak));
 extern uint32_t fastcam_driver_stale_boundary(void) __attribute__((weak));
 static atomic_uint capture_peak=0, write_peak=0, slow_writes=0;
@@ -536,6 +539,8 @@ void fc_observe(uint32_t capture_us,uint32_t parse_us,uint32_t send_us){
 }
 // Boot-lifetime, stage-specific camera lifecycle diagnostics. Only the
 // serialized camera owner writes these; HTTP readers load atomic counters.
+static atomic_uint camera_warmup_restarts=0,camera_warmup_recovered=0;
+static atomic_uint stream_open_errors=0,stream_dma_throttles=0;
 static atomic_uint camera_claims=0,camera_open_ok=0,camera_init_errors=0;
 static atomic_uint camera_xclk_errors=0,camera_sensor_errors=0,camera_config_errors=0;
 static atomic_uint camera_warmup_errors=0,camera_deinit_errors=0,camera_releases=0;
@@ -565,16 +570,30 @@ static void capture_phase_sample(fc_capture_trace_t *trace,fc_capture_phase_t ph
     trace->samples[phase].time_us=esp_timer_get_time();
     if(fastcam_driver_stats)fastcam_driver_stats(trace->samples[phase].counters);
 }
-static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace);
-static void camera_close_driver(void){
+static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace,bool *stalled);
+static esp_err_t camera_close_driver(void){
     esp_err_t e=esp_camera_deinit();
     if(e!=ESP_OK){
         atomic_fetch_add(&camera_deinit_errors,1);
         ESP_LOGW(TAG,"Camera deinit: %s",esp_err_to_name(e));
     }
+    return e;
 }
 static esp_err_t snapshot(httpd_req_t *r);
 static void camera_idle(void){gpio_set_direction(GPIO_NUM_32,GPIO_MODE_OUTPUT);gpio_set_level(GPIO_NUM_32,1);}
+// Keep exclusive ownership through a single cold reopen. Only a confirmed
+// warmup stall after successful teardown permits another attempt.
+static esp_err_t camera_open_owned(unsigned quality,bool mjpeg,fc_capture_trace_t *trace){
+    bool stalled=false;
+    esp_err_t result=camera_open(quality,trace,mjpeg && !trace ? &stalled : NULL);
+    if(result==ESP_OK || !stalled)return result;
+    atomic_fetch_add(&camera_warmup_restarts,1);
+    camera_idle();
+    vTaskDelay(pdMS_TO_TICKS(100)+1);
+    result=camera_open(quality,NULL,NULL);
+    if(result==ESP_OK)atomic_fetch_add(&camera_warmup_recovered,1);
+    return result;
+}
 static esp_err_t fc_claim_mode(bool mjpeg,fc_capture_trace_t *trace){bool expected=false;if(!atomic_compare_exchange_strong(&busy,&expected,true))return ESP_ERR_INVALID_STATE;xSemaphoreTake(settings_lock,portMAX_DELAY);active=desired;active_generation=atomic_load(&settings_generation);xSemaphoreGive(settings_lock);
     unsigned initial_quality=(unsigned)active.quality;
 #ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
@@ -594,7 +613,7 @@ static esp_err_t fc_claim_mode(bool mjpeg,fc_capture_trace_t *trace){bool expect
     (void)mjpeg;
 #endif
     atomic_fetch_add(&camera_claims,1);
-    esp_err_t e=camera_open(initial_quality,trace);
+    esp_err_t e=camera_open_owned(initial_quality,mjpeg,trace);
     if(e!=ESP_OK){
         atomic_store(&camera_last_error,e);
         ESP_LOGE(TAG,"Camera init: %s",esp_err_to_name(e));
@@ -871,6 +890,12 @@ static esp_err_t status(httpd_req_t *r){
         for(unsigned i=0;i<20;i++)
             METRIC_CHUNK("fastcam_dma_v25_%s %u\n",names[i],(unsigned)d[i]);
     }
+    METRIC_CHUNK("fastcam_dma_v27_config %u\nfastcam_dma_v27_detached_total %u\nfastcam_dma_v27_tx_throttles_total %u\n",
+        (unsigned)(fastcam_driver_warmup && fastcam_driver_pressure && fastcam_driver_detached),
+        fastcam_driver_detached?(unsigned)fastcam_driver_detached():0u,atomic_load(&stream_dma_throttles));
+    METRIC_CHUNK("fastcam_camera_warmup_errors_total %u\nfastcam_camera_warmup_restarts_total %u\nfastcam_camera_warmup_recovered_total %u\nfastcam_stream_open_errors_total %u\n",
+        atomic_load(&camera_warmup_errors),atomic_load(&camera_warmup_restarts),
+        atomic_load(&camera_warmup_recovered),atomic_load(&stream_open_errors));
     METRIC_CHUNK("fastcam_dma_v26_config %u\n",(unsigned)(fastcam_driver_v26!=NULL));
     if(fastcam_driver_v26){
         uint32_t d[3];fastcam_driver_v26(d);
@@ -1542,6 +1567,12 @@ static bool stream_payload_guarded(httpd_req_t *r,const char *data,size_t len){
         size_t cap=CONFIG_FC_TX_SEGMENT_BYTES;
         if(!cap || cap>16384)cap=16384;
         if(free_now<FC_TX_HEAP_PRESSURE && cap>4096)cap=4096;
+        // Backlog is advisory. Bound each new PSRAM read while the
+        // producer catches up. Keep the normal cap on the clear path.
+        if(cap>4096 && fastcam_driver_pressure && fastcam_driver_pressure()){
+            cap=4096;
+            atomic_fetch_add(&stream_dma_throttles,1);
+        }
         size_t part=len<cap?len:cap;
         if(!fc_write_all(stream_http_write,r,data,part))return false;
         data+=part;len-=part;
@@ -1607,6 +1638,7 @@ static esp_err_t mjpeg(httpd_req_t *r){
     unsigned before_init=internal_free();
     esp_err_t claimed=fc_claim_mode(true,NULL);
     if(claimed!=ESP_OK){
+        atomic_fetch_add(&stream_open_errors,1);
         esp_err_t e=claim_error(r,claimed);
         sample_video_stack();
         return e;
@@ -2044,7 +2076,7 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
         ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));
     }
 }
-static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace){
+static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace,bool *stalled){
     camera_config_t c={.pin_pwdn=32,.pin_reset=-1,.pin_xclk=0,.pin_sccb_sda=26,.pin_sccb_scl=27,.pin_d7=35,.pin_d6=34,.pin_d5=39,.pin_d4=36,.pin_d3=21,.pin_d2=19,.pin_d1=18,.pin_d0=5,.pin_vsync=25,.pin_href=23,.pin_pclk=22,.xclk_freq_hz=active.xclk*1000000,.ledc_timer=LEDC_TIMER_0,.ledc_channel=LEDC_CHANNEL_0,.pixel_format=PIXFORMAT_JPEG,.jpeg_quality=(int)initial_quality,.fb_count=CONFIG_FC_BUFFERS,.fb_location=CAMERA_FB_IN_PSRAM,.grab_mode=CONFIG_FC_BUFFERS>1?CAMERA_GRAB_LATEST:CAMERA_GRAB_WHEN_EMPTY};
     const framesize_t sizes[]={FRAMESIZE_VGA,FRAMESIZE_SVGA,FRAMESIZE_XGA,FRAMESIZE_HD,FRAMESIZE_UXGA,FRAMESIZE_CIF,FRAMESIZE_QVGA};c.frame_size=sizes[active.resolution];
     capture_phase_sample(trace,FC_PHASE_BEFORE_INIT);
@@ -2116,6 +2148,8 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
     vTaskDelay(pdMS_TO_TICKS(1000));
     capture_phase_sample(trace,FC_PHASE_AFTER_SETTLE);
     if(deferred)fastcam_camera_start_deferred();
+    const bool monitor=stalled && deferred && fastcam_driver_warmup;
+    if(monitor)fastcam_driver_warmup(true);
     // v24: require a consecutive clean warmup, not just N returned buffers.
     // Rejected marker/overflow events remain counted; no extra settling delay
     // or sensor register changes. The deadline bounds starting additional gets;
@@ -2143,10 +2177,13 @@ static esp_err_t camera_open(unsigned initial_quality,fc_capture_trace_t *trace)
         }
         clean=fault?0:clean+1;
     }
+    bool long_stall=monitor && fastcam_driver_warmup(false);
     if(clean<CONFIG_FC_BUFFERS){
         atomic_fetch_add(&camera_warmup_errors,1);
         ESP_LOGE(TAG,"Camera warmup did not produce a clean frame run (%u)",clean);
-        camera_close_driver();return ESP_FAIL;
+        esp_err_t closed=camera_close_driver();
+        if(long_stall && closed==ESP_OK)*stalled=true;
+        return ESP_FAIL;
     }
     return ESP_OK;
 }

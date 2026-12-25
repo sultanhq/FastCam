@@ -20,7 +20,7 @@ import sys
 
 import ota_update
 from quality_matrix import (FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
-                            WIFI_COUNTERS, INIT_COUNTERS, V26_COUNTERS, terminal_write_verified, MIN_HEAP, idle, request)
+                            WIFI_COUNTERS, INIT_COUNTERS, V26_COUNTERS, V27_FAULTS, V27_ACTIVITY, terminal_write_verified, MIN_HEAP, idle, request)
 
 SCHEMA = 1
 FLASH_BYTES = 4 * 1024 * 1024
@@ -194,14 +194,24 @@ def measure_row(row,mode,params,results,tag,meta):
     init_expected=any(s.get("fastcam_dma_v25_config")==1 or init_key in s for s in snapshots) or any(init_key in phase for phase in (captures,counters))
     if init_expected and not all(numeric(v) and v>=0 for v in init_values):
         missing.append(init_key+" (missing/invalid phase delta)")
-    v26_expected=meta.get("artifact",{}).get("version")=="0.8.21.26" or any(s.get("fastcam_dma_v26_config")==1 for s in snapshots) or any(
+    version=meta.get("artifact",{}).get("version")
+    v27=version=="0.8.21.27" or any("fastcam_dma_v27_config" in s for s in snapshots)
+    if v27:
+        if any(s.get("fastcam_dma_v27_config")!=1 for s in snapshots):
+            missing.append("v27 driver hooks")
+        missing.extend(k for k in V27_FAULTS+V27_ACTIVITY
+                       if not all(numeric(p.get(k)) and p[k]>=0 for p in (captures,counters)))
+        previous=before.get("fastcam_stream_session_id")
+        if not numeric(previous) or m.get("fastcam_stream_session_id")!=previous+1:
+            missing.append("distinct stream session")
+    v26_expected=v27 or version=="0.8.21.26" or any(s.get("fastcam_dma_v26_config")==1 for s in snapshots) or any(
         k in phase for phase in (captures,counters) for k in V26_COUNTERS)
-    v26_bad=[k for k in V26_COUNTERS for phase in (captures,counters)
+    driver_bad=[k for k in V26_COUNTERS+V27_FAULTS for phase in (captures,counters)
              if numeric(phase.get(k)) and phase[k]>0]
     if v26_expected:
         missing.extend(k for k in V26_COUNTERS if not all(numeric(p.get(k)) and p[k]>=0 for p in (captures,counters)))
-    if v26_bad:
-        require(results,tag+"/integrity",False,"v26 integrity faults: "+str(v26_bad))
+    if driver_bad:
+        require(results,tag+"/integrity",False,"driver or startup faults: "+str(driver_bad))
     elif any(numeric(v) and v>0 for v in init_values):
         require(results,tag+"/integrity",False,"driver init errors (even if recovered): "+str(init_values))
     elif boundary_bad:

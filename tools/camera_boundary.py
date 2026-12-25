@@ -325,6 +325,17 @@ EDITS += [
 static uint32_t fc_v25[20];
 static unsigned fc_v25_eoi_run;
 static bool fc_v25_resync;
+/* Single consumer, enabled explicitly around a stream's warmup gets only.
+ * A good JPEG or a short-gap reject breaks the consecutive failure run. */
+static unsigned fc_v27_long_run;
+static bool fc_v27_warming;
+bool fastcam_driver_warmup(bool active)
+{
+    bool stalled = fc_v27_warming && fc_v27_long_run >= 6;
+    fc_v27_warming = active;
+    fc_v27_long_run = 0;
+    return stalled;
+}
 void fastcam_driver_v25(uint32_t *out)
 {
     portENTER_CRITICAL(&fc_diag_mux);
@@ -384,6 +395,7 @@ static void fc_v25_eoi(const fc_boundary_frame_t *f)
         fc_v25[18] = f->tail_empty;
         fc_v25[19] = f->tail_invalid;
     }
+    fc_v27_long_run = (fc_v27_warming && long_gap) ? fc_v27_long_run + 1 : 0;
     if (long_gap) {
         ++fc_v25[0];
         if (++fc_v25_eoi_run >= 3 && !fc_v25_resync && fc_v25[1] < 3) {
@@ -470,6 +482,7 @@ static unsigned fc_boundary_good_count;"""),
                         if(!cam_obj->frames[completed_pos].en"""),
     ("            if (offset_e >= 0) {\n                /* Only one camera consumer.",
      """            if (offset_e >= 0) {
+                fc_v27_long_run = 0;
                 fc_v25_eoi_run = 0; /* consecutive rejected JPEGs only */
                 /* Only one camera consumer."""),
     ("void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t cam_event, BaseType_t * HPTaskAwoken)\n{\n    uint32_t epoch = fc_epoch();",
@@ -522,9 +535,11 @@ static int fc_v26_jpeg_end(const uint8_t *p, size_t n, unsigned width, unsigned 
     while (i < n) {
         if (scan) {
             while (i < n && ((uintptr_t)(p+i) & 3) && p[i] != 0xff) { ++i; entropy = true; }
-            while (n-i >= 4) {
+            /* Alignment loop can also stop early on a marker. Promise
+             * word alignment to Xtensa only on the aligned branch. */
+            while (n-i >= 4 && !((uintptr_t)(p+i) & 3)) {
                 uint32_t w;
-                memcpy(&w, p+i, 4);
+                __builtin_memcpy(&w, __builtin_assume_aligned(p+i, 4), 4);
                 uint32_t x = ~w;
                 if ((x - 0x01010101u) & ~x & 0x80808080u) break;
                 i += 4; entropy = true;
@@ -582,14 +597,31 @@ EDITS += [
     if (cam_event == CAM_VSYNC_EVENT) {
         queued.raw=fc_v26_end[0]; queued.enabled=fc_v26_end[1]; queued.running=fc_v26_end[2];
     }"""),
+    ("static void fc_abort_frame(cam_obj_t *cam)\n{\n    portENTER_CRITICAL(&fc_recovery_mux);",
+     """static bool fc_v26_active;
+static void fc_abort_frame(cam_obj_t *cam)
+{
+    portENTER_CRITICAL(&fc_recovery_mux);
+    fc_v26_active = false;"""),
     ("static uint32_t fc_boundary_generation, fc_boundary_vsync;",
      """static uint32_t fc_boundary_generation, fc_boundary_vsync;
 /* ISR and task share these fields only under fc_recovery_mux. Count the
  * in-flight copy as outstanding until the task finishes it. */
 static uint32_t fc_v26_produced, fc_v26_consumed, fc_v26_node, fc_v26_step;
-static bool fc_v26_active;
 static uint32_t fc_v26_end[3]; /* written under mux, copied into VSYNC event */
 static uint32_t fc_v26[3]; /* lifetime: descriptor, ring, structure */
+static uint32_t fc_v27_detached;
+uint32_t fastcam_driver_detached(void)
+{
+    return __atomic_load_n(&fc_v27_detached, __ATOMIC_RELAXED);
+}
+bool fastcam_driver_pressure(void)
+{
+    portENTER_CRITICAL(&fc_recovery_mux);
+    bool busy = fc_v26_active && fc_v26_produced - fc_v26_consumed >= 2;
+    portEXIT_CRITICAL(&fc_recovery_mux);
+    return busy;
+}
 void fastcam_driver_v26(uint32_t *out)
 {
     portENTER_CRITICAL(&fc_recovery_mux);
@@ -706,6 +738,35 @@ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *
                         portEXIT_CRITICAL(&fc_recovery_mux);
                         if (copy_fault) { fc_abort_frame(cam_obj); cnt = 0; continue; }
                     } else {"""),
+    ("""                        frame_buffer_event->len += fc_timed_copy(cam_obj,
+                            &frame_buffer_event->buf[frame_buffer_event->len],
+                            &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                            cam_obj->dma_half_buffer_size, fc_sample_start != 0, false);
+                        portENTER_CRITICAL(&fc_recovery_mux);
+                        ++fc_v26_consumed;
+                        bool copy_fault = fc_recovery_requested();
+                        portEXIT_CRITICAL(&fc_recovery_mux);
+                        if (copy_fault) { fc_abort_frame(cam_obj); cnt = 0; continue; }""",
+     """                        /* Single producer task. With another event waiting, detach
+                         * the packed block into the existing internal tail scratch.
+                         * Release the ring slot only after the last DMA read and
+                         * before a potentially stalled PSRAM write. */
+                        bool detach = cam_obj->jpeg_mode && cam_obj->dma_half_buffer_size == 8192 &&
+                            pixels_per_dma == sizeof(fc_tail) && uxQueueMessagesWaiting(cam_obj->event_queue);
+                        uint8_t *dst = frame_buffer_event->buf + frame_buffer_event->len;
+                        size_t copied = fc_timed_copy(cam_obj, detach ? fc_tail : dst,
+                            &cam_obj->dma_buffer[(cnt % cam_obj->dma_half_buffer_cnt) * cam_obj->dma_half_buffer_size],
+                            cam_obj->dma_half_buffer_size, fc_sample_start != 0, false);
+                        portENTER_CRITICAL(&fc_recovery_mux);
+                        ++fc_v26_consumed;
+                        bool copy_fault = fc_recovery_requested();
+                        portEXIT_CRITICAL(&fc_recovery_mux);
+                        if (copy_fault) { fc_abort_frame(cam_obj); cnt = 0; continue; }
+                        if (detach) {
+                            memcpy(dst, fc_tail, copied);
+                            __atomic_store_n(&fc_v27_detached, fastcam_driver_detached()+1, __ATOMIC_RELAXED);
+                        }
+                        frame_buffer_event->len += copied;"""),
     ("""                        fastcam_dma_end_snapshot(&fc_boundary_active.irq_raw,
                             &fc_boundary_active.irq_enabled, &fc_boundary_active.rx_running);""",
      """                        fc_boundary_active.irq_raw = queued.raw;
@@ -725,6 +786,14 @@ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *
     ("                        fc_integrity_inc(9); /* VSYNC without a complete EOF block */",
      """                        fc_integrity_inc(9); /* VSYNC without a complete EOF block */
                         fc_diag_inc(4); /* incomplete JPEG; no candidate to validate */"""),
+    ("""            cam_give(dma_buffer);
+            continue; /* wait for another frame */""",
+     """            cam_give(dma_buffer);
+            /* Two runs of three long-silence rejects. Permit a cold
+             * restart before the four-second get timeout. Never deliver
+             * a rejected frame or reset a running stream here. */
+            if (fc_v27_warming && fc_v27_long_run >= 6) return NULL;
+            continue; /* wait for another frame */"""),
     # Guard publication from incomplete/overwritten DMA and malformed JPEG.
     ("static void cam_task(void *arg)\n{", V26_JPEG+"\nstatic void cam_task(void *arg)\n{"),
     ("""                offset_e = cam_verify_jpeg_eoi(dma_buffer->buf, dma_buffer->len, false);""",
