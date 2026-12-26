@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 import ota_update
-from quality_matrix import (v28_trace, v28_stream_trace, FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
+from quality_matrix import (V29, V29_FAULTS, v29_verified, v28_trace, v28_stream_trace, FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
                             WIFI_COUNTERS, INIT_COUNTERS, V26_COUNTERS, V27_FAULTS, V27_ACTIVITY, terminal_write_verified, MIN_HEAP, idle, request)
 
 SCHEMA = 1
@@ -195,7 +195,10 @@ def measure_row(row,mode,params,results,tag,meta):
     if init_expected and not all(numeric(v) and v>=0 for v in init_values):
         missing.append(init_key+" (missing/invalid phase delta)")
     version=meta.get("artifact",{}).get("version")
-    v28=version=="0.8.21.28" or any("fastcam_dma_v28_config" in s for s in snapshots)
+    v29=version=="0.8.21.29" or any(V29+"config" in s for s in snapshots)
+    if v29 and not all(v29_verified(row,phase) for phase in ("capture","stream")):
+        missing.append("v29 sensor and TX evidence")
+    v28=v29 or version=="0.8.21.28" or any("fastcam_dma_v28_config" in s for s in snapshots)
     if v28:
         if (any(s.get("fastcam_dma_v28_config")!=1 for s in snapshots)
                 or not v28_trace(row.get("metrics_after",{})) or not v28_stream_trace(stream)):
@@ -211,7 +214,7 @@ def measure_row(row,mode,params,results,tag,meta):
             missing.append("distinct stream session")
     v26_expected=v27 or version=="0.8.21.26" or any(s.get("fastcam_dma_v26_config")==1 for s in snapshots) or any(
         k in phase for phase in (captures,counters) for k in V26_COUNTERS)
-    driver_bad=[k for k in V26_COUNTERS+V27_FAULTS for phase in (captures,counters)
+    driver_bad=[k for k in V26_COUNTERS+V27_FAULTS+V29_FAULTS for phase in (captures,counters)
              if numeric(phase.get(k)) and phase[k]>0]
     if v26_expected:
         missing.extend(k for k in V26_COUNTERS if not all(numeric(p.get(k)) and p[k]>=0 for p in (captures,counters)))

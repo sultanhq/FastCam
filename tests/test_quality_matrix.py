@@ -77,6 +77,29 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual(req.call_args_list[2].args,("camera.local","/api/settings","test",override))
             self.assertEqual(req.call_args.args,("camera.local","/api/settings","test",original))
 
+    def test_v29_per_claim_readback_and_payload_comparison(self):
+        # Arrange - same settings, different payloads, independently verified claims.
+        p=qm.V29
+        sample={p+"config":1,p+"qs_plus_one":17,p+"dqt":123}
+        row=dict(label="UXGA",requested={"quality":16},settings={"firmware":"0.8.21.29"},
+                 requested_captures=1,capture_sessions=[{"diagnostics":sample.copy()}],
+                 metrics_before=sample,metrics_after=sample,capture_counters=dict.fromkeys(qm.V29_COUNTERS,0),
+                 stream=dict(status="completed_window",wall_fps=11.311,mean_sent_jpeg_bytes=139934))
+        with tempfile.TemporaryDirectory() as folder:
+            old=dict(label="UXGA",stream=dict(status="completed_window",wall_fps=14.82,mean_sent_jpeg_bytes=65307))
+            (Path(folder)/"oldfps.json").write_text(json.dumps(old))
+            # Act - corrupt only the first claim and record a guard breach.
+            report=compare([row],Path(folder))
+            verified=qm.v29_verified(row,"capture")
+            row["capture_sessions"][0]["diagnostics"][p+"qs_plus_one"]=9
+            row["capture_counters"][p+"post_low_total"]=1
+            flags=qm.integrity_flags(row)
+            # Assert - never infer equivalent work from labels or reuse last readback.
+            self.assertTrue(verified)
+            self.assertIn("different payload load",report)
+            self.assertIn("capture-v29-unverified",flags)
+            self.assertIn("capture-integrity",flags)
+
     def test_compare_repeated_baseline(self):
         # Arrange - repeated baseline including one failed window.
         def row(fps, status="completed_window"):

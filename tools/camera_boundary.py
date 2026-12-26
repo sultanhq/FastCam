@@ -81,6 +81,19 @@ static void fc_arm_path(unsigned index)
     portEXIT_CRITICAL(&fc_diag_mux);
 }
 static unsigned fc_boundary_good_count;
+/* One atomic word published by the video owner. Record at fault observation,
+ * never sample the heap or call the socket layer from the camera task. */
+static uint32_t fc_tx_live, fc_tx_events[FC_BOUNDARY_GROUPS * FC_BOUNDARY_RECORDS];
+void fastcam_driver_tx_state(uint32_t state)
+{
+    __atomic_store_n(&fc_tx_live, state, __ATOMIC_RELAXED);
+}
+void fastcam_driver_tx_events(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_tx_events, sizeof(fc_tx_events));
+    portEXIT_CRITICAL(&fc_diag_mux);
+}
 static uint32_t fc_boundary_records[FC_BOUNDARY_GROUPS * FC_BOUNDARY_GROUP_WORDS];
 
 static inline __attribute__((always_inline)) uint32_t fc_boundary_gen(void)
@@ -102,6 +115,8 @@ static void fc_boundary_record(unsigned kind, const fc_boundary_frame_t *f,
     uint32_t *group = &fc_boundary_records[kind * FC_BOUNDARY_GROUP_WORDS];
     ++group[0];
     if (group[1] < FC_BOUNDARY_RECORDS) {
+        fc_tx_events[kind * FC_BOUNDARY_RECORDS + group[1]] =
+            __atomic_load_n(&fc_tx_live, __ATOMIC_RELAXED);
         uint32_t *r = &group[2 + FC_BOUNDARY_FIELDS * group[1]++];
         r[0] = f->generation; r[1] = f->flags;
         r[2] = (f->flags & 1) ? f->arm_begin - f->start_vsync : 0;
@@ -433,6 +448,8 @@ static unsigned fc_boundary_good_count;"""),
             fc_boundary_record(kind, &fc_boundary_slots[i],"""),
     ("    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));",
      """    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));
+    memset(fc_tx_events, 0, sizeof(fc_tx_events));
+    fastcam_driver_tx_state(0);
     memset(fc_v28, 0, sizeof(fc_v28));
     fc_v28[0] = fc_task_cpu;
     fc_v28[1] = fc_task_priority;

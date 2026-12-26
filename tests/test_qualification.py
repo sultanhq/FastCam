@@ -254,6 +254,22 @@ class GateTests(unittest.TestCase):
         # Assert
         self.assertEqual((clean,recovered,missing),("PASS","FAIL","BLOCKED"))
 
+    def test_v29_missing_or_failed_guard(self):
+        # Arrange - version declares v29 but the snapshots lack readback.
+        m,rows=fixture()
+        row=next(iter(rows["round-01"].values()))
+        row["settings"]["firmware"]=m["artifact"]["version"]="0.8.21.29"
+        def result():
+            checks=[]
+            q.measure_row(row,row["label"],m["params"],checks,"v29",m)
+            return q.overall(checks)
+        # Act - add a positive fault to otherwise incomplete data.
+        absent=result()
+        row["stream"]["counter_delta"][q.V29_FAULTS[1]]=1
+        breach=result()
+        # Assert - missing evidence blocks and a known breach fails.
+        self.assertEqual((absent,breach),("BLOCKED","FAIL"))
+
     def test_v28_missing_scheduling_cannot_qualify(self):
         # Arrange - a normal measured window from a build declaring v28.
         m,rows=fixture()

@@ -43,6 +43,9 @@ V26_COUNTERS = ("fastcam_dma_v26_descriptor_errors_total", "fastcam_dma_v26_ring
 V27_FAULTS = ("fastcam_camera_warmup_errors_total", "fastcam_camera_warmup_restarts_total",
               "fastcam_camera_warmup_recovered_total", "fastcam_stream_open_errors_total")
 V27_ACTIVITY = ("fastcam_dma_v27_detached_total", "fastcam_dma_v27_tx_throttles_total")
+V29 = "fastcam_dma_v29_"
+V29_FAULTS = (V29+"qs_errors_total", V29+"post_low_total")
+V29_COUNTERS = V29_FAULTS + (V29+"yields_total",)
 BOUNDARY_COUNTER = "fastcam_dma_stale_boundary_events_total"
 INIT_COUNTERS = ("fastcam_camera_driver_init_errors_total",
                  "fastcam_camera_framesize_retries_total",
@@ -171,7 +174,7 @@ def counter_delta(before, after):
         raise ValueError("Camera rebooted")
     keys = ("fastcam_frames_total", "fastcam_failed_frames_total", "fastcam_jpeg_kib_total")
     values = {k: after[k] - before[k] for k in keys}
-    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS + V26_COUNTERS + V27_FAULTS + V27_ACTIVITY if k in before and k in after})
+    values.update({k: after[k] - before[k] for k in DIAG_KEYS + WIFI_COUNTERS + (BOUNDARY_COUNTER,) + INIT_COUNTERS + V26_COUNTERS + V27_FAULTS + V27_ACTIVITY + V29_COUNTERS if k in before and k in after})
     if min(values.values()) < 0:
         raise ValueError("Counter reset")
     return values
@@ -319,6 +322,32 @@ def arm_summary(sessions):
     return (f"DMA arm latency: {sum(totals)} samples, >2ms={sum(totals[4:])}, "
             + " / ".join(f"{k}={v}" for k,v in peaks.items())
             + "; buckets=" + str(totals))
+
+
+def v29_verified(row, phase):
+    stream = phase == "stream"
+    obj = row.get("stream", {}) if stream else row
+    counters = obj.get("counter_delta" if stream else "capture_counters", {})
+    if any(type(counters.get(k)) not in (float,int) or not 0 <= counters[k] <= 0xffffffff
+           or int(counters[k]) != counters[k] for k in V29_COUNTERS):
+        return False
+    before, after = obj.get("metrics_before", {}), obj.get("metrics_after", {})
+    if before.get(V29+"config") != 1 or after.get(V29+"config") != 1:
+        return False
+    q = row.get("requested", {}).get("quality")
+    if stream and row.get("settings", {}).get("adaptive_priority", 0):
+        q = after.get("fastcam_startup_initial_quality")
+    if type(q) not in (int,float) or q not in range(64):
+        return False
+    samples = [after]
+    if not stream and "requested_captures" in row:
+        sessions = row.get("capture_sessions", [])
+        if len(sessions) != row["requested_captures"] or not sessions:
+            return False
+        samples.extend(s.get("diagnostics", {}) for s in sessions)
+    return all(s.get(V29+"config") == 1 and s.get(V29+"qs_plus_one") == q+1
+               and type(s.get(V29+"dqt")) in (int,float) and 0 < s[V29+"dqt"] <= 0xffffffff
+               and int(s[V29+"dqt"]) == s[V29+"dqt"] for s in samples)
 
 
 def v28_trace(snapshot):
@@ -510,7 +539,7 @@ def integrity_flags(row):
         phases.append(("stream", row.get("stream", {}).get("counter_delta", {})))
     for phase, counters in phases:
         driver = DIAG_KEYS[:6]
-        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0]) + V26_COUNTERS + V27_FAULTS):
+        if any(counters.get(k, 0) > 0 for k in driver + (BOUNDARY_COUNTER, INIT_COUNTERS[0]) + V26_COUNTERS + V27_FAULTS + V29_FAULTS):
             flags.append(phase + "-integrity")
         evidence = row if phase == "capture" else row.get("stream", {})
         boundary_expected = any(evidence.get(side, {}).get("fastcam_dma_boundary_config") == 1
@@ -518,7 +547,11 @@ def integrity_flags(row):
         init_expected = any(evidence.get(side, {}).get("fastcam_dma_v25_config") == 1
                             for side in ("metrics_before", "metrics_after"))
         firmware = row.get("settings", {}).get("firmware")
-        v28 = firmware == "0.8.21.28" or any("fastcam_dma_v28_config" in evidence.get(side, {})
+        v29 = firmware == "0.8.21.29" or any(V29+"config" in evidence.get(side,{})
+                                            for side in ("metrics_before","metrics_after"))
+        if v29 and not v29_verified(row, phase):
+            flags.append(phase+"-v29-unverified")
+        v28 = v29 or firmware == "0.8.21.28" or any("fastcam_dma_v28_config" in evidence.get(side, {})
                                             for side in ("metrics_before", "metrics_after"))
         if v28 and (any(evidence.get(side, {}).get("fastcam_dma_v28_config") != 1
                          for side in ("metrics_before", "metrics_after"))
@@ -668,6 +701,22 @@ def summary(rows):
                 lines.append(f"  Capture {i} scheduling: " + (v28_trace(diag) or "unverified"))
         if "fastcam_dma_v28_config" in stream.get("metrics_after", {}):
             lines.append("  Stream scheduling: " + (v28_stream_trace(stream) or "unverified"))
+        if row.get("settings", {}).get("firmware") == "0.8.21.29":
+            for claim, capture in zip(row.get("capture_sessions", []),row.get("captures", [])):
+                diag = claim.get("diagnostics", {})
+                lines.append(f"  Capture {claim.get('capture_index','?')} mean JPEG {capture.get('mean_jpeg_bytes','-')} B, "
+                             f"DQT {diag.get(V29+'dqt','-')}")
+            if v28_stream_trace(stream):
+                lines.append(f"  Stream DQT {after.get(V29+'dqt','-')}, yields {counters.get(V29+'yields_total','-')}, "
+                             f"low heap after write {counters.get(V29+'post_low_total','-')}, "
+                             f"QS errors {counters.get(V29+'qs_errors_total','-')}")
+                for group in ("soi","eoi","overflow","stale"):
+                    for i in range(4):
+                        base = V29+group+"_"+str(i)+"_"
+                        if base+"tx_bytes" in after:
+                            generation = after.get(f"fastcam_dma_boundary_{group}_{i}_generation","?")
+                            lines.append(f"  {group} gen {generation} at observation: TX {after[base+'tx_bytes']} B, "
+                                         f"pre-send heap {after.get(base+'heap_kib','-')} KiB, backlog {after.get(base+'backlog','-')}")
         if stream_rate is not None:
             lines.append(f"  Stream fault events/1000 server-sent frames: {stream_rate:.2f}")
         startup = startup_detail(row)
@@ -696,6 +745,14 @@ def compare(rows, baseline):
                          f"({new['wall_fps']-median:+.3f}); baseline n={len(rates)}, "
                          f"range {min(rates):.3f}–{max(rates):.3f}; "
                          f"median warnings {warn} -> {new.get('warning_lines','-')}")
+            sizes = [m.get("mean_sent_jpeg_bytes") for m in matches]
+            current = new.get("mean_sent_jpeg_bytes")
+            if all(type(n) in (int,float) and 0 < n <= 0xffffffff for n in sizes+[current]):
+                old = statistics.median(sizes)
+                change = (current-old)/old
+                note = " (different payload load)" if abs(change)>0.1 else ""
+                lines.append(f"  Mean sent JPEG {old:.0f} -> {current:.0f} B ({change:+.1%}){note}, "
+                             f"current payload {new.get('approx_payload_mbps','-')} Mbps")
     if len(lines) == 1:
         lines.append("No matching results")
     return "\n".join(lines)
