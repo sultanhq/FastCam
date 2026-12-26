@@ -28,6 +28,16 @@ static fc_boundary_frame_t fc_boundary_slots[FC_BOUNDARY_SLOTS];
 static uint32_t fc_boundary_generation, fc_boundary_vsync;
 static uint32_t fc_boundary_stale_total;
 static uint32_t fc_arm_dequeued, fc_arm_tail_us;
+/* Per claim: task core, priority, number stored, then four slow starts.
+ * ISR core is stable for the lifetime of the shared GPIO service. */
+static uint32_t fc_v28[35], fc_v28_gpio_cpu;
+void fastcam_driver_v28(uint32_t *out)
+{
+    portENTER_CRITICAL(&fc_diag_mux);
+    memcpy(out, fc_v28, sizeof(fc_v28));
+    portEXIT_CRITICAL(&fc_diag_mux);
+    out[35] = __atomic_load_n(&fc_v28_gpio_cpu, __ATOMIC_RELAXED);
+}
 static uint32_t fc_arm_stats[16]; /* per-claim samples, buckets, peaks, paths */
 /* Buckets: <=250, <=500, <=1000, <=2000, <=3000, >3000 us. */
 static void fc_arm_record(uint32_t sender, uint32_t dequeue, uint32_t lock_begin,
@@ -41,6 +51,12 @@ static void fc_arm_record(uint32_t sender, uint32_t dequeue, uint32_t lock_begin
     portENTER_CRITICAL(&fc_diag_mux);
     ++fc_arm_stats[0];
     ++fc_arm_stats[1 + bucket];
+    if (bucket == 5 && fc_v28[2] < 4) {
+        uint32_t *record = fc_v28 + 3 + 8 * fc_v28[2]++;
+        record[0] = fc_boundary_active.generation;
+        record[1] = sender;
+        memcpy(record + 2, stages, sizeof(stages));
+    }
     for (unsigned i = 0; i < 6; ++i)
         if (stages[i] > fc_arm_stats[7+i]) fc_arm_stats[7+i] = stages[i];
     portEXIT_CRITICAL(&fc_diag_mux);
@@ -324,7 +340,7 @@ EDITS += [
      """extern void fastcam_dma_end_snapshot(uint32_t *raw, uint32_t *enabled, uint32_t *running);
 static uint32_t fc_v25[20];
 static unsigned fc_v25_eoi_run;
-static bool fc_v25_resync;
+static uint32_t fc_v25_resync;
 /* Single consumer, enabled explicitly around a stream's warmup gets only.
  * A good JPEG or a short-gap reject breaks the consecutive failure run. */
 static unsigned fc_v27_long_run;
@@ -344,10 +360,13 @@ void fastcam_driver_v25(uint32_t *out)
 }
 static bool fc_v25_take_resync(void)
 {
+    /* A pending request is still consumed exactly once under the diagnostics
+     * lock. Avoid that cross-core spinlock on every healthy VSYNC. */
+    if (!__atomic_load_n(&fc_v25_resync, __ATOMIC_ACQUIRE)) return false;
     portENTER_CRITICAL(&fc_diag_mux);
-    bool take = fc_v25_resync;
+    bool take = __atomic_load_n(&fc_v25_resync, __ATOMIC_RELAXED);
     if (take) {
-        fc_v25_resync = false;
+        __atomic_store_n(&fc_v25_resync, 0, __ATOMIC_RELAXED);
         ++fc_v25[2];
     }
     portEXIT_CRITICAL(&fc_diag_mux);
@@ -398,8 +417,8 @@ static void fc_v25_eoi(const fc_boundary_frame_t *f)
     fc_v27_long_run = (fc_v27_warming && long_gap) ? fc_v27_long_run + 1 : 0;
     if (long_gap) {
         ++fc_v25[0];
-        if (++fc_v25_eoi_run >= 3 && !fc_v25_resync && fc_v25[1] < 3) {
-            fc_v25_resync = true;
+        if (++fc_v25_eoi_run >= 3 && !__atomic_load_n(&fc_v25_resync, __ATOMIC_RELAXED) && fc_v25[1] < 3) {
+            __atomic_store_n(&fc_v25_resync, 1, __ATOMIC_RELEASE);
             ++fc_v25[1];
             fc_v25_eoi_run = 0;
         }
@@ -414,9 +433,13 @@ static unsigned fc_boundary_good_count;"""),
             fc_boundary_record(kind, &fc_boundary_slots[i],"""),
     ("    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));",
      """    memset(fc_arm_stats, 0, sizeof(fc_arm_stats));
+    memset(fc_v28, 0, sizeof(fc_v28));
+    fc_v28[0] = fc_task_cpu;
+    fc_v28[1] = fc_task_priority;
+    __atomic_store_n(&fc_v28_gpio_cpu, 0, __ATOMIC_RELAXED);
     memset(fc_v25, 0, sizeof(fc_v25));
     fc_v25_eoi_run = 0;
-    fc_v25_resync = false;"""),
+    __atomic_store_n(&fc_v25_resync, 0, __ATOMIC_RELAXED);"""),
     ("        DBG_PIN_SET(1);\n        switch (cam_obj->state)",
      """        if (cam_event == CAM_VSYNC_EVENT && fc_v25_take_resync()) {
             fc_abort_frame(cam_obj);
@@ -719,6 +742,7 @@ void IRAM_ATTR fastcam_dma_vsync_stamped(cam_obj_t *cam, BaseType_t *awoken,
 {
     /* The low-level ISR has already queued any latched EOF and stopped RX.
      * Preserve the pre-stop register observation for v25 diagnostics. */
+    __atomic_store_n(&fc_v28_gpio_cpu, 1u + xPortGetCoreID(), __ATOMIC_RELAXED);
     fc_v26_end[0]=raw; fc_v26_end[1]=enabled; fc_v26_end[2]=running;
     fc_v26_active = false;
     fc_send_stamped(cam, CAM_VSYNC_EVENT, awoken, generation);
@@ -812,6 +836,13 @@ void IRAM_ATTR ll_cam_send_event(cam_obj_t *cam, cam_event_t event, BaseType_t *
                           cam_event==CAM_IN_SUC_EOF_EVENT ? "EV-EOF-OVF" : "EV-VSYNC-OVF");
 #endif""",
      "        /* Exact overflow counters replace logging inside the ISR mux. */"),
+]
+
+EDITS += [
+    ("    unsigned fc_sample_seq = 0;",
+     """    const uint32_t fc_task_cpu = 1u + xPortGetCoreID();
+    const uint32_t fc_task_priority = uxTaskPriorityGet(NULL);
+    unsigned fc_sample_seq = 0;"""),
 ]
 
 def transform(source, undo=False):

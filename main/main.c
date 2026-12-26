@@ -150,6 +150,7 @@ extern void fastcam_driver_arm(uint32_t *out) __attribute__((weak));
 extern void fastcam_driver_v25(uint32_t *out) __attribute__((weak));
 extern bool fastcam_driver_warmup(bool active) __attribute__((weak));
 extern bool fastcam_driver_pressure(void) __attribute__((weak));
+extern void fastcam_driver_v28(uint32_t *out) __attribute__((weak));
 extern uint32_t fastcam_driver_detached(void) __attribute__((weak));
 extern void fastcam_driver_v26(uint32_t *out) __attribute__((weak));
 extern uint32_t fastcam_driver_stale_boundary(void) __attribute__((weak));
@@ -861,6 +862,19 @@ static esp_err_t status(httpd_req_t *r){
                              kinds[g],i,fields[12],(unsigned)v[12],kinds[g],i,fields[13],(unsigned)v[13]);
             }
         }
+    }
+    METRIC_CHUNK("fastcam_dma_v28_config %u\n",(unsigned)(fastcam_driver_v28!=NULL));
+    if(fastcam_driver_v28){
+        static uint32_t v[36];fastcam_driver_v28(v);
+        static const char *const stages[]={"generation","start_vsync_us_low32","vsync_to_arm_us",
+            "sender_to_dequeue_us","dequeue_to_lock_us","lock_wait_us","start_us","tail_copy_us"};
+        METRIC_CHUNK("fastcam_dma_v28_task_cpu_plus_one %u\nfastcam_dma_v28_priority %u\n"
+                     "fastcam_dma_v28_gpio_cpu_plus_one %u\nfastcam_dma_v28_stored %u\n",
+                     (unsigned)v[0],(unsigned)v[1],(unsigned)v[35],(unsigned)v[2]);
+        for(unsigned i=0;i<v[2] && i<4;i++)
+            for(unsigned j=0;j<8;j++){
+                METRIC_CHUNK("fastcam_dma_v28_%u_%s %u\n",i,stages[j],(unsigned)v[3+8*i+j]);
+            }
     }
     METRIC_CHUNK("fastcam_dma_arm_config %u\n",(unsigned)(fastcam_driver_arm!=NULL));
     if(fastcam_driver_arm){
@@ -1693,7 +1707,10 @@ static esp_err_t mjpeg(httpd_req_t *r){
 #ifdef CONFIG_FC_ADAPTIVE_QUALITY
     // Camera remains owned by this task until fc_release(). No NVS writes.
     sensor_t *adaptive_sensor=esp_camera_sensor_get();
-    fc_adaptive_t policy;
+    // The stream owns busy through the last policy access. Reinitialise on
+    // every claim and keep policy storage off the video task's call stack.
+    static fc_adaptive_t policy;
+    memset(&policy,0,sizeof policy);
 #ifdef CONFIG_FC_ADAPTIVE_BANDWIDTH
     bool adapt=active.adaptive_priority>0 && adaptive_sensor && adaptive_sensor->set_quality;
     fc_adaptive_link_init(&policy,(unsigned)active.quality,(unsigned)active.adaptive_max_quality,
@@ -1817,7 +1834,9 @@ static esp_err_t mjpeg(httpd_req_t *r){
             stage_drop(&stage);atomic_fetch_add(&stage_fallbacks,1);
             ESP_LOGW(TAG,"JPEG staging released under memory pressure; direct PSRAM for rest of session");
         }
-        bad=0;char hdr[112];
+        bad=0;
+        // One video handler owns this header through the synchronous write.
+        static char hdr[112];
 #ifdef CONFIG_FC_FOLD_TRAILER
         int n=fc_mjpeg_header_prefix(hdr,sizeof hdr,len,direct && pending_trailer);
 #else

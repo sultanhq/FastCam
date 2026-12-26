@@ -22,6 +22,49 @@ EDITS = {
 static bool fc_gpio_service_ready;
 static bool fc_vsync_registered;
 
+#if CONFIG_CAMERA_CORE1 && !CONFIG_FREERTOS_UNICORE
+/* Install the shared GPIO service once beside cam_task. No camera or caller
+ * pointers escape on timeout. The serialized owner alone launches a worker.
+ * GPIO installation may itself use IPC, so use ordinary task context. */
+#include "freertos/task.h"
+static uint32_t fc_install_pending;
+static esp_err_t fc_install_result;
+static void fc_gpio_worker(void *unused)
+{
+    (void)unused;
+    fc_install_result = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+    __atomic_store_n(&fc_install_pending, 2, __ATOMIC_RELEASE);
+    vTaskDelete(NULL);
+}
+#endif
+static esp_err_t fc_install_gpio(void)
+{
+#if CONFIG_CAMERA_CORE1 && !CONFIG_FREERTOS_UNICORE
+    if (fastcam_dma_vsync_stamped) {
+        if (!__atomic_load_n(&fc_install_pending, __ATOMIC_ACQUIRE)) {
+            if (xPortGetCoreID() == 1)
+                return gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+            __atomic_store_n(&fc_install_pending, 1, __ATOMIC_RELEASE);
+            if (xTaskCreatePinnedToCore(fc_gpio_worker, "fc_gpio", 3072, NULL,
+                                        5, NULL, 1) != pdPASS) {
+                __atomic_store_n(&fc_install_pending, 0, __ATOMIC_RELEASE);
+                return ESP_ERR_NO_MEM;
+            }
+        }
+        for (unsigned i = 0; i < 50; ++i) {
+            if (__atomic_load_n(&fc_install_pending, __ATOMIC_ACQUIRE) == 2) {
+                esp_err_t result = fc_install_result;
+                __atomic_store_n(&fc_install_pending, 0, __ATOMIC_RELEASE);
+                return result;
+            }
+            vTaskDelay(1);
+        }
+        return ESP_ERR_TIMEOUT;
+    }
+#endif
+    return gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+}
+
 esp_err_t ll_cam_deinit(cam_obj_t *cam)
 {
     if (fc_vsync_registered) {
@@ -38,7 +81,7 @@ esp_err_t ll_cam_deinit(cam_obj_t *cam)
          """    esp_err_t err = gpio_config(&io_conf);
     if (err != ESP_OK) return err;
     if (!fc_gpio_service_ready) {
-        err = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+        err = fc_install_gpio();
         /* Do not uninstall a shared service. In FastCam the camera is its
            only installer; an already installed service is reused. */
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
