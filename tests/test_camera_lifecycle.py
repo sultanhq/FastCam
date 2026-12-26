@@ -16,6 +16,65 @@ from jpeg_buffer import transform as jpeg
 from packed_dma import git_blob_sha
 
 class LifecyclePatchTests(unittest.TestCase):
+    def test_v28_gpio_install_bounded_handoff(self):
+        # Arrange - compile the exact install code with deterministic task scheduling.
+        body = EDITS["target/esp32/ll_cam.c"][0][1].split("static bool fc_vsync_registered;",1)[1]
+        body = body.split("esp_err_t ll_cam_deinit",1)[0].replace('#include "freertos/task.h"', '')
+        harness = r"""
+#include <stdint.h>
+#include <assert.h>
+#include <stddef.h>
+#define CONFIG_CAMERA_CORE1 1
+#define CONFIG_FREERTOS_UNICORE 0
+#define ESP_INTR_FLAG_LOWMED 1
+#define ESP_INTR_FLAG_IRAM 2
+#define ESP_ERR_NO_MEM 10
+#define ESP_ERR_TIMEOUT 11
+#define pdPASS 1
+typedef int esp_err_t;
+static int cpu, launches, calls, fail, ticks, fastcam_dma_vsync_stamped=1;
+static void (*worker)(void *);
+static int gpio_install_isr_service(int flags) {assert(flags==3);++calls;return 42;}
+static int xPortGetCoreID(void) {return cpu;}
+static void vTaskDelete(void *p) {assert(!p);}
+static void vTaskDelay(int t) {ticks+=t;}
+static int xTaskCreatePinnedToCore(void (*f)(void *),const char *name,int bytes,
+                                   void *arg,int priority,void *handle,int core) {
+    assert(core==1 && !arg && !handle && name && bytes>=2048 && priority>0);
+    ++launches;
+    if (fail) return 0;
+    worker=f;
+    return pdPASS;
+}
+"""
+        main = r"""
+int main(void) {
+    // Arrange - first allocation fails and the next worker runs late.
+    fail=1;
+    // Act - retry before and after the late callback.
+    int alloc=fc_install_gpio();
+    fail=0;
+    int timeout=fc_install_gpio();
+    int retry=fc_install_gpio();
+    worker(NULL);
+    int received=fc_install_gpio();
+    // Assert - a single outstanding installer, no stale caller state or hidden errors.
+    assert(alloc==ESP_ERR_NO_MEM && timeout==ESP_ERR_TIMEOUT && retry==timeout);
+    assert(launches==2 && ticks==100 && calls==1 && received==42);
+    cpu=1;
+    assert(fc_install_gpio()==42 && launches==2);
+    cpu=0; fastcam_dma_vsync_stamped=0;
+    assert(fc_install_gpio()==42 && launches==2 && calls==3);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/"gpio.c"
+            src.write_text(harness + body + main)
+            # Act - run the state machine without an RTOS or camera.
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(src.with_suffix(""))],check=True)
+            # Assert - all handoff and fallback assertions pass.
+            subprocess.run([str(src.with_suffix(""))],check=True)
+
     def test_all_anchors_roundtrip(self):
         for path, edits in EDITS.items():
             with self.subTest(path=path):
@@ -201,6 +260,24 @@ int main(void) {
     assert(arm[0] == 2 && arm[1] == 1 && arm[5] == 1);
     assert(arm[7] == 2200 && arm[8] == 200 && arm[9] == 1700);
     assert(arm[10] == 300 && arm[11] == 3 && arm[12] == 40 && arm[13] == 1);
+    // Arrange - one exact threshold, five wrapped late timestamps.
+    uint32_t slow[36];
+    fc_v28_gpio_cpu = 2;
+    // Act - include a normal arm between slow events.
+    fc_arm_record(0, 1, 2, 3000, 3001, 0);
+    for (unsigned i=0; i<5; ++i) {
+        fc_boundary_active.generation = 2+i;
+        fc_arm_record(UINT32_MAX-99, 3000, 3011, 3020, 3025, 7);
+        fc_arm_record(0, 1, 2, 3, 4, 0);
+    }
+    fastcam_driver_v28(slow);
+    fastcam_driver_arm(arm);
+    // Assert - full histogram, bounded first four records and wrap-safe stages.
+    assert(arm[6]==5 && slow[2]==4 && slow[35]==2);
+    assert(slow[3]==2 && slow[4]==UINT32_MAX-99 && slow[5]==3120);
+    assert(slow[6]==3100 && slow[7]==11 && slow[8]==9);
+    assert(slow[9]==5 && slow[10]==7 && slow[27]==5);
+    fc_boundary_active.generation=2;
     assert(fc_boundary_vsync == UINT32_MAX-9);
     fc_boundary_generation = 2;
     assert(fc_boundary_gen() == 2);

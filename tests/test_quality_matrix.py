@@ -14,6 +14,35 @@ from camera_diagnostics import (REPLACEMENTS, SAMPLE_REPLACEMENTS,
 
 
 class MatrixTest(unittest.TestCase):
+    def test_v28_correlates_within_current_claim_only(self):
+        # Arrange - five slow starts, four retained. Same generation alone is ambiguous.
+        p = "fastcam_dma_v28_"
+        b = "fastcam_dma_boundary_soi_"
+        s = {p+"config":1,p+"task_cpu_plus_one":2,p+"gpio_cpu_plus_one":2,p+"priority":23,
+             p+"stored":4,"fastcam_dma_arm_gt3000_us":5,"fastcam_dma_arm_samples":99,
+             b+"stored":2,b+"total":2,"fastcam_stream_session_id":4}
+        for i in range(4):
+            base = p+str(i)+"_"
+            s.update({base+"generation":13649+i,base+"vsync_to_arm_us":3937,
+                      base+"start_vsync_us_low32":100+i,base+"sender_to_dequeue_us":3806,
+                      base+"dequeue_to_lock_us":120,base+"lock_wait_us":11,
+                      base+"start_us":23,base+"tail_copy_us":62})
+            if i < 2:
+                s.update({b+str(i)+"_generation":13649+i,b+str(i)+"_vsync_to_arm_us":3937,
+                          b+str(i)+"_start_vsync_us_low32":100})
+        stream = dict(metrics_before={"fastcam_stream_session_id":3},metrics_after=s,
+                      counter_delta={"fastcam_frames_total":80})
+        # Act - replay a stale session then corrupt an individual timing stage.
+        valid = qm.v28_stream_trace(stream)
+        s["fastcam_stream_session_id"] = 3
+        stale = qm.v28_stream_trace(stream)
+        s[p+"1_lock_wait_us"] = 12
+        invalid = qm.v28_trace(s)
+        # Assert - only a full timestamp/generation/latency match counts.
+        self.assertIn("stored=4, SOI matches in stored records=1/2",valid)
+        self.assertIsNone(stale)
+        self.assertIsNone(invalid)
+
     def test_v27_failed_open_and_guard_detail(self):
         # Arrange - replay v26 dark 503 followed by a full window with ring faults.
         def row(session,guards):

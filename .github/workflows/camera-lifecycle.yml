@@ -102,7 +102,7 @@ jobs:
             xtensa-esp32-elf-nm build/esp-idf/espressif__esp32-camera/libespressif__esp32-camera.a | grep -E 'fastcam_driver_|fc_integrity' || true
             exit 1
           }
-          for symbol in fastcam_driver_v26 fastcam_driver_warmup fastcam_driver_pressure fastcam_driver_detached; do
+          for symbol in fastcam_driver_v28 fastcam_driver_v26 fastcam_driver_warmup fastcam_driver_pressure fastcam_driver_detached; do
             awk -v symbol="$symbol" '$4 == "FUNC" && $7 != "UND" && $8 == symbol { found=1 } END { exit !found }' build/integrity-symbols.txt
           done
           awk '$4 == "FUNC" && $7 != "UND" && $8 == "fastcam_driver_boundary" { found=1 } END { exit !found }' build/integrity-symbols.txt

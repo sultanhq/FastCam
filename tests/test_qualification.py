@@ -254,6 +254,18 @@ class GateTests(unittest.TestCase):
         # Assert
         self.assertEqual((clean,recovered,missing),("PASS","FAIL","BLOCKED"))
 
+    def test_v28_missing_scheduling_cannot_qualify(self):
+        # Arrange - a normal measured window from a build declaring v28.
+        m,rows=fixture()
+        row=next(iter(rows["round-01"].values()))
+        row["settings"]["firmware"]=m["artifact"]["version"]="0.8.21.28"
+        results=[]
+        # Act - no scheduling hook returned any data.
+        q.measure_row(row,row["label"],m["params"],results,"v28",m)
+        # Assert - never infer success from absent telemetry.
+        self.assertIn("v28 scheduling evidence",str(results))
+        self.assertEqual(q.overall(results),"BLOCKED")
+
     def test_v25_initialization_failure_gates_qualification(self):
         for value, expected in ((1,"FAIL"), (None,"BLOCKED"), (0,"PASS")):
             with self.subTest(value=value):

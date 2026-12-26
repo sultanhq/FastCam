@@ -321,6 +321,56 @@ def arm_summary(sessions):
             + "; buckets=" + str(totals))
 
 
+def v28_trace(snapshot):
+    """Validate one claim. The 3 ms bucket is observational, never a drop rule."""
+    p = "fastcam_dma_v28_"
+    b = "fastcam_dma_boundary_soi_"
+    def word(key):
+        v = snapshot.get(key)
+        if type(v) not in (float, int) or not 0 <= v <= 0xffffffff or int(v) != v:
+            raise ValueError(key)
+        return int(v)
+    try:
+        if word(p+"config") != 1 or word(p+"task_cpu_plus_one") != 2 or word(p+"gpio_cpu_plus_one") != 2 or word(p+"priority") != 23:
+            return None
+        late = word("fastcam_dma_arm_gt3000_us")
+        count = word(p+"stored")
+        samples = word("fastcam_dma_arm_samples")
+        if not samples or late > samples or count != min(4, late):
+            return None
+        soi = word(b+"stored")
+        if soi != min(4, word(b+"total")):
+            return None
+        def key(base):
+            return tuple(word(base+k) for k in ("generation","start_vsync_us_low32","vsync_to_arm_us"))
+        faults = {key(b+str(i)+"_") for i in range(soi)}
+        records = {}
+        for i in range(count):
+            base = p+str(i)+"_"
+            ident = key(base)
+            times = tuple(word(base+k+"_us") for k in
+                          ("sender_to_dequeue","dequeue_to_lock","lock_wait","start","tail_copy"))
+            if ident in records or ident[2] <= 3000 or sum(times[:3]) != ident[2]:
+                return None
+            records[ident] = times
+        detail = ", ".join(f"gen {k[0]} {k[2]}us (queue {v[0]}, work {v[1]}, lock {v[2]}, start {v[3]}, tail {v[4]})"
+                           for k,v in records.items())
+        return (f"GPIO/task CPU1 priority 23, >3ms={late}/{samples}, stored={count}, "
+                f"SOI matches in stored records={len(faults.intersection(records))}/{soi}"
+                + (f", {detail}" if detail else ""))
+    except ValueError:
+        return None
+
+
+def v28_stream_trace(stream):
+    old = stream.get("metrics_before", {}).get("fastcam_stream_session_id")
+    after = stream.get("metrics_after", {})
+    if (type(old) in (int,float) and after.get("fastcam_stream_session_id") == old+1
+            and stream.get("counter_delta", {}).get("fastcam_frames_total", 0) > 0):
+        return v28_trace(after)
+    return None
+
+
 def eoi_event_phases(phases, metrics_after):
     """Correlate bounded low-32 timestamps with the nearest phase interval.
     Boundary sampling is not atomic with the event, so this is diagnostic only.
@@ -468,7 +518,14 @@ def integrity_flags(row):
         init_expected = any(evidence.get(side, {}).get("fastcam_dma_v25_config") == 1
                             for side in ("metrics_before", "metrics_after"))
         firmware = row.get("settings", {}).get("firmware")
-        v27 = firmware == "0.8.21.27" or any("fastcam_dma_v27_config" in evidence.get(side, {})
+        v28 = firmware == "0.8.21.28" or any("fastcam_dma_v28_config" in evidence.get(side, {})
+                                            for side in ("metrics_before", "metrics_after"))
+        if v28 and (any(evidence.get(side, {}).get("fastcam_dma_v28_config") != 1
+                         for side in ("metrics_before", "metrics_after"))
+                    or (phase == "stream" and not v28_stream_trace(evidence))
+                    or (phase == "capture" and not v28_trace(evidence.get("metrics_after", {})))):
+            flags.append(phase + "-v28-unverified")
+        v27 = v28 or firmware == "0.8.21.27" or any("fastcam_dma_v27_config" in evidence.get(side, {})
                                            for side in ("metrics_before", "metrics_after"))
         if v27 and (any(evidence.get(side, {}).get("fastcam_dma_v27_config") != 1
                         for side in ("metrics_before", "metrics_after"))
@@ -605,6 +662,12 @@ def summary(rows):
         if arm is not None:
             lines.append("  " + arm)
 
+        for i, claim in enumerate(row.get("capture_sessions", []), 1):
+            diag = claim.get("diagnostics", {})
+            if "fastcam_dma_v28_config" in diag:
+                lines.append(f"  Capture {i} scheduling: " + (v28_trace(diag) or "unverified"))
+        if "fastcam_dma_v28_config" in stream.get("metrics_after", {}):
+            lines.append("  Stream scheduling: " + (v28_stream_trace(stream) or "unverified"))
         if stream_rate is not None:
             lines.append(f"  Stream fault events/1000 server-sent frames: {stream_rate:.2f}")
         startup = startup_detail(row)

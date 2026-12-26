@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 import ota_update
-from quality_matrix import (FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
+from quality_matrix import (v28_trace, v28_stream_trace, FIELDS, STABILITY, NAMES, DIAG_KEYS, BOUNDARY_COUNTER,
                             WIFI_COUNTERS, INIT_COUNTERS, V26_COUNTERS, V27_FAULTS, V27_ACTIVITY, terminal_write_verified, MIN_HEAP, idle, request)
 
 SCHEMA = 1
@@ -195,7 +195,12 @@ def measure_row(row,mode,params,results,tag,meta):
     if init_expected and not all(numeric(v) and v>=0 for v in init_values):
         missing.append(init_key+" (missing/invalid phase delta)")
     version=meta.get("artifact",{}).get("version")
-    v27=version=="0.8.21.27" or any("fastcam_dma_v27_config" in s for s in snapshots)
+    v28=version=="0.8.21.28" or any("fastcam_dma_v28_config" in s for s in snapshots)
+    if v28:
+        if (any(s.get("fastcam_dma_v28_config")!=1 for s in snapshots)
+                or not v28_trace(row.get("metrics_after",{})) or not v28_stream_trace(stream)):
+            missing.append("v28 scheduling evidence")
+    v27=v28 or version=="0.8.21.27" or any("fastcam_dma_v27_config" in s for s in snapshots)
     if v27:
         if any(s.get("fastcam_dma_v27_config")!=1 for s in snapshots):
             missing.append("v27 driver hooks")

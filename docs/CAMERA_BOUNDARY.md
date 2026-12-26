@@ -337,3 +337,40 @@ v26 gate above on the confirmed ELF if clean. Compare session starts,
 fault deltas, decoded throughput, arm and copy times, heap and BSSID.
 The cold reopen adds startup time when triggered. Measure the cost of
 descriptor preparation and extra copies on hardware before adoption.
+
+## v0.8.21.28 • VSYNC dispatch experiment
+
+On v27 all twelve timed Q16 captures were clean. Four 300-second streams
+decoded 16,027 frames. Of 16,059 arm samples, four exceeded 3 ms and the
+four recorded SOI rejects had matching delays (3937, 3379, 4760 and 4039 µs).
+The largest sender-to-dequeue delays were 3806, 3223 and 4631 µs in the
+affected runs. Aggregate peaks can belong to different frames. These times
+start inside the GPIO handler and cannot measure latency before ISR entry.
+
+On the dual-core event profile, install the GPIO service on CPU1 beside
+cam_task (priority 23). Preserve existing shared services. The temporary
+installer uses no caller storage and the serialized owner waits at most 50
+one-tick delays per call. A late worker cannot register a handler or touch
+a camera. No new tasks run during steady capture. The I2S EOF allocator,
+IRQ flags, interrupt yield, recovery ordering, queue and task priorities
+are unchanged. Keep the prior locked ordering of latched EOF, RX stop
+and VSYNC. The normal no-resync path skips the diagnostics lock. The video
+owner resets its static adaptive state for each claim and owns the header
+through each synchronous send. Check internal heap alongside stack margin.
+
+The v28 getter returns task CPU+1, task priority, stored count, four
+eight-word records and GPIO CPU+1 (zero means unobserved). Each record
+holds generation, VSYNC timestamp low word, total delay, queue delay,
+task work before lock, lock wait, start duration and tail copy duration.
+Tail copy is part of task work. Start duration follows the measured delay.
+Only the first four >3000 µs starts are retained per claim. The histogram
+still counts every arm. Match SOI by generation, timestamp and delay in
+the same claim. A threshold crossing alone never discards a frame. A
+missing hook, wrong affinity or unverified stream session blocks qualification.
+
+Keep Frigate and other clients stopped. Compare dark then lit Q16 at both
+UXGA clocks, three 60-second captures and one 300-second stream per mode,
+adaptive priority zero. Require no retries, faults, decoder warnings or
+resource warnings and comparable throughput. Inspect any late events.
+Repeat with Q8, verify SVGA/XGA and sustained Frigate operation before
+promotion. Keep standalone qualification open and ESPHome extraction deferred.
