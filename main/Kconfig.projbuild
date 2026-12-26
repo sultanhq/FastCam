@@ -136,7 +136,8 @@ config FC_WIFI_IDLE_ROAM
     depends on FC_WIFI_MESH_DIAGNOSTICS
     default n
     help
-        Check after six consecutive weak/idle observations, only reselect if
+        Observe weak signal during streaming and idle time. After six weak
+        observations on the same association, check only while idle. Require
         a compatible candidate is at least 10 dB stronger and >= -75 dBm.
         Use the normal all-channel reconnect; no BSSID pin or NVS changes.
         Do not scan during a stream, capture, OTA upload or pending trial.

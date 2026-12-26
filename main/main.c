@@ -120,7 +120,7 @@ static bool authorized(httpd_req_t *r){
 static atomic_uint wifi_connects=0, wifi_disconnects=0, wifi_ap_changes=0;
 static atomic_uint wifi_connect_errors=0, wifi_last_disconnect_reason=0;
 static atomic_uint wifi_connected_since=0;
-static atomic_bool wifi_associated=false;
+static atomic_bool wifi_associated=false, wifi_ip_ready=false;
 static uint8_t wifi_previous_bssid[6];
 static unsigned wifi_connection_age(void){
     if(!atomic_load(&wifi_associated))return 0;
@@ -500,7 +500,7 @@ static void telemetry_task(void *arg){
         atomic_store(&cpu_sample_pair,(seq<<17)|(valid?0x10000u:0u)|atomic_load(&cpu0)|(atomic_load(&cpu1)<<8));
 #endif
 #ifdef CONFIG_FC_WIFI_IDLE_ROAM
-        fc_wifi_mesh_tick(wifi_connection_age());
+        fc_wifi_mesh_tick(wifi_connection_age(),atomic_load(&streaming));
 #endif
     }
 }
@@ -2145,20 +2145,26 @@ static void wifi_event(void *arg,esp_event_base_t base,int32_t id,void *data){
                 atomic_fetch_add(&wifi_ap_changes,1);
             memcpy(wifi_previous_bssid,e->bssid,6);
             atomic_store(&wifi_connected_since,(unsigned)(esp_timer_get_time()/1000000));
+            atomic_store(&wifi_ip_ready,false);
             atomic_fetch_add(&wifi_connects,1);
             atomic_store(&wifi_associated,true);
             ESP_LOGI(TAG,"Wi-Fi associated: " MACSTR " channel %u",MAC2STR(e->bssid),(unsigned)e->channel);
         }else if(id==WIFI_EVENT_STA_DISCONNECTED){
             const wifi_event_sta_disconnected_t *e=data;
+            atomic_store(&wifi_ip_ready,false);
             atomic_store(&wifi_associated,false);
             atomic_fetch_add(&wifi_disconnects,1);
             atomic_store(&wifi_last_disconnect_reason,e->reason);
             ESP_LOGW(TAG,"Wi-Fi disconnected: reason %u",(unsigned)e->reason);
             wifi_connect();
         }else if(id==WIFI_EVENT_STA_STOP){
+            atomic_store(&wifi_ip_ready,false);
             atomic_store(&wifi_associated,false);
         }
+    }else if(base==IP_EVENT&&id==IP_EVENT_STA_LOST_IP){
+        atomic_store(&wifi_ip_ready,false);
     }else if(base==IP_EVENT&&id==IP_EVENT_STA_GOT_IP){
+        atomic_store(&wifi_ip_ready,true);
         ip_event_got_ip_t *e=data;
         ESP_LOGI(TAG,"IP: " IPSTR,IP2STR(&e->ip_info.ip));
     }
@@ -2293,6 +2299,7 @@ void app_main(void){
     ESP_ERROR_CHECK(n);
     settings_init();camera_idle();led_init();
     ESP_ERROR_CHECK(esp_netif_init());ESP_ERROR_CHECK(esp_event_loop_create_default());esp_netif_create_default_wifi_sta();wifi_init_config_t w=WIFI_INIT_CONFIG_DEFAULT();ESP_ERROR_CHECK(esp_wifi_init(&w));ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_LOST_IP,wifi_event,NULL));
     wifi_config_t cfg={0};if(!strlen(CONFIG_FC_SSID)||strlen(CONFIG_FC_SSID)>sizeof cfg.sta.ssid||strlen(CONFIG_FC_PASSWORD)>sizeof cfg.sta.password){ESP_LOGE(TAG,"Set Wi-Fi credentials via menuconfig");return;}
     memcpy(cfg.sta.ssid,CONFIG_FC_SSID,strlen(CONFIG_FC_SSID));memcpy(cfg.sta.password,CONFIG_FC_PASSWORD,strlen(CONFIG_FC_PASSWORD));cfg.sta.threshold.authmode=WIFI_AUTH_WPA2_PSK;
     // Scan the entire configured regulatory channel set before selecting an AP.
@@ -2325,7 +2332,7 @@ void app_main(void){
     ESP_ERROR_CHECK(fc_ota_register(a,&busy));
 #endif
 #ifdef CONFIG_FC_WIFI_MESH_DIAGNOSTICS
-    ESP_ERROR_CHECK(fc_wifi_mesh_register(a,&busy,&wifi_connects,authorized));
+    ESP_ERROR_CHECK(fc_wifi_mesh_register(a,&busy,&wifi_connects,&wifi_ip_ready,authorized));
 #endif
     httpd_handle_t video=NULL;httpd_config_t v=HTTPD_DEFAULT_CONFIG();v.server_port=81;v.ctrl_port=32769;v.max_open_sockets=1;v.backlog_conn=1;v.stack_size=CONFIG_FC_VIDEO_STACK_BYTES;v.send_wait_timeout=3;v.recv_wait_timeout=3;v.lru_purge_enable=false;
     if(CONFIG_FC_VIDEO_TASK_CORE>=0)v.core_id=CONFIG_FC_VIDEO_TASK_CORE;
