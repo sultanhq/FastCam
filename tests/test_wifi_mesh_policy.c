@@ -18,7 +18,7 @@ int main(void) {
     // Act / Assert - fewer than six observations never trigger.
     for(unsigned i=0;i<5;i++)assert(!fc_mesh_observe(&idle,true,60,a,-79));
     assert(fc_mesh_observe(&idle,true,60,a,-79));
-    // Arrange / Act / Assert - a stream, recent association, improved RSSI,
+    // Arrange / Act / Assert - an invalid observation, recent association, improved RSSI,
     // or BSSID change all require a fresh weak-idle run.
     assert(!fc_mesh_observe(&idle,false,90,a,-79));assert(idle.samples==0);
     assert(!fc_mesh_observe(&idle,true,59,a,-79));assert(idle.samples==0);
@@ -30,5 +30,39 @@ int main(void) {
     assert(!fc_mesh_cooldown(0,1,300));
     assert(!fc_mesh_cooldown(399,100,300));
     assert(fc_mesh_cooldown(400,100,300));
+    // Arrange - Frigate holds the camera while the same AP stays weak.
+    fc_mesh_idle_t run={0};
+    bool attempted=false;
+    // Act - observe beyond the threshold, then sample again after release.
+    for(unsigned i=0;i<100;i++)
+        attempted |= fc_mesh_due(&run,7,60+i*10,a,-70,true,true,true,false);
+    bool due=fc_mesh_due(&run,7,1060,a,-70,true,false,false,false);
+    // Assert - passive observations saturate, only the idle sample can trigger.
+    assert(!attempted && due && run.samples==FC_MESH_IDLE_SAMPLES);
+
+    // Arrange - replay a qualified run across changes in link or ownership.
+    fc_mesh_idle_t cases[6]={run,run,run,run,run,run};
+    // Act - reassociate, switch AP, recover, lose IP, capture or trial.
+    bool triggered=fc_mesh_due(&cases[0],8,120,a,-75,true,false,false,false);
+    triggered |= fc_mesh_due(&cases[1],7,120,b,-75,true,false,false,false);
+    triggered |= fc_mesh_due(&cases[2],7,120,a,-69,true,false,false,false);
+    triggered |= fc_mesh_due(&cases[3],7,120,a,-75,false,false,false,false);
+    triggered |= fc_mesh_due(&cases[4],7,120,a,-75,true,true,false,false);
+    triggered |= fc_mesh_due(&cases[5],7,120,a,-75,true,true,true,true);
+    // Assert - reject stale history even on the same BSSID.
+    assert(!triggered && cases[0].samples==1 && cases[1].samples==1);
+    for(unsigned i=2;i<6;i++)assert(!cases[i].samples);
+
+    // Arrange - the worker received a request for association 7.
+    const fc_mesh_idle_t request=run;
+    // Act - vary the current state before a scan or disconnect.
+    bool valid=fc_mesh_still_valid(&request,7,a,-70,true,false);
+    bool stale=fc_mesh_still_valid(&request,8,a,-70,true,false) ||
+        fc_mesh_still_valid(&request,7,b,-70,true,false) ||
+        fc_mesh_still_valid(&request,7,a,-69,true,false) ||
+        fc_mesh_still_valid(&request,7,a,-70,false,false) ||
+        fc_mesh_still_valid(&request,7,a,-70,true,true);
+    // Assert - only a still-weak, connected, unchanged station qualifies.
+    assert(valid && !stale);
     return 0;
 }

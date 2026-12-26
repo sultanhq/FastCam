@@ -13,6 +13,7 @@
 
 typedef struct {
     uint8_t bssid[6];
+    unsigned generation;
     unsigned samples;
 } fc_mesh_idle_t;
 
@@ -26,11 +27,11 @@ static inline bool fc_mesh_candidate(int current_rssi, int candidate_rssi, bool 
         candidate_rssi-current_rssi >= FC_MESH_MIN_GAIN_DB;
 }
 
-// A sample during a busy/no-IP/trial state breaks the idle/weak run.
+// Invalid observations break the run. Streaming can provide passive samples.
 // Changing BSSID or associating recently requires a fresh observed run.
-static inline bool fc_mesh_observe(fc_mesh_idle_t *s, bool idle_connected, unsigned age,
+static inline bool fc_mesh_observe(fc_mesh_idle_t *s, bool eligible, unsigned age,
                                    const uint8_t bssid[6], int rssi) {
-    if(!idle_connected || age<FC_MESH_MIN_CONNECTION_AGE || rssi>FC_MESH_WEAK_RSSI) {
+    if(!eligible || age<FC_MESH_MIN_CONNECTION_AGE || rssi>FC_MESH_WEAK_RSSI) {
         s->samples=0;
         return false;
     }
@@ -39,6 +40,24 @@ static inline bool fc_mesh_observe(fc_mesh_idle_t *s, bool idle_connected, unsig
         s->samples=1;
     } else if(s->samples<FC_MESH_IDLE_SAMPLES) ++s->samples;
     return s->samples>=FC_MESH_IDLE_SAMPLES;
+}
+
+// Only the telemetry task updates this history. Readiness never grants ownership.
+static inline bool fc_mesh_due(fc_mesh_idle_t *s, unsigned generation, unsigned age,
+                               const uint8_t bssid[6], int rssi, bool online,
+                               bool busy, bool streaming, bool trial) {
+    if(s->generation!=generation) {
+        s->generation=generation;
+        s->samples=0;
+    }
+    bool eligible=online && !trial && (!busy || streaming);
+    return fc_mesh_observe(s,eligible,age,bssid,rssi) && !busy && !streaming;
+}
+
+static inline bool fc_mesh_still_valid(const fc_mesh_idle_t *request, unsigned generation,
+                                      const uint8_t bssid[6], int rssi, bool online, bool trial) {
+    return online && !trial && request->generation==generation &&
+        !memcmp(request->bssid,bssid,6) && rssi<=FC_MESH_WEAK_RSSI;
 }
 
 static inline bool fc_mesh_cooldown(unsigned now, unsigned previous, unsigned seconds) {
