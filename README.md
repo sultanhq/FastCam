@@ -1,4 +1,29 @@
-# FastCam v0.8.21.9 — native MJPEG
+# FastCam v0.9.0 development — native MJPEG
+
+## Standalone Wi-Fi recovery
+
+The planned 0.8.22 work is part of 0.9. Standalone FastCam owns its ESP-IDF station. The future ESPHome adapter will use ESPHome's native Wi-Fi component. Keep AP selection, scans, credentials and reconnect handling outside the shared camera engine.
+
+The standalone-recovery profile enables automatic checks. Existing builds keep their configured choice (off by default). To try it from this revision on Nimbus with your existing private DVP14 sdkconfig, run the following build-only command.
+
+```bash
+cd ~/fastcam/FastCam
+(
+  set -eu
+  config=$(mktemp)
+  trap 'rm -f "$config"' EXIT
+  cp sdkconfig "$config"
+  python3 tools/apply_profile.py standalone-recovery --config "$config"
+  python3 tools/deploy.py 192.168.4.85 --version 0.9.0 --ref "$(git rev-parse HEAD)" --config "$config" --build-only
+)
+```
+
+After the normal OTA trial and explicit confirmation, run `python3 tools/wifi_mesh.py 192.168.4.85 status` with FASTCAM_TOKEN set. Verify `auto_roam_enabled`. The status request does not scan.
+
+- After 60 seconds on one association, six consecutive readings at or below −70 dBm qualify it for a check. The ten-second telemetry tick can read RSSI during streaming. If Frigate holds the camera continuously, recovery waits until an idle tick. Pause the upstream client for a check if necessary.
+- Check that `weak_samples` reaches `required_samples` while streaming without an increase in `auto_checks` or `scans`. A better signal, different association, lost IP, non-stream camera operation or OTA trial resets the run when observed.
+- Once idle, expect one check subject to the 300-second automatic cooldown and 10-second scan cooldown. A new stream can be busy while the check owns the camera. With only one weak AP, expect `no_better_ap` and no deliberate disconnect.
+- With a matching SSID and authentication mode at least 10 dB stronger and at least −75 dBm, check `last_result` and `/api/network` after reconnect. The driver can choose the same AP. Success requires a new association and IP. Check Frigate resumes and repeat with a pending OTA trial to verify suppression. No BSSID is pinned or saved.
 
 Original AI-Thinker ESP32-CAM / OV2640. Hardware JPEG, single active HTTP MJPEG stream, no RTSP or H.264 encoder, no Nimbus gateway. All settings and video run on the ESP32.
 

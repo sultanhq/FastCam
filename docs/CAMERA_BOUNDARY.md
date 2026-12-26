@@ -374,3 +374,42 @@ adaptive priority zero. Require no retries, faults, decoder warnings or
 resource warnings and comparable throughput. Inspect any late events.
 Repeat with Q8, verify SVGA/XGA and sustained Frigate operation before
 promotion. Keep standalone qualification open and ESPHome extraction deferred.
+
+## v0.8.21.29 • standalone Q16 decision
+
+In the v28 dark run all six timed captures were clean. During the 24 MHz
+stream the camera sent 139,934 bytes per frame on average versus 65,307
+on v27. The 20 MHz fine heap sample reached 15,091 bytes despite no
+payload guard wait. The different payloads limit direct FPS comparisons.
+
+- Retain CPU placement, clocks, Q selection, ring and framebuffer ownership.
+  Check the OV2640 DSP QS register (0x44) after settle before deferred
+  capture, and after adaptive changes. A mismatch closes the claim.
+  QS+1 uses zero for unavailable. A raw zero cannot distinguish Q0 from
+  some SCCB read failures. The warmup DQT value is an FNV-1a fingerprint
+  of the first quantisation segment payload within the first 1,024 header
+  bytes. It is diagnostic only. Missing evidence blocks qualification.
+  Equal tables do not imply identical lighting, sensor noise or image size.
+- Budget direct MJPEG writes, including headers, trailers and short-send
+  continuations. Allow at most 8 KiB per send and half the available heap
+  above 24 KiB. At less than 32 KiB, wait for drain for up to 50 ms rounded
+  to scheduler ticks. Stop at or below 26 KiB after that wait. Count any
+  post-write observation below 16 KiB as a fault. This does not reserve
+  memory against unrelated asynchronous allocations.
+- With at least two outstanding DMA blocks, cap the send at 2 KiB. After
+  consecutive pressure samples yield one tick at most every 100 ms. Never
+  move camera ownership to the socket task or modify JPEG acceptance.
+- For each retained boundary slot, record requested send size, pre-send
+  internal heap in KiB and backlog flag at fault observation. Zero bytes
+  means no active direct send observed. A sample does not prove causality.
+  Inspect completed idle snapshots, since metric groups are read separately.
+- Compare matching labels with --baseline and review changes above 10%
+  in mean JPEG size as workload differences. This annotation is not a gate.
+
+Proposed stopping point for engine changes: fixed UXGA Q16 dark then lit,
+three 60-second captures plus 300 seconds of decoding per clock, clean
+integrity and resource checks, verified sessions, no retries or warnings,
+at least 14.8 and 11.8 decoded FPS respectively. Review slow-arm records
+separately. Verify repeat starts, SVGA/XGA and a sustained Frigate run
+before standalone promotion. Q8 remains a stress case. Keep ESPHome work
+deferred. A CI pass alone cannot establish hardware stability.

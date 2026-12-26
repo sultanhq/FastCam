@@ -16,6 +16,49 @@ from jpeg_buffer import transform as jpeg
 from packed_dma import git_blob_sha
 
 class LifecyclePatchTests(unittest.TestCase):
+    def test_v29_actual_qs_and_bounded_dqt(self):
+        # Arrange - compile the firmware helpers with a programmable SCCB read.
+        app=(Path(__file__).resolve().parents[1]/"main/main.c").read_text()
+        helper=app[app.index("static bool fc_check_qs"):app.index("static esp_err_t camera_open(")]
+        harness=r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+typedef struct sensor { int (*get_reg)(struct sensor *,int,int); } sensor_t;
+static atomic_uint qs_errors;
+static int value;
+static int read_reg(sensor_t *s,int addr,int mask){
+    assert(s && addr==0x44 && mask==255);return value;
+}
+"""
+        cases=r"""
+int main(void){
+    // Arrange - APP segment, DQT and truncated variants.
+    uint8_t jpeg[75]={255,216,255,224,0,2,255,219,0,67};
+    sensor_t sensor={read_reg};
+    // Act - change one coefficient and simulate a stale quality readback.
+    uint32_t first=fc_dqt_signature(jpeg,sizeof jpeg);
+    jpeg[74]=19;
+    uint32_t second=fc_dqt_signature(jpeg,sizeof jpeg);
+    value=16;bool valid=fc_check_qs(&sensor,16);
+    value=8;bool stale=fc_check_qs(&sensor,16);
+    value=-1;bool error=fc_check_qs(&sensor,16);
+    // Assert - no unbounded read, stale state or transport error accepted.
+    assert(first && second && first!=second && valid && !stale && !error && qs_errors==2);
+    for(size_t n=0;n<sizeof jpeg;n++)assert(!fc_dqt_signature(jpeg,n));
+    jpeg[3]=0xda;assert(!fc_dqt_signature(jpeg,sizeof jpeg));
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src=Path(tmp)/"qs.c"
+            src.write_text(harness+helper+cases)
+            # Act - compile the production helpers.
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",str(src),"-o",str(src.with_suffix(""))],check=True)
+            # Assert - verify register addressing, failure accounting and bounds.
+            subprocess.run([str(src.with_suffix(""))],check=True)
+
     def test_v28_gpio_install_bounded_handoff(self):
         # Arrange - compile the exact install code with deterministic task scheduling.
         body = EDITS["target/esp32/ll_cam.c"][0][1].split("static bool fc_vsync_registered;",1)[1]
@@ -290,7 +333,15 @@ int main(void) {
         fc_boundary_fb(&cam, &f[0].fb, FC_BOUNDARY_EOI);
     for (unsigned i=0; i<6; i++)
         fc_boundary_fb(&cam, &f[0].fb, FC_BOUNDARY_GOOD);
+    // Arrange - a pressure-limited write overlaps a stale event.
+    fastcam_driver_tx_state(0x80200800u);
+    // Act - the write finishes before the diagnostic read.
     fc_boundary_record(FC_BOUNDARY_STALE, &fc_boundary_active, 1, 110, 3);
+    fastcam_driver_tx_state(0);
+    uint32_t tx[20];
+    fastcam_driver_tx_events(tx);
+    // Assert - the observed pressure stays attached to the correct slot.
+    assert(tx[FC_BOUNDARY_STALE*4]==0x80200800u && tx[FC_BOUNDARY_STALE*4+1]==0);
     uint32_t out[1 + FC_BOUNDARY_GROUPS * FC_BOUNDARY_GROUP_WORDS];
     fastcam_driver_boundary(out);
     // Assert - exact ABI, no lost totals, bounded first four records,
@@ -695,13 +746,28 @@ static int64_t now;
 static unsigned sample_fine_heap(void){return free_now;}
 static int64_t esp_timer_get_time(void){return now;}
 static void vTaskDelay(int t){(void)t;now+=10000;if(++ticks==recover_at)free_now=60000;}
-static int stream_http_write(void *r,const char *p,size_t n){(void)r;(void)p;(void)n;return 0;}
+static unsigned tx_yields,tx_post_low,state;
+static bool tx_prior_pressure;
+static int64_t tx_next_yield;
+static void publish(uint32_t v){state=v;}
+static void (*fastcam_driver_tx_state)(uint32_t)=publish;
+static bool partial;
+static int stream_http_write(void *r,const char *p,size_t n){
+    (void)r;
+    assert(p && n>0 && n<=8192 && (state&32767u)==n);
+    assert((state>>31)==pressure);
+    if(++writes==fail_at)return -1;
+    if(partial && writes==1){n=123;free_now=15000;}
+    sent+=n;if(n>peak)peak=n;return (int)n;
+}
 typedef int (*writer)(void *,const char *,size_t);
 static bool fc_write_all(writer fn,void *r,const char *p,size_t n){
-    (void)fn;(void)r;
-    assert(p && n>0 && n<=16384);
-    if(++writes==fail_at)return false;
-    sent+=n;if(n>peak)peak=n;return true;
+    while(n){
+        int part=fn(r,p,n);
+        if(part<=0 || (size_t)part>n)return false;
+        p+=part;n-=part;
+    }
+    return true;
 }
 """
         cases=r"""
@@ -710,16 +776,16 @@ int main(void){
     // Arrange - healthy memory.
     // Act / Assert - bounded sends, all original bytes, no pressure delay.
     assert(stream_payload_guarded(&req,payload,sizeof payload));
-    assert(sent==sizeof payload && peak==16384 && writes==3 && !stream_tx_heap_waits);
+    assert(sent==sizeof payload && peak==8192 && writes==5 && !stream_tx_heap_waits);
     // Arrange - camera is behind but heap is healthy.
     pressure=true;writes=sent=peak=0;
     // Act
     bool complete=stream_payload_guarded(&req,payload,sizeof payload);
-    // Assert - segment only, no missing data or heap wait.
-    assert(complete && peak==4096 && stream_dma_throttles==10 && sent==sizeof payload && !ticks);
+    // Assert - one bounded yield, no missing data or heap wait.
+    assert(complete && peak==2048 && stream_dma_throttles==20 && sent==sizeof payload && ticks==1 && tx_yields==1 && !state);
     pressure=false;
     // Arrange - pressure recovers.
-    free_now=20000;recover_at=2;writes=sent=0;
+    ticks=0;free_now=20000;recover_at=2;writes=sent=0;
     // Act / Assert - drain wait resumes original payload once.
     assert(stream_payload_guarded(&req,payload,sizeof payload));
     assert(ticks==2 && sent==sizeof payload && stream_tx_heap_waits==1);
@@ -732,7 +798,19 @@ int main(void){
     free_now=60000;writes=sent=0;fail_at=2;
     // Act / Assert - do not retry a partially sent frame.
     assert(!stream_payload_guarded(&req,payload,sizeof payload));
-    assert(writes==2 && sent==16384);
+    assert(writes==2 && sent==8192 && !state);
+    // Arrange - socket accepts a prefix and allocations consume the reserve.
+    writes=sent=ticks=0;fail_at=0;partial=true;recover_at=1;
+    // Act - recheck the budget before sending the remainder.
+    bool resumed=stream_payload_guarded(&req,payload,sizeof payload);
+    // Assert - exactly the original byte count and one post-send breach.
+    assert(resumed && sent==sizeof payload && ticks==1 && tx_post_low==1 && !state);
+    // Arrange - moderate pressure limits the send before reaching the floor.
+    partial=false;peak=0;free_now=32768;
+    // Act
+    bool limited=stream_payload_guarded(&req,payload,sizeof payload);
+    // Assert
+    assert(limited && peak==4096);
     return 0;
 }
 """

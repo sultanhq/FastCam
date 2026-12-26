@@ -24,11 +24,15 @@ static const char *TAG="fastcam_mesh";
 // connection policy; never change stored Wi-Fi configuration or pin BSSID.
 static atomic_bool *busy;
 static atomic_uint *associations;
+static atomic_bool *ip_ready;
+static atomic_uint weak_samples=0,auto_checks=0;
+// Written under the exclusive claim and consumed before the worker releases it.
+static fc_mesh_idle_t request;
 static bool (*auth)(httpd_req_t *);
 static atomic_uint last_scan=0,last_roam=0,scans=0,scan_errors=0;
 static atomic_uint roam_checks=0,reselects=0,ap_changes=0,reselect_timeouts=0,same_ap=0;
 enum { NONE, QUEUED, SCANNING, NO_BETTER_AP, SCAN_FAILED, RESELECTING,
-       CHANGED, SAME, RECONNECT_TIMEOUT, RESELECT_FAILED };
+       CHANGED, SAME, RECONNECT_TIMEOUT, RESELECT_FAILED, CANCELLED };
 static atomic_int last_result=NONE;
 
 typedef struct {
@@ -77,6 +81,7 @@ static bool auto_enabled(void) {
 }
 static const char *result_name(int result) {
     switch(result) {
+        case CANCELLED:return "cancelled";
         case QUEUED:return "queued";
         case SCANNING:return "scanning";
         case NO_BETTER_AP:return "no_better_ap";
@@ -201,14 +206,17 @@ static esp_err_t scan_get(httpd_req_t *r) {
 
 static esp_err_t roam_get(httpd_req_t *r) {
     if(!auth(r))return reject(r,"403 Forbidden","Invalid token");
-    char out[512];
-    snprintf(out,sizeof out,
+    char out[640];
+    int n=snprintf(out,sizeof out,
         "{\"auto_roam_enabled\":%s,\"weak_rssi\":%d,\"minimum_gain_db\":%d,\"minimum_candidate_rssi\":%d,"
+        "\"weak_samples\":%u,\"required_samples\":%u,\"auto_checks\":%u,"
         "\"scans\":%u,\"scan_errors\":%u,\"roam_checks\":%u,\"reselects\":%u,"
         "\"ap_changes\":%u,\"same_ap\":%u,\"reconnect_timeouts\":%u,\"last_result\":\"%s\"}",
         auto_enabled()?"true":"false",FC_MESH_WEAK_RSSI,FC_MESH_MIN_GAIN_DB,FC_MESH_MIN_CANDIDATE_RSSI,
+        atomic_load(&weak_samples),FC_MESH_IDLE_SAMPLES,atomic_load(&auto_checks),
         atomic_load(&scans),atomic_load(&scan_errors),atomic_load(&roam_checks),atomic_load(&reselects),
         atomic_load(&ap_changes),atomic_load(&same_ap),atomic_load(&reselect_timeouts),result_name(atomic_load(&last_result)));
+    if(n<0 || (size_t)n>=sizeof out)return reject(r,"500 Internal Server Error","Status too large");
     httpd_resp_set_type(r,"application/json");
     return httpd_resp_sendstr(r,out);
 }
@@ -216,16 +224,26 @@ static esp_err_t roam_get(httpd_req_t *r) {
 static void roam_worker(void *arg) {
     (void)arg;
     // Give the POST response time to leave before a possible disconnect.
-    vTaskDelay(pdMS_TO_TICKS(750));
+    if(!request.samples)vTaskDelay(pdMS_TO_TICKS(750));
+    wifi_ap_record_t now={0};
+    if(esp_wifi_sta_get_ap_info(&now)!=ESP_OK ||
+       !fc_mesh_still_valid(&request,atomic_load(associations),now.bssid,now.rssi,
+                            atomic_load(ip_ready),trial_pending())) {
+        atomic_store(&last_result,request.samples?CANCELLED:NO_BETTER_AP);
+        release();
+        vTaskDelete(NULL);
+        return;
+    }
     atomic_store(&last_result,SCANNING);
     mesh_scan_t *out=calloc(1,sizeof *out);
     if(out && scan(out)==ESP_OK) {
         if(out->best<0) {
             atomic_store(&last_result,NO_BETTER_AP);
         } else {
-            wifi_ap_record_t now={0};
-            unsigned connections=atomic_load(associations);
+            unsigned connections=request.generation;
             if(esp_wifi_sta_get_ap_info(&now)!=ESP_OK || !same_bssid(&now,&out->before) ||
+               !fc_mesh_still_valid(&request,atomic_load(associations),now.bssid,now.rssi,
+                                    atomic_load(ip_ready),trial_pending()) ||
                !fc_mesh_candidate(now.rssi,out->records[out->best].rssi,false,true,true)) {
                 atomic_store(&last_result,NO_BETTER_AP);
             } else {
@@ -243,7 +261,7 @@ static void roam_worker(void *arg) {
                     bool connected=false;
                     while(esp_timer_get_time()<deadline) {
                         vTaskDelay(pdMS_TO_TICKS(250));
-                        if(atomic_load(associations)!=connections && esp_wifi_sta_get_ap_info(&now)==ESP_OK) {
+                        if(atomic_load(associations)!=connections && atomic_load(ip_ready) && esp_wifi_sta_get_ap_info(&now)==ESP_OK) {
                             connected=true;
                             if(!same_bssid(&now,&out->before)) {
                                 atomic_fetch_add(&ap_changes,1);
@@ -271,7 +289,9 @@ static void roam_worker(void *arg) {
 }
 
 // Called with the camera claim held. The worker owns it on success.
-static bool queue_roam(void) {
+static bool queue_roam(const fc_mesh_idle_t *trigger) {
+    request=*trigger;
+    if(trigger->samples)atomic_fetch_add(&auto_checks,1);
     unsigned now=now_seconds();
     atomic_store(&last_roam,now?now:1);
     atomic_fetch_add(&roam_checks,1);
@@ -294,7 +314,14 @@ static esp_err_t roam_post(httpd_req_t *r) {
         release();
         return reject(r,"429 Too Many Requests","Wait at least 60 seconds between reselection checks and 10 seconds after scans");
     }
-    if(!queue_roam())return reject(r,"503 Service Unavailable","Cannot allocate reselection worker");
+    fc_mesh_idle_t manual={.generation=atomic_load(associations)};
+    wifi_ap_record_t ap={0};
+    if(!atomic_load(ip_ready) || esp_wifi_sta_get_ap_info(&ap)!=ESP_OK) {
+        release();
+        return reject(r,"409 Conflict","Station offline");
+    }
+    memcpy(manual.bssid,ap.bssid,6);
+    if(!queue_roam(&manual))return reject(r,"503 Service Unavailable","Cannot allocate reselection worker");
     httpd_resp_set_type(r,"application/json");
     return httpd_resp_sendstr(r,"{\"queued\":true,\"note\":\"Check /api/wifi/roam after reconnection; a better AP is not guaranteed\"}");
 }
@@ -302,23 +329,33 @@ static esp_err_t roam_post(httpd_req_t *r) {
 #ifdef CONFIG_FC_WIFI_IDLE_ROAM
 // Existing telemetry task calls this once per ~10 seconds. A worker exists
 // only while an actual check is running; no permanently allocated task stack.
-void fc_wifi_mesh_tick(unsigned connection_age) {
+void fc_wifi_mesh_tick(unsigned connection_age, bool streaming) {
     static fc_mesh_idle_t observed={0};
     wifi_ap_record_t current={0};
-    bool idle=busy && !atomic_load(busy) && !trial_pending() && esp_wifi_sta_get_ap_info(&current)==ESP_OK;
-    if(!fc_mesh_observe(&observed,idle,connection_age,current.bssid,current.rssi))return;
+    unsigned generation=atomic_load(associations);
+    bool occupied=atomic_load(busy), trial=trial_pending();
+    bool online=!trial && (!occupied || streaming) && atomic_load(ip_ready) &&
+        esp_wifi_sta_get_ap_info(&current)==ESP_OK && generation==atomic_load(associations);
+    bool due=fc_mesh_due(&observed,generation,connection_age,current.bssid,current.rssi,
+                         online,occupied,streaming,trial);
+    atomic_store(&weak_samples,observed.samples);
+    if(!due || !claim())return;
+    // Recheck cooldowns after claiming, in case a manual check won the race.
     unsigned now=now_seconds();
-    if(fc_mesh_cooldown(now,atomic_load(&last_roam),FC_MESH_AUTO_COOLDOWN) &&
-       fc_mesh_cooldown(now,atomic_load(&last_scan),FC_SCAN_COOLDOWN) && claim()) {
-        observed.samples=0;
-        queue_roam();
+    if(!fc_mesh_cooldown(now,atomic_load(&last_roam),FC_MESH_AUTO_COOLDOWN) ||
+       !fc_mesh_cooldown(now,atomic_load(&last_scan),FC_SCAN_COOLDOWN)) {
+        release();
+        return;
     }
+    queue_roam(&observed);
+    observed.samples=0;
+    atomic_store(&weak_samples,0);
 }
 #endif
 
 esp_err_t fc_wifi_mesh_register(httpd_handle_t server,atomic_bool *camera_busy,
-    atomic_uint *connections,bool (*authorized)(httpd_req_t *)) {
-    busy=camera_busy;associations=connections;auth=authorized;
+    atomic_uint *connections,atomic_bool *ready,bool (*authorized)(httpd_req_t *)) {
+    busy=camera_busy;associations=connections;ip_ready=ready;auth=authorized;
     const httpd_uri_t routes[]={
         {.uri="/api/wifi/scan",.method=HTTP_GET,.handler=scan_get},
         {.uri="/api/wifi/roam",.method=HTTP_GET,.handler=roam_get},
