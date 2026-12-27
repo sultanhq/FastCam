@@ -44,10 +44,3 @@ jobs:
           for symbol in fastcam_driver_stats fastcam_camera_init_deferred fastcam_camera_start_deferred fc_engine_claim; do
             awk -v name="$symbol" '$4 == "FUNC" && $7 != "UND" && $8 == name {found=1} END {exit !found}' linked-symbols.txt
           done
-          if [ -f build/fastcam-esp.bin ]; then
-            # Compare a reference build against the first ESPHome startup abort.
-            # Only the ELF matching the device can give definitive source lines.
-            readelf -Wl "$elf" | grep LOAD
-            addr2line -pfiaC -e "$elf" 0x40081d78 0x4008c319 0x40090441 0x4016a43a 0x40113f2d 0x4010a362 0x4011455f 0x401145bd 0x40109866 0x401164d4 0x400e0b01 0x400dc08e 0x40161f19 0x400dbe14 0x400ddc91 0x400dab6b
-            nm -nC "$elf" | grep -E 'FastCam::setup|httpd_start|sys_check_core_locking|tcpip_send_msg_wait_sem|lwip_socket|::call_setup|::setup_impl|::setup_component|::setup_state' || true
-          fi

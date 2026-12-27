@@ -32,6 +32,8 @@ SENSORS = {"frame_rate": ("fps", 2), "bitrate": ("Mbit/s", 2), "current_quality"
 
 def _require_esp_idf(config):
     # The esp32 dependency already restricts this to ESP32-based builds.
+    if "setup_priority" in config:
+        raise cv.Invalid("FastCam must run after ESPHome network setup. Remove setup_priority")
     if CORE.using_arduino:
         raise cv.Invalid("FastCam requires framework type esp-idf")
     return config

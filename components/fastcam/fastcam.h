@@ -27,6 +27,8 @@ class FastCam : public PollingComponent
   }
 
  public:
+  // httpd_start opens lwIP sockets. ESPHome initialises esp_netif after DATA.
+  float get_setup_priority() const override { return setup_priority::LATE; }
   void setup() override;
   void update() override;
   void on_shutdown() override { suspend_(true); }

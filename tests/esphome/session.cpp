@@ -33,7 +33,9 @@ struct httpd_uri_t {
   const char *uri; int method; void *user_ctx; esp_err_t (*handler)(httpd_req_t *);
 };
 static httpd_uri_t route;
+static bool network_ready;
 int httpd_start(void **s,httpd_config_t *cfg) {
+  assert(network_ready);
   assert(cfg->server_port==81 && cfg->max_open_sockets==1); *s=&route; return ESP_OK;
 }
 void httpd_stop(void *) {}
@@ -49,7 +51,11 @@ int httpd_send(httpd_req_t *,const char *p,size_t n) {
   wire.append(p,n);return n;
 }
 namespace esphome {
+namespace setup_priority {
+constexpr float DATA=600, AFTER_BLUETOOTH=300, WIFI=250, AFTER_WIFI=200, LATE=-100;
+}
 struct PollingComponent {
+  virtual float get_setup_priority() const {return setup_priority::DATA;}
   virtual void setup(){} virtual void update(){} virtual void on_shutdown(){}
   void mark_failed(){assert(false);}
 };
@@ -113,7 +119,14 @@ int main(){
   // Arrange - invalid stored settings and a writer that fails after one JPEG.
   sensor::Sensor fps;
   camera.set_metric(0,&fps);
+  // Arrange - ESPHome runs higher priorities first, including network and API setup.
+  const PollingComponent &component = camera;
+  // Act - model the state of ESPHome at the time the camera server starts.
+  const float priority = component.get_setup_priority();
+  network_ready = priority < setup_priority::AFTER_BLUETOOTH && priority < setup_priority::WIFI;
   camera.setup();
+  // Assert - HTTP starts only after the native API has had its setup turn.
+  assert(priority < setup_priority::AFTER_WIFI && route.handler);
   httpd_req_t req{route.user_ctx};
   fail_write=5;
   // Act - start the actual HTTP handler and sample throughput after one second.

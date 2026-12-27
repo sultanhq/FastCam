@@ -63,3 +63,7 @@ external_components:
 ```
 
 Use the dashboard secrets editor for the four values above. Validate, then select Install → Manual download to build without flashing. During testing use a full tested commit SHA in place of the branch to pin the driver and adapter. The zero refresh interval checks for updates on every validation while following the branch. Restore a longer interval once pinned.
+
+### Recovering the first 0.9.2 build
+
+The early c1ada5a3 build can abort during setup when the MJPEG server opens a socket before ESPHome initialises lwIP. Use a revision containing the late setup fix. Leave FastCam's setup priority at its default. The native API and stream are unavailable in safe mode. After compiling the corrected configuration, install wirelessly while the board is online in safe mode, or use the factory image over USB. Check that the API remains up beyond the safe-mode boot window before starting a single video client.
