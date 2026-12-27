@@ -1,0 +1,31 @@
+name: ESPHome camera
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: fastcam-esp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  esp32:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install esphome==2025.12.5
+      - name: Validate and compile with disposable credentials
+        run: |
+          cat >esphome/secrets.yaml <<'YAML'
+          wifi_ssid: "fastcam-test"
+          wifi_password: "ci-only-no-network"
+          fastcam_api_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          fastcam_ota_password: "ci-only-do-not-flash"
+          YAML
+          esphome config esphome/fastcam.yaml
+          esphome compile esphome/fastcam.yaml
+          cd esphome/.esphome/build/fastcam-esp
+          cat fastcam/provenance.json
+          test -s .pioenvs/fastcam-esp/firmware.bin
+          grep -q 'CONFIG_CAMERA_CORE1=y' sdkconfig.fastcam-esp
