@@ -9,7 +9,7 @@ Use the full FastCam checkout, Git, Python 3.12 and internet access. Run from th
 ```sh
 python3.12 -m venv ~/.venvs/fastcam-092
 . ~/.venvs/fastcam-092/bin/activate
-python -m pip install esphome==2025.12.5
+python -m pip install esphome==2026.12.2
 umask 077
 touch esphome/secrets.yaml
 chmod 600 esphome/secrets.yaml
@@ -47,3 +47,19 @@ Match the standalone scene and network. Default UXGA uses 24 MHz, 15 fps, reques
 - With Frigate stopped, run one 30-minute FFmpeg decode in each lighting condition. Record frames per elapsed second, warnings, JPEG errors, DMA overflows, open failures and minimum observed free memory. Check native controls remain responsive.
 - Test reconnect after disconnect, a second client, preference restoration, Wi-Fi loss and recovery. Verify the flash turns off. Check a subsequent native OTA and serial recovery on the spare.
 - Repeat with Frigate alone. Check restream continuity and compare the results with standalone before migrating any installed board. Standalone quality_matrix.py requires its HTTP API and cannot target this node.
+
+## Device Builder 2026.12.2
+
+Copy fastcam.yaml into a new empty node. Use framework type `esp-idf` and version `5.4.3` under esp32.framework. Replace the local external_components block with the following for this experimental branch.
+
+```yaml
+external_components:
+  - source:
+      type: git
+      url: https://github.com/sultanhq/FastCam
+      ref: feature/v0.9.2-esphome
+    components: [fastcam]
+    refresh: 0s
+```
+
+Use the dashboard secrets editor for the four values above. Validate, then select Install → Manual download to build without flashing. During testing use a full tested commit SHA in place of the branch to pin the driver and adapter. The zero refresh interval checks for updates on every validation while following the branch. Restore a longer interval once pinned.

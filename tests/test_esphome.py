@@ -30,6 +30,17 @@ class AdapterTests(unittest.TestCase):
             manifest = verify(build)
             # Assert - the smaller slot governs and neither overflow nor cross-flash is accepted.
             self.assertEqual(manifest["free_bytes"], 256)
+            # Arrange - ESPHome 2026.12 defaults to a native ESP-IDF output directory.
+            native = build / "build" / f"{build.name}.bin"
+            native.parent.mkdir()
+            image.rename(native)
+            # Act - read the native build, then model an old PlatformIO binary left behind.
+            self.assertEqual(verify(build), manifest)
+            image.write_bytes(data)
+            # Assert - refuse to verify an ambiguous build.
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                verify(build)
+            native.unlink()
             image.write_bytes(data * 2)
             with self.assertRaisesRegex(ValueError, "two ESPHome OTA slots"):
                 verify(build)
@@ -67,11 +78,12 @@ class AdapterTests(unittest.TestCase):
                 stub.touch()
             # Act - compile the simulated client against the real adapter.
             exe = directory / "client"
-            subprocess.run(["c++", "-std=gnu++20", "-Wall", "-Werror", "-I", tmp,
-                            "-I", str(ROOT / "tests/engine"), str(ROOT / "tests/esphome/session.cpp"),
-                            "-o", str(exe)], check=True)
-            # Assert - exercise the data path, persisted settings, OTA and failure cleanup.
-            subprocess.run([str(exe)], timeout=5, check=True)
+            for flags in ([], ["-DFASTCAM_OTA_LISTENER"]):
+                subprocess.run(["c++", *flags, "-std=gnu++20", "-Wall", "-Werror", "-I", tmp,
+                                "-I", str(ROOT / "tests/engine"), str(ROOT / "tests/esphome/session.cpp"),
+                                "-o", str(exe)], check=True)
+                # Assert - exercise the data path, persisted settings, OTA and failure cleanup.
+                subprocess.run([str(exe)], timeout=5, check=True)
 
     def test_driver_revision_guard(self):
         # Arrange - supply a repository with a different upstream commit.

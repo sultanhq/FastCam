@@ -9,7 +9,11 @@ from ota_update import parse_image
 
 
 def verify(build):
-    image = build / ".pioenvs" / build.name / "firmware.bin"
+    native = build / "build" / f"{build.name}.bin"
+    legacy = build / ".pioenvs" / build.name / "firmware.bin"
+    if native.exists() and legacy.exists():
+        raise ValueError("Ambiguous firmware outputs. Clean the build directory and compile again")
+    image = native if native.exists() else legacy
     data = image.read_bytes()
     if len(data) < 288 or data[0] != 0xe9 or data[32:36] != bytes.fromhex("3254cdab"):
         raise ValueError("Expected ESP-IDF application")

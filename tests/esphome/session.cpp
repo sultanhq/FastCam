@@ -60,9 +60,18 @@ namespace sensor {struct Sensor {float value{}; void publish_state(float v){valu
 namespace ota {
 enum OTAState {OTA_STARTED,OTA_ERROR,OTA_ABORT,OTA_COMPLETED};
 struct OTAComponent {};
+struct OTAGlobalStateListener {
+  virtual void on_ota_global_state(OTAState,float,uint8_t,OTAComponent *)=0;
+};
 struct Handler {
   std::function<void(OTAState,float,uint8_t,OTAComponent *)> fn;
+#ifdef FASTCAM_OTA_LISTENER
+  void add_global_state_listener(OTAGlobalStateListener *listener){
+    fn=[listener](auto... args){listener->on_ota_global_state(args...);};
+  }
+#else
   void add_on_state_callback(decltype(fn) f){fn=f;}
+#endif
 } callback;
 Handler *get_global_ota_callback(){return &callback;}
 }

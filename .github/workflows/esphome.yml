@@ -22,10 +22,10 @@ jobs:
       - run: pip install esphome==${{ matrix.version }}
       - name: Validate and compile with disposable credentials
         run: |
-          cat >esphome/secrets.yaml <<'YAML'
+          cat >esphome/secrets.yaml <<YAML
           wifi_ssid: "fastcam-test"
           wifi_password: "ci-only-no-network"
-          fastcam_api_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+          fastcam_api_key: "$(openssl rand -base64 32)"
           fastcam_ota_password: "ci-only-do-not-flash"
           YAML
           if [ "${{ matrix.version }}" = "2026.12.2" ]; then
@@ -37,9 +37,10 @@ jobs:
           python tools/verify_esphome.py esphome/.esphome/build/fastcam-esp
           cd esphome/.esphome/build/fastcam-esp
           cat fastcam/provenance.json
-          test -s .pioenvs/fastcam-esp/firmware.bin
+          elf=.pioenvs/fastcam-esp/firmware.elf
+          if [ -f build/fastcam-esp.bin ]; then elf=build/fastcam-esp.elf; fi
           grep -q 'CONFIG_CAMERA_CORE1=y' sdkconfig.fastcam-esp
-          readelf -Ws .pioenvs/fastcam-esp/firmware.elf > linked-symbols.txt
+          readelf -Ws "$elf" > linked-symbols.txt
           for symbol in fastcam_driver_stats fastcam_camera_init_deferred fastcam_camera_start_deferred fc_engine_claim; do
             awk -v name="$symbol" '$4 == "FUNC" && $7 != "UND" && $8 == name {found=1} END {exit !found}' linked-symbols.txt
           done
