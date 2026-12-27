@@ -38,7 +38,7 @@ class FastCam : public PollingComponent {
   select::Select *choices_[2]{};
   number::Number *numbers_[4]{};
   switch_::Switch *toggles_[3]{};
-  sensor::Sensor *metrics_[6]{};
+  sensor::Sensor *metrics_[9]{};
 };
 
 class Choice : public select::Select {

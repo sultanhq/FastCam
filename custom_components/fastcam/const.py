@@ -4,6 +4,8 @@ PLATFORMS = ["camera", "number", "select", "switch", "sensor", "binary_sensor", 
 NUMBERS = {
     "fps": ("FPS limit", 1, 60),
     "quality": ("JPEG compression", 0, 63),
+    "adaptive_priority": ("FPS priority", 0, 100),
+    "adaptive_max_quality": ("Maximum compression", 1, 63),
     "brightness": ("Brightness", -2, 2),
     "contrast": ("Contrast", -2, 2),
     "saturation": ("Saturation", -2, 2),

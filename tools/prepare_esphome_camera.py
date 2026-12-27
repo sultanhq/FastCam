@@ -26,6 +26,8 @@ def patch(root):
     ll.write_bytes(dma_ring.transform(ll.read_bytes().decode(), block_kib=8, ring_kib=56).encode())
     camera_lifecycle.apply(root, "lifecycle")
     camera_lifecycle.apply(root, "check-lifecycle")
+    # ESPHome builds without the standalone forced include. Declare the clock before diagnostics.
+    hal.write_bytes(b'#include "esp_timer.h"\n' + hal.read_bytes())
     return {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
             for name in camera_lifecycle.PINS}
 

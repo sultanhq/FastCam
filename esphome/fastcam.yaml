@@ -64,15 +64,29 @@ fastcam:
     name: Camera open errors
   internal_heap:
     name: Free internal memory
-switch:
-  - platform: gpio
-    id: flash_led
-    name: Flash LED
+  jpeg_start_errors:
+    name: Invalid JPEG starts
+  jpeg_end_errors:
+    name: Missing JPEG ends
+  dma_overflows:
+    name: DMA overflows
+output:
+  - platform: ledc
     pin: GPIO4
+    channel: 6
+    id: flash_pwm
+    frequency: 5000Hz
+    max_power: 25%
+light:
+  - platform: monochromatic
+    id: flash_led
+    output: flash_pwm
+    name: Flash LED
     restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
     on_turn_on:
       - delay: 10s
-      - switch.turn_off: flash_led
+      - light.turn_off: flash_led
 sensor:
   - platform: wifi_signal
     name: Wi-Fi signal

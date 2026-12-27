@@ -6,7 +6,12 @@ from .entity import FastCamEntity
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(FastCamNumber(coordinator, key, *meta) for key, meta in NUMBERS.items())
+    async_add_entities(
+        FastCamNumber(coordinator, key, *meta)
+        for key, meta in NUMBERS.items()
+        if not key.startswith("adaptive_")
+        or (coordinator.data.get("adaptive_bandwidth_config") and key in coordinator.data)
+    )
 
 
 class FastCamNumber(FastCamEntity, NumberEntity):

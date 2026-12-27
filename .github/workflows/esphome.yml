@@ -26,6 +26,7 @@ jobs:
           YAML
           esphome config esphome/fastcam.yaml
           esphome compile esphome/fastcam.yaml
+          python tools/verify_esphome.py esphome/.esphome/build/fastcam-esp
           cd esphome/.esphome/build/fastcam-esp
           cat fastcam/provenance.json
           test -s .pioenvs/fastcam-esp/firmware.bin

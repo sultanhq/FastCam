@@ -115,14 +115,18 @@ void FastCam::update() {
   const uint32_t now = millis(), elapsed = now - last_ms_;
   if (!elapsed) return;
   const unsigned frames = frames_.load(), bytes = bytes_.load();
+  uint32_t driver[9]{};
+  if (fastcam_driver_stats) fastcam_driver_stats(driver);
   const float values[] = {1000.0f * (frames - last_frames_) / elapsed,
       0.008f * (bytes - last_bytes_) / elapsed, static_cast<float>(quality_.load()),
       static_cast<float>(rejected_.load()), static_cast<float>(errors_.load()),
-      static_cast<float>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT))};
+      static_cast<float>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+      static_cast<float>(driver[3]), static_cast<float>(driver[4]),
+      static_cast<float>(driver[0] + driver[1])};
   last_ms_ = now;
   last_frames_ = frames;
   last_bytes_ = bytes;
-  for (unsigned i = 0; i < 6; ++i) if (metrics_[i]) metrics_[i]->publish_state(values[i]);
+  for (unsigned i = 0; i < 9; ++i) if (metrics_[i]) metrics_[i]->publish_state(values[i]);
 }
 
 static int send_part(void *ctx, const char *data, size_t len) {
