@@ -1,12 +1,12 @@
-# FastCam v0.9.1 development — native MJPEG
+# FastCam v0.9.2 development — standalone and ESPHome
 
 ## Shared camera engine
 
-This is still the standalone ESP-IDF firmware. Version 0.9.1 moves the OV2640 session lifecycle into [engine/](engine/README.md). Standalone retains its settings keys, HTTP routes, single MJPEG stream, Wi-Fi management and OTA protocol. ESPHome support will follow separately. Use the same DVP14 OTA settings and the same room lighting when comparing with 0.9.0.
+Choose standalone for the existing FastCam HTTP API, Wi-Fi management and rollback OTA. The [experimental ESPHome build](esphome/README.md) runs separate firmware with native Home Assistant controls. Both use the [shared OV2640 engine](engine/README.md) and one direct MJPEG stream. Keep installed standalone cameras on their existing firmware during ESPHome qualification.
 
 ## Standalone Wi-Fi recovery
 
-The planned 0.8.22 work is part of 0.9. Standalone FastCam owns its ESP-IDF station. The future ESPHome adapter will use ESPHome's native Wi-Fi component. Keep AP selection, scans, credentials and reconnect handling outside the shared camera engine.
+The planned 0.8.22 work is part of 0.9. Standalone FastCam owns its ESP-IDF station. The ESPHome adapter uses ESPHome's native Wi-Fi component. Keep AP selection, scans, credentials and reconnect handling outside the shared camera engine.
 
 The standalone-recovery profile enables automatic checks. Existing builds keep their configured choice (off by default). To try it from this revision on Nimbus with your existing private DVP14 sdkconfig, run the following build-only command.
 
@@ -18,7 +18,7 @@ cd ~/fastcam/FastCam
   trap 'rm -f "$config"' EXIT
   cp sdkconfig "$config"
   python3 tools/apply_profile.py standalone-recovery --config "$config"
-  python3 tools/deploy.py 192.168.4.85 --version 0.9.1 --ref "$(git rev-parse HEAD)" --config "$config" --build-only
+  python3 tools/deploy.py 192.168.4.85 --version 0.9.2 --ref "$(git rev-parse HEAD)" --config "$config" --build-only
 )
 ```
 
@@ -51,7 +51,7 @@ The undo command is only necessary if the local driver was modified. Keep the kn
 
 ## Home Assistant / Frigate
 
-The current firmware is the standalone ESP-IDF target. Native ESPHome support (external component, YAML, native API/entities and OTA) is tracked separately in [dual-target Epic #30](https://github.com/sultanhq/FastCam/issues/30); it is not yet a buildable firmware target. The existing HACS integration and HA YAML controls below are not an ESPHome port. See [v23 boundary experiment](docs/CAMERA_BOUNDARY.md) for the ongoing standalone hardware qualification work.
+The HACS integration, HTTP API and deployment commands below apply to standalone. For ESPHome see the [separate build and hardware checklist](esphome/README.md) and [Epic #30](https://github.com/sultanhq/FastCam/issues/30).
 
 See [HA setup](homeassistant/README.md). Video uses native HTTP MJPEG, not a second stream. Frigate can ingest with HTTP MJPEG input preset; recording compatibility may require encoding on the Frigate host. FastCam does not do that encoding, and no Nimbus gateway is needed. When Frigate owns video, HA controls still work; HA direct live view requires releasing the single active stream first.
 

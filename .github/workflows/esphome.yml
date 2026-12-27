@@ -31,3 +31,7 @@ jobs:
           cat fastcam/provenance.json
           test -s .pioenvs/fastcam-esp/firmware.bin
           grep -q 'CONFIG_CAMERA_CORE1=y' sdkconfig.fastcam-esp
+          readelf -Ws .pioenvs/fastcam-esp/firmware.elf > linked-symbols.txt
+          for symbol in fastcam_driver_stats fastcam_camera_init_deferred fastcam_camera_start_deferred fc_engine_claim; do
+            awk -v name="$symbol" '$4 == "FUNC" && $7 != "UND" && $8 == name {found=1} END {exit !found}' linked-symbols.txt
+          done

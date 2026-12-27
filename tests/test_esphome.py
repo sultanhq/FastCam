@@ -7,9 +7,51 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import prepare_esphome_camera as driver
+from verify_esphome import verify
 
 
 class AdapterTests(unittest.TestCase):
+    def test_image_identity_and_capacity(self):
+        # Arrange - build a minimal ESP-IDF app descriptor with two slots.
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            image = build / ".pioenvs" / build.name / "firmware.bin"
+            image.parent.mkdir(parents=True)
+            data = bytearray(512)
+            data[0] = 0xe9
+            data[32:36] = bytes.fromhex("3254cdab")
+            data[80:87] = b"example"
+            image.write_bytes(data)
+            (build / "fastcam").mkdir()
+            (build / "fastcam/provenance.json").write_text("{}")
+            csv = build / "partitions.csv"
+            csv.write_text("a,app,ota_0,,0x400,\nb,app,ota_1,,0x300,\n")
+            # Act - measure headroom in the smaller slot.
+            manifest = verify(build)
+            # Assert - the smaller slot governs and neither overflow nor cross-flash is accepted.
+            self.assertEqual(manifest["free_bytes"], 256)
+            image.write_bytes(data * 2)
+            with self.assertRaisesRegex(ValueError, "two ESPHome OTA slots"):
+                verify(build)
+            data[80:93] = b"esp32_fastcam"
+            image.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "identity"):
+                verify(build)
+
+    def test_adaptive_controls(self):
+        # Arrange - model new, partial and legacy standalone settings.
+        import runpy
+        numbers = runpy.run_path(str(ROOT / "custom_components/fastcam/const.py"))["supported_numbers"]
+        partial = dict(adaptive_bandwidth_config=True, adaptive_priority=0)
+        # Act - resolve entities from each payload.
+        legacy, some, all_fields = numbers({}), numbers(partial), numbers(dict(partial, adaptive_max_quality=25))
+        # Assert - zero priority is supported and missing controls stay hidden.
+        self.assertIn("fps", legacy)
+        self.assertNotIn("adaptive_priority", legacy)
+        self.assertIn("adaptive_priority", some)
+        self.assertNotIn("adaptive_max_quality", some)
+        self.assertIn("adaptive_max_quality", all_fields)
+
     def test_session(self):
         # Arrange - use production adapter code and engine headers with a simulated client.
         with tempfile.TemporaryDirectory() as tmp:

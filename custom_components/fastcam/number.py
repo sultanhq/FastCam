@@ -1,6 +1,6 @@
 """Numeric image and stream controls."""
 from homeassistant.components.number import NumberEntity, NumberMode
-from .const import DOMAIN, NUMBERS
+from .const import DOMAIN, supported_numbers
 from .entity import FastCamEntity
 
 
@@ -8,9 +8,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         FastCamNumber(coordinator, key, *meta)
-        for key, meta in NUMBERS.items()
-        if not key.startswith("adaptive_")
-        or (coordinator.data.get("adaptive_bandwidth_config") and key in coordinator.data)
+        for key, meta in supported_numbers(coordinator.data).items()
     )
 
 

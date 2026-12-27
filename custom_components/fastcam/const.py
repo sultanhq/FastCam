@@ -20,3 +20,10 @@ SELECTS = {
 }
 SWITCHES = {"hmirror": "Horizontal mirror", "vflip": "Vertical flip", "auto_exposure": "Auto exposure", "auto_gain": "Auto gain", "auto_wb": "Auto white balance"}
 SENSORS = {"fps_actual": ("Streaming FPS", "fps"), "bitrate_bps": ("JPEG bitrate", "bit/s"), "rssi": ("Wi-Fi RSSI", "dBm"), "temperature": ("CPU temperature (indicative)", "°C"), "free_internal": ("Free internal RAM", "B")}
+
+
+def supported_numbers(data):
+    """Older cameras may omit one or both adaptive controls."""
+    return {key: meta for key, meta in NUMBERS.items()
+            if not key.startswith("adaptive_")
+            or (data.get("adaptive_bandwidth_config") and key in data)}
