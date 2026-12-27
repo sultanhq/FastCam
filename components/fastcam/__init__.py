@@ -5,7 +5,7 @@ import sys
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import esp32, number, select, sensor, switch
+from esphome.components import esp32, number, ota, select, sensor, switch
 from esphome.const import CONF_ID
 from esphome.core import CORE
 
@@ -29,6 +29,14 @@ SENSORS = {"frame_rate": ("fps", 2), "bitrate": ("Mbit/s", 2), "current_quality"
            "rejected_frames": ("", 0), "open_errors": ("", 0), "internal_heap": ("B", 0),
            "jpeg_start_errors": ("", 0), "jpeg_end_errors": ("", 0), "dma_overflows": ("", 0)}
 
+
+def _require_esp_idf(config):
+    # The esp32 dependency already restricts this to ESP32-based builds.
+    if CORE.using_arduino:
+        raise cv.Invalid("FastCam requires framework type esp-idf")
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema({
         cv.GenerateID(): cv.declare_id(FastCam),
@@ -39,7 +47,7 @@ CONFIG_SCHEMA = cv.All(
              accuracy_decimals=digits, entity_category="diagnostic")
            for k, (unit, digits) in SENSORS.items()},
     }).extend(cv.polling_component_schema("10s")),
-    cv.only_with_esp_idf,
+    _require_esp_idf,
     esp32.only_on_variant(supported="ESP32"),
 )
 
@@ -59,7 +67,13 @@ async def to_code(config):
         "LWIP_MAX_SOCKETS": 16, "LWIP_TCP_SND_BUF_DEFAULT": 32120,
     }.items():
         esp32.add_idf_sdkconfig_option("CONFIG_" + key, value)
-    cg.add_define("USE_OTA_STATE_CALLBACK")
+    if hasattr(esp32, "include_builtin_idf_component"):
+        esp32.include_builtin_idf_component("esp_http_server")
+    if hasattr(ota, "request_ota_state_listeners"):
+        ota.request_ota_state_listeners()
+        cg.add_define("FASTCAM_OTA_LISTENER")
+    else:
+        cg.add_define("USE_OTA_STATE_CALLBACK")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     for idx, (key, options) in enumerate(CHOICES.items()):

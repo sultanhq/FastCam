@@ -31,11 +31,12 @@ void FastCam::setup() {
   }
   publish_settings_();
   last_ms_ = millis();
+#ifdef FASTCAM_OTA_LISTENER
+  ota::get_global_ota_callback()->add_global_state_listener(this);
+#else
   ota::get_global_ota_callback()->add_on_state_callback(
-      [this](ota::OTAState state, float, uint8_t, ota::OTAComponent *) {
-        if (state == ota::OTA_STARTED) suspend_(true);
-        if (state == ota::OTA_ERROR || state == ota::OTA_ABORT) suspend_(false);
-      });
+      [this](ota::OTAState state, float, uint8_t, ota::OTAComponent *) { handle_ota_(state); });
+#endif
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 81;
   config.ctrl_port = 32769;

@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include "esphome/components/ota/ota_backend.h"
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
 #include "esphome/components/number/number.h"
@@ -10,7 +11,21 @@
 #include "esp_http_server.h"
 
 namespace esphome::fastcam {
-class FastCam : public PollingComponent {
+class FastCam : public PollingComponent
+#ifdef FASTCAM_OTA_LISTENER
+    , public ota::OTAGlobalStateListener
+#endif
+{
+#ifdef FASTCAM_OTA_LISTENER
+  void on_ota_global_state(ota::OTAState state, float, uint8_t, ota::OTAComponent *) override {
+    handle_ota_(state);
+  }
+#endif
+  void handle_ota_(ota::OTAState state) {
+    if (state == ota::OTA_STARTED) suspend_(true);
+    if (state == ota::OTA_ERROR || state == ota::OTA_ABORT) suspend_(false);
+  }
+
  public:
   void setup() override;
   void update() override;
