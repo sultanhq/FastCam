@@ -16,9 +16,34 @@ from jpeg_buffer import transform as jpeg
 from packed_dma import git_blob_sha
 
 class LifecyclePatchTests(unittest.TestCase):
+    def test_shared_engine_sessions(self):
+        # Arrange - link the real engine against a host sensor, without the standalone app.
+        root=Path(__file__).resolve().parents[1]
+        fixtures=root/"tests/engine"
+        with tempfile.TemporaryDirectory() as tmp:
+            for header in ("sdkconfig","freertos/FreeRTOS","freertos/task","driver/gpio",
+                           "driver/ledc","esp_timer","esp_log"):
+                stub=Path(tmp)/(header+".h")
+                stub.parent.mkdir(exist_ok=True)
+                stub.touch()
+            include=["-I",tmp,"-I",str(fixtures),"-I",str(root/"engine")]
+            # Act - exercise both stock and deferred DVP14 / bandwidth-aware paths.
+            for flags in ([],["-DCONFIG_FC_ADAPTIVE_QUALITY","-DCONFIG_FC_ADAPTIVE_BANDWIDTH",
+                              "-DCONFIG_FC_ADAPTIVE_STARTUP","-DCONFIG_FC_UXGA_DVP_DIVIDER=14"]):
+                exe=Path(tmp)/"session"
+                subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror",*include,*flags,
+                                "-include",str(fixtures/"host.h"),str(root/"engine/camera_engine.c"),
+                                str(fixtures/"session.c"),"-o",str(exe)],check=True)
+                # Assert - the executable checks ownership, errors, quality and frame returns.
+                subprocess.run([str(exe)],check=True)
+            # Assert - a C++ adapter can import the C API without ESP-IDF services.
+            subprocess.run(["c++","-std=c++17","-Wall","-Wextra","-Werror",*include,
+                            "-x","c++","-fsyntax-only","-"],input='#include "camera_engine.h"\n',
+                           text=True,check=True)
+
     def test_v29_actual_qs_and_bounded_dqt(self):
         # Arrange - compile the firmware helpers with a programmable SCCB read.
-        app=(Path(__file__).resolve().parents[1]/"main/main.c").read_text()
+        app=(Path(__file__).resolve().parents[1]/"engine/camera_engine.c").read_text()
         helper=app[app.index("static bool fc_check_qs"):app.index("static esp_err_t camera_open(")]
         harness=r"""
 #include <assert.h>
@@ -207,7 +232,7 @@ int main(void) {
 
     def test_deferred_start_precedes_only_warmup(self):
         # Arrange
-        source = (Path(__file__).resolve().parents[1] / "main/main.c").read_text()
+        source = (Path(__file__).resolve().parents[1] / "engine/camera_engine.c").read_text()
         # Act
         startup = source[source.rindex("static esp_err_t camera_open("):]
         # Assert - successful sensor config and settle before DMA starts.
@@ -379,9 +404,9 @@ int main(void) {
     def test_v25_init_retry_host_c(self):
         # Arrange - extract the actual retry path from the app.
         root = Path(__file__).resolve().parents[1]
-        app = (root / "main/main.c").read_text()
+        app = (root / "engine/camera_engine.c").read_text()
         retry = app.split("esp_err_t err=deferred?fastcam_camera_init_deferred(&c):esp_camera_init(&c);",1)[1]
-        retry = retry.split("    capture_phase_sample(trace,FC_PHASE_AFTER_INIT);",1)[0]
+        retry = retry.split("    fc_engine_sample(trace,FC_PHASE_AFTER_INIT);",1)[0]
         harness = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -394,7 +419,7 @@ int main(void) {
 static unsigned camera_init_errors,camera_last_driver_init_error,camera_framesize_retries,camera_framesize_retry_ok;
 static int retry_result, calls, idle, delay;
 static int fastcam_camera_init_deferred(int *c){(void)c;assert(idle==1 && delay==100);calls++;return retry_result;}
-static void camera_idle(void){idle++;}
+static void fc_engine_idle(void){idle++;}
 static void vTaskDelay(int t){delay=t;}
 static int run(int err,bool deferred){int c=0;
 """
@@ -558,8 +583,8 @@ int main(void) {
 
     def test_v27_reopen_host_c(self):
         # Arrange - use the app's ownership wrapper with a scripted camera.
-        app=(Path(__file__).resolve().parents[1]/"main/main.c").read_text()
-        fn=app[app.index("static esp_err_t camera_open_owned"):app.index("static esp_err_t fc_claim_mode")]
+        app=(Path(__file__).resolve().parents[1]/"engine/camera_engine.c").read_text()
+        fn=app[app.index("static esp_err_t camera_open_owned"):app.index("bool fc_engine_set_quality")]
         harness=r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -572,9 +597,11 @@ typedef int fc_capture_trace_t;
 static unsigned camera_warmup_restarts,camera_warmup_recovered,calls,idle;
 static bool stall;
 static int retry_result;
-static void camera_idle(void){idle++;}
+static void fc_engine_idle(void){idle++;}
 static void vTaskDelay(int ticks){assert(idle==1 && ticks==101);}
-static int camera_open(unsigned q,int *trace,bool *stalled){
+typedef int fc_settings_t;
+static int camera_open(const fc_settings_t *active,unsigned q,int *trace,bool *stalled){
+    assert(*active==123);
     assert(q==8);
     if(++calls==1){if(stalled)*stalled=stall;return -1;}
     assert(!trace && !stalled && calls==2);
@@ -588,7 +615,8 @@ int main(void){
         int trace=0;calls=idle=camera_warmup_restarts=camera_warmup_recovered=0;
         stall=mode!=0;retry_result=mode==4?-2:0;
         // Act
-        int result=camera_open_owned(8,mode!=1,mode==2?&trace:NULL);
+        const fc_settings_t active=123;
+        int result=camera_open_owned(&active,8,mode!=1,mode==2?&trace:NULL);
         // Assert - only a proven stream stall reopens once, under original Q.
         assert(calls==(mode>=3?2u:1u) && idle==camera_warmup_restarts);
         assert(camera_warmup_restarts==(mode>=3) && camera_warmup_recovered==(mode==3));

@@ -1,4 +1,8 @@
-# FastCam v0.9.0 development — native MJPEG
+# FastCam v0.9.1 development — native MJPEG
+
+## Shared camera engine
+
+This is still the standalone ESP-IDF firmware. Version 0.9.1 moves the OV2640 session lifecycle into [engine/](engine/README.md). Standalone retains its settings keys, HTTP routes, single MJPEG stream, Wi-Fi management and OTA protocol. ESPHome support will follow separately. Use the same DVP14 OTA settings and the same room lighting when comparing with 0.9.0.
 
 ## Standalone Wi-Fi recovery
 
@@ -14,7 +18,7 @@ cd ~/fastcam/FastCam
   trap 'rm -f "$config"' EXIT
   cp sdkconfig "$config"
   python3 tools/apply_profile.py standalone-recovery --config "$config"
-  python3 tools/deploy.py 192.168.4.85 --version 0.9.0 --ref "$(git rev-parse HEAD)" --config "$config" --build-only
+  python3 tools/deploy.py 192.168.4.85 --version 0.9.1 --ref "$(git rev-parse HEAD)" --config "$config" --build-only
 )
 ```
 
