@@ -129,13 +129,20 @@ static int send_part(void *ctx, const char *data, size_t len) {
   return httpd_send(static_cast<httpd_req_t *>(ctx), data, len);
 }
 
+static esp_err_t unavailable(httpd_req_t *req, const char *message) {
+  httpd_resp_set_status(req, "503 Service Unavailable");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_sendstr(req, message);
+  return ESP_FAIL;  // free the only client socket even with HTTP keep-alive
+}
+
 esp_err_t FastCam::stream_(httpd_req_t *req) {
-  if (suspended_.load()) return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Updating");
+  if (suspended_.load()) return unavailable(req, "Updating");
   fc_settings_t active{};
   unsigned initial;
   if (fc_engine_claim(snapshot_, &active, true, nullptr, &initial) != ESP_OK) {
     errors_.fetch_add(1);
-    return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "Camera unavailable");
+    return unavailable(req, "Camera unavailable");
   }
   quality_.store(initial);
   auto current = [this]() { return !suspended_.load() && generation_.load() == session_generation_; };
