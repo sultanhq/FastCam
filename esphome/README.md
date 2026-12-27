@@ -67,3 +67,18 @@ Use the dashboard secrets editor for the four values above. Validate, then selec
 ### Recovering the first 0.9.2 build
 
 The early c1ada5a3 build can abort during setup when the MJPEG server opens a socket before ESPHome initialises lwIP. Use a revision containing the late setup fix. Leave FastCam's setup priority at its default. The native API and stream are unavailable in safe mode. After compiling the corrected configuration, install wirelessly while the board is online in safe mode, or use the factory image over USB. Check that the API remains up beyond the safe-mode boot window before starting a single video client.
+
+### Diagnosing a connection with no video
+
+Close all viewers and stop Frigate before this check. The HTTP server handles one request at a time. A second socket accommodates idle preconnections, and the server can discard idle sessions when full. A long-running stream still occupies the only worker, so the health endpoint can wait until it ends.
+
+Run these commands on the LAN. Replace the hostname with the board IP if necessary.
+
+```sh
+curl -fsS --max-time 5 http://fastcam-esp.local:81/health
+curl -sS --max-time 20 -D - -o /dev/null -w 'Received %{size_download} bytes\n' http://fastcam-esp.local:81/stream
+sleep 3
+curl -fsS --max-time 5 http://fastcam-esp.local:81/health
+```
+
+The stream normally times out with bytes received. Compare the two health samples. The counters start at boot. A GET reaching the stream handler increments requests. Successful camera claims increment opened. Failed claims increment open_errors. Only fully written frames increment frames. Rejected counts missing or invalid frame buffers. The health request itself leaves the camera idle.

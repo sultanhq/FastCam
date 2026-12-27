@@ -42,9 +42,11 @@ void FastCam::setup() {
   config.ctrl_port = 32769;
   config.core_id = 0;
   config.stack_size = 6144;
-  config.max_open_sockets = 1;
-  config.backlog_conn = 1;
-  config.lru_purge_enable = false;
+  // An idle browser preconnect must not monopolise the only HTTP slot.
+  // HTTPD dispatches synchronously. Only one handler can own the camera.
+  config.max_open_sockets = 2;
+  config.backlog_conn = 2;
+  config.lru_purge_enable = true;
   config.send_wait_timeout = 3;
   config.recv_wait_timeout = 3;
   httpd_uri_t route{};
@@ -52,7 +54,12 @@ void FastCam::setup() {
   route.method = HTTP_GET;
   route.user_ctx = this;
   route.handler = [](httpd_req_t *r) { return static_cast<FastCam *>(r->user_ctx)->stream_(r); };
-  if (httpd_start(&server_, &config) != ESP_OK || httpd_register_uri_handler(server_, &route) != ESP_OK) {
+  httpd_uri_t health = route;
+  health.uri = "/health";
+  health.handler = [](httpd_req_t *r) { return static_cast<FastCam *>(r->user_ctx)->health_(r); };
+  if (httpd_start(&server_, &config) != ESP_OK ||
+      httpd_register_uri_handler(server_, &route) != ESP_OK ||
+      httpd_register_uri_handler(server_, &health) != ESP_OK) {
     if (server_) httpd_stop(server_);
     server_ = nullptr;
     ESP_LOGE(TAG, "MJPEG server setup failed");
@@ -141,7 +148,20 @@ static esp_err_t unavailable(httpd_req_t *req, const char *message) {
   return ESP_FAIL;  // free the only client socket even with HTTP keep-alive
 }
 
+esp_err_t FastCam::health_(httpd_req_t *req) {
+  char body[192];
+  snprintf(body, sizeof(body),
+           R"({"requests":%u,"opened":%u,"open_errors":%u,"frames":%u,"rejected":%u})",
+           requests_, opened_, errors_.load(), frames_.load(), rejected_.load());
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  httpd_resp_sendstr(req, body);
+  return ESP_FAIL;  // release the diagnostic connection immediately
+}
+
 esp_err_t FastCam::stream_(httpd_req_t *req) {
+  ++requests_;
   if (suspended_.load()) return unavailable(req, "Updating");
   fc_settings_t active{};
   unsigned initial;
@@ -149,6 +169,7 @@ esp_err_t FastCam::stream_(httpd_req_t *req) {
     errors_.fetch_add(1);
     return unavailable(req, "Camera unavailable");
   }
+  ++opened_;
   quality_.store(initial);
   auto current = [this]() { return !suspended_.load() && generation_.load() == session_generation_; };
   fc_adaptive_t policy{};

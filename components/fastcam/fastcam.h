@@ -42,6 +42,9 @@ class FastCam : public PollingComponent
   void publish_settings_();
   void suspend_(bool pause);
   static void snapshot_(fc_settings_t *out);
+  // Only the synchronous HTTP server task accesses these counters.
+  unsigned requests_{0}, opened_{0};
+  esp_err_t health_(httpd_req_t *req);
   esp_err_t stream_(httpd_req_t *req);
   static FastCam *instance_;
   httpd_handle_t server_{nullptr};

@@ -32,18 +32,22 @@ struct httpd_config_t {
 struct httpd_uri_t {
   const char *uri; int method; void *user_ctx; esp_err_t (*handler)(httpd_req_t *);
 };
-static httpd_uri_t route;
+static httpd_uri_t route,health;
 static bool network_ready;
 int httpd_start(void **s,httpd_config_t *cfg) {
   assert(network_ready);
-  assert(cfg->server_port==81 && cfg->max_open_sockets==1); *s=&route; return ESP_OK;
+  assert(cfg->server_port==81 && cfg->max_open_sockets>=2 && cfg->lru_purge_enable && cfg->backlog_conn>=2); *s=&route; return ESP_OK;
 }
 void httpd_stop(void *) {}
-int httpd_register_uri_handler(void *,httpd_uri_t *r) { route=*r; return ESP_OK; }
+int httpd_register_uri_handler(void *,httpd_uri_t *r) { if (std::string(r->uri)=="/health") health=*r;
+  else route=*r;
+  return ESP_OK; }
 static std::string status;
 void httpd_resp_set_status(httpd_req_t *, const char *s){status=s;}
 void httpd_resp_set_type(httpd_req_t *, const char *){}
-void httpd_resp_sendstr(httpd_req_t *, const char *){}
+static std::string response;
+void httpd_resp_set_hdr(httpd_req_t *, const char *, const char *){}
+void httpd_resp_sendstr(httpd_req_t *, const char *body){response=body;}
 static int writes, fail_write;
 static std::string wire;
 int httpd_send(httpd_req_t *,const char *p,size_t n) {
@@ -128,6 +132,12 @@ int main(){
   // Assert - HTTP starts only after the native API has had its setup turn.
   assert(priority < setup_priority::AFTER_WIFI && route.handler);
   httpd_req_t req{route.user_ctx};
+  // Arrange - a health check arrives before the first stream.
+  httpd_req_t probe{health.user_ctx};
+  // Act - dispatch through the registered diagnostic route.
+  health.handler(&probe);
+  // Assert - reading counters never starts capture.
+  assert(response==R"({"requests":0,"opened":0,"open_errors":0,"frames":0,"rejected":0})" && opens==0);
   fail_write=5;
   // Act - start the actual HTTP handler and sample throughput after one second.
   route.handler(&req);
@@ -156,4 +166,10 @@ int main(){
   // Assert - three corrupt frames end the stream without transmitting a JPEG.
   assert(busy==ESP_FAIL && status=="503 Service Unavailable" && observed.fps==12 && opens==3 && finished==3);
   assert(gets==6 && returns==gets && wire==FC_DIRECT_HTTP_HEADER);
+  // Arrange - the disconnected writer, OTA refusal and corrupt stream have ended.
+  response.clear();
+  // Act - inspect totals without reopening the camera.
+  health.handler(&probe);
+  // Assert - only actual open sessions and successfully sent frames count.
+  assert(response==R"({"requests":4,"opened":3,"open_errors":0,"frames":1,"rejected":3})" && opens==3);
 }

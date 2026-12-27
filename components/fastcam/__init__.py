@@ -39,6 +39,19 @@ def _require_esp_idf(config):
     return config
 
 
+def _reserve_http_sockets(config):
+    from esphome.components import socket
+
+    # IDF HTTPD uses two control sockets, a listener and up to two peers.
+    if hasattr(socket, "SocketType"):
+        socket.consume_sockets(2, "fastcam")(config)
+        socket.consume_sockets(2, "fastcam", socket.SocketType.UDP)(config)
+        socket.consume_sockets(1, "fastcam", socket.SocketType.TCP_LISTEN)(config)
+    else:
+        socket.consume_sockets(5, "fastcam")(config)
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema({
         cv.GenerateID(): cv.declare_id(FastCam),
@@ -50,6 +63,7 @@ CONFIG_SCHEMA = cv.All(
            for k, (unit, digits) in SENSORS.items()},
     }).extend(cv.polling_component_schema("10s")),
     _require_esp_idf,
+    _reserve_http_sockets,
     esp32.only_on_variant(supported="ESP32"),
 )
 
@@ -66,7 +80,7 @@ async def to_code(config):
     for key, value in {
         "CAMERA_CORE0": False, "CAMERA_CORE1": True, "CAMERA_NO_AFFINITY": False,
         "SCCB_HARDWARE_I2C_DRIVER_NEW": True, "SCCB_HARDWARE_I2C_DRIVER_LEGACY": False,
-        "LWIP_MAX_SOCKETS": 16, "LWIP_TCP_SND_BUF_DEFAULT": 32120,
+        "LWIP_TCP_SND_BUF_DEFAULT": 32120,
     }.items():
         esp32.add_idf_sdkconfig_option("CONFIG_" + key, value)
     if hasattr(esp32, "include_builtin_idf_component"):
