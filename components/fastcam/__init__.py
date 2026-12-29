@@ -24,7 +24,7 @@ CHOICES = {
 }
 LIMITS = {"fps": (1, 60), "quality": (0, 63), "adaptive_priority": (0, 100),
           "adaptive_max_quality": (1, 63)}
-TOGGLES = ["auto_exposure", "auto_wb", "auto_gain"]
+TOGGLES = ["auto_exposure", "auto_wb", "auto_gain", "vertical_flip", "horizontal_mirror"]
 SENSORS = {"frame_rate": ("fps", 2), "bitrate": ("Mbit/s", 2), "current_quality": ("", 0),
            "rejected_frames": ("", 0), "open_errors": ("", 0), "internal_heap": ("B", 0),
            "jpeg_start_errors": ("", 0), "jpeg_end_errors": ("", 0), "dma_overflows": ("", 0)}
