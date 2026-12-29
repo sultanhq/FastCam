@@ -85,9 +85,9 @@ void FastCam::publish_settings_() {
   if (choices_[1]) choices_[1]->publish_state(static_cast<size_t>(settings_.xclk == 24));
   const int values[] = {settings_.fps, settings_.quality, settings_.adaptive_priority,
                         settings_.adaptive_max_quality};
-  const bool flags[] = {settings_.auto_exposure != 0, settings_.auto_wb != 0, settings_.auto_gain != 0};
+  const bool flags[] = {settings_.auto_exposure != 0, settings_.auto_wb != 0, settings_.auto_gain != 0, settings_.vflip != 0, settings_.hmirror != 0};
   for (unsigned i = 0; i < 4; ++i) if (numbers_[i]) numbers_[i]->publish_state(values[i]);
-  for (unsigned i = 0; i < 3; ++i) if (toggles_[i]) toggles_[i]->publish_state(flags[i]);
+  for (unsigned i = 0; i < 5; ++i) if (toggles_[i]) toggles_[i]->publish_state(flags[i]);
 }
 
 // ESPHome owns all writes and preferences. The worker only reads a locked snapshot.
@@ -104,6 +104,8 @@ void FastCam::change(unsigned field, int value) {
     case 6: next.auto_exposure = value; break;
     case 7: next.auto_wb = value; break;
     case 8: next.auto_gain = value; break;
+    case 9: next.vflip = value; break;
+    case 10: next.hmirror = value; break;
     default: return;
   }
   if (!fc_settings_valid(&next) || memcmp(&settings_, &next, sizeof(next)) == 0) return;
