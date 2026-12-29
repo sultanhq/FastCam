@@ -57,7 +57,7 @@ class FastCam : public PollingComponent
   uint32_t last_ms_{0}, last_frames_{0}, last_bytes_{0};
   select::Select *choices_[2]{};
   number::Number *numbers_[4]{};
-  switch_::Switch *toggles_[3]{};
+  switch_::Switch *toggles_[5]{};
   sensor::Sensor *metrics_[9]{};
 };
 
