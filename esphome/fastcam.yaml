@@ -3,7 +3,7 @@ esphome:
   friendly_name: FastCam
   project:
     name: sultanhq.fastcam
-    version: "0.9.2"
+    version: "0.9.3"
 esp32:
   board: esp32cam
   flash_size: 4MB
@@ -52,6 +52,10 @@ fastcam:
     name: Automatic white balance
   auto_gain:
     name: Automatic gain
+  vertical_flip:
+    name: Vertical flip
+  horizontal_mirror:
+    name: Horizontal mirror
   frame_rate:
     name: Stream FPS
   bitrate:
