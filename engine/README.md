@@ -1,6 +1,6 @@
-# FastCam camera engine 0.9.1
+# FastCam camera engine 0.9.2
 
-Build camera_engine.c once as C with the engine directory on the include path and the existing ESP-IDF camera driver and sdkconfig. The public camera_engine.h supports C and C++ callers. The current hardware profile is AI-Thinker ESP32-CAM with OV2640. The standalone main component registers this source. No ESPHome build or second driver is included.
+Build camera_engine.c once as C with the engine directory on the include path and the existing ESP-IDF camera driver and sdkconfig. The public camera_engine.h supports C and C++ callers. The current hardware profile is AI-Thinker ESP32-CAM with OV2640. The standalone main component registers this source. The [ESPHome adapter](../esphome/README.md) stages the same C source in its own build and compiles it once through engine_bridge.c.
 
 ## Session contract
 
@@ -9,7 +9,7 @@ Build camera_engine.c once as C with the engine directory on the include path an
 3. Call fc_engine_close once after returning all frames. Finish transport cleanup and publish session metrics, then call fc_engine_finish once. This split keeps OTA, idle Wi-Fi checks, benchmarks and other clients excluded through the final trailer. The standalone services share the same atomic flag. Do not release the gate on a rejected claim.
 4. Read fc_engine_stats for lifecycle and quantisation counters. Counters are atomic individually and may advance during a read. For per-session measurements, use the capture trace and compare counter deltas.
 
-The settings layout, MJPEG framing and write helpers, compression controller, deadline calculations and OV2640 timing live here. Headers in main forward to these sources for compatibility. The HTTP stream loop, socket pressure handling, task scheduling, NVS, OTA, Wi-Fi, LED and discovery remain standalone concerns. The driver patch scripts are unchanged.
+The settings layout, MJPEG framing and write helpers, compression controller, deadline calculations and OV2640 timing live here. Headers in main forward to these sources for compatibility. The HTTP stream loop, socket pressure handling, task scheduling, NVS, OTA, Wi-Fi, LED and discovery belong to each adapter. ESPHome uses a private copy of the patched driver.
 
 ## Verification
 

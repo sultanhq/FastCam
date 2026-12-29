@@ -16,6 +16,7 @@ on:
       - 'tools/jpeg_buffer.py'
       - 'tools/dma_ring.py'
       - 'main/**'
+      - 'engine/**'
       - '.github/workflows/camera-lifecycle.yml'
   workflow_dispatch:
 permissions:
